@@ -187,3 +187,23 @@ pub async fn set_bluetooth_powered_dbus(powered: bool) -> bool {
     };
     proxy.set_powered(powered).await.is_ok()
 }
+
+/// Notifies `rage-compositor` (`org.rageos.Shell.RefreshApps`) on a background thread so newly
+/// installed or removed applications appear immediately in Launchpad and Dock without rebooting.
+pub fn notify_shell_refresh_apps() {
+    std::thread::spawn(|| {
+        let _ = futures_lite::future::block_on(async {
+            let conn = zbus::Connection::session().await?;
+            let _ = conn
+                .call_method(
+                    Some("org.rageos.Shell"),
+                    "/org/rageos/Shell",
+                    Some("org.rageos.Shell"),
+                    "RefreshApps",
+                    &(),
+                )
+                .await;
+            Ok::<(), zbus::Error>(())
+        });
+    });
+}

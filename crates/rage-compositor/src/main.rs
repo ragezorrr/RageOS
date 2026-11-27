@@ -1,5 +1,6 @@
 mod backend_drm;
 mod backend_winit;
+mod cursor;
 mod grabs;
 mod handlers;
 mod shaders;

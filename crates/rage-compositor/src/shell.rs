@@ -7,7 +7,7 @@ use std::{
 use rage_sys::{
     audio::{get_sink_volume, set_sink_mute, set_sink_volume, set_source_mute},
     dbus_clients::{send_mpris_command, set_bluetooth_powered_dbus, set_wifi_enabled_dbus},
-    desktop_apps::{scan_applications, search_applications, DesktopEntry},
+    desktop_apps::{applications_fingerprint, scan_applications, search_applications, DesktopEntry},
     system_info::{
         current_clock_label, current_clock_label_fmt, current_date_and_time, current_username,
         is_live_session, list_backlights, list_local_users, read_battery_status,
@@ -34,19 +34,23 @@ use smithay::{
         },
     },
     desktop::space::SpaceRenderElements,
-    input::keyboard::{keysyms, Keysym},
+    input::{
+        keyboard::{keysyms, Keysym},
+        pointer::CursorImageStatus,
+    },
     render_elements,
     utils::{Logical, Physical, Point, Rectangle, Size, Transform},
 };
 
 use crate::{
+    cursor::{CursorShape, CursorTheme},
     shaders::{BackdropTextures, BlurPipeline, BlurredGlassElement, ShellShaders},
     shell_ui::{
-        compute_dock_mag_layout, render_cursor_buffer, render_dock_buffer,
-        render_notification_toast, render_osd_capsule, render_overlay_buffer,
-        render_popup_menu_buffer, render_topbar_buffer, render_topbar_scrim, ControlCenterRegions,
-        LaunchpadMetrics, NotificationCenterRegions, PolkitDialogRegions, ToastHitRegions,
-        TopBarRegions, DOCK_HORIZ_OVERHANG, DOCK_TOOLTIP_HEADROOM,
+        compute_dock_mag_layout, render_dock_buffer, render_notification_toast,
+        render_osd_capsule, render_overlay_buffer, render_popup_menu_buffer, render_topbar_buffer,
+        render_topbar_scrim, ControlCenterRegions, LaunchpadMetrics, NotificationCenterRegions,
+        PolkitDialogRegions, ScreenshotToolbarRegions, ToastHitRegions, TopBarRegions,
+        DOCK_HORIZ_OVERHANG, DOCK_TOOLTIP_HEADROOM,
     },
 };
 #[cfg(test)]
@@ -69,6 +73,52 @@ pub enum ActiveOverlay {
     NotificationCenter,
     LockScreen,
     PolkitAuth,
+    ScreenshotSelect,
+}
+
+/// Interactive capture target mode inside `ActiveOverlay::ScreenshotSelect`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenshotSelectMode {
+    Region,
+    Window,
+}
+
+/// Live UI state for native interactive Region / Window screenshot selection.
+#[derive(Debug, Clone)]
+pub struct ScreenshotSelectState {
+    pub mode: ScreenshotSelectMode,
+    pub dest_path: String,
+    pub include_pointer: bool,
+    pub drag_start: Option<(f32, f32)>,
+    pub drag_current: Option<(f32, f32)>,
+    pub hovered_window_rect: Option<Rect>,
+    pub hovered_window_title: Option<String>,
+}
+
+impl ScreenshotSelectState {
+    /// Returns the normalized drag rectangle clamped to output bounds when at least 2x2 logical px.
+    pub fn selection_rect(&self, max_w: f32, max_h: f32) -> Option<Rect> {
+        let (a, b) = (self.drag_start?, self.drag_current?);
+        let x0 = a.0.min(b.0).clamp(0.0, max_w);
+        let y0 = a.1.min(b.1).clamp(0.0, max_h);
+        let x1 = a.0.max(b.0).clamp(0.0, max_w);
+        let y1 = a.1.max(b.1).clamp(0.0, max_h);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        if w >= 2.0 && h >= 2.0 {
+            Some(Rect::new(x0, y0, w, h))
+        } else {
+            None
+        }
+    }
+}
+
+/// Finalized interactive screenshot request handed off to the compositor capture pipeline.
+#[derive(Debug, Clone)]
+pub struct CompletedScreenshotSelection {
+    pub path: String,
+    pub crop: Option<Rect>,
+    pub include_pointer: bool,
 }
 
 /// Interactive PolicyKit password prompt state rendered over Liquid Glass.
@@ -116,6 +166,7 @@ pub enum DockAction {
 pub struct DockSlot {
     pub rect: Rect,
     pub icon: IconKind,
+    pub desktop_icon: Option<String>,
     pub tooltip: String,
     pub running: bool,
     pub is_divider: bool,
@@ -470,7 +521,12 @@ pub struct ShellState {
     dock_ui_buf: Option<MemoryRenderBuffer>,
     popup_ui_buf: Option<MemoryRenderBuffer>,
     overlay_ui_buf: Option<(Rect, MemoryRenderBuffer)>,
-    cursor_buf: MemoryRenderBuffer,
+    cursor_theme: CursorTheme,
+    apps_fingerprint: u64,
+    last_apps_check: Instant,
+    pub screenshot_select: Option<ScreenshotSelectState>,
+    completed_screenshot: Option<CompletedScreenshotSelection>,
+    screenshot_cancelled: bool,
     toasts: Vec<ActiveToast>,
     notif_history: Vec<NotificationHistoryItem>,
     pending_notif_actions: Vec<(u32, Option<String>)>,
@@ -532,6 +588,7 @@ impl ShellState {
     pub fn new(theme: &RageTheme) -> Self {
         let output_size = Size::from((1280, 800));
         let layout = ShellLayout::compute(theme, output_size, DEFAULT_DOCK_ICON_COUNT);
+        let apps_fingerprint = applications_fingerprint();
         let apps = scan_applications();
         let backlights = list_backlights();
         let mut model = ShellModel::default();
@@ -612,7 +669,12 @@ impl ShellState {
             dock_ui_buf: None,
             popup_ui_buf: None,
             overlay_ui_buf: None,
-            cursor_buf: render_cursor_buffer(),
+            cursor_theme: CursorTheme::new(),
+            apps_fingerprint,
+            last_apps_check: now,
+            screenshot_select: None,
+            completed_screenshot: None,
+            screenshot_cancelled: false,
             toasts: Vec::new(),
             notif_history: Vec::new(),
             pending_notif_actions: Vec::new(),
@@ -771,6 +833,40 @@ impl ShellState {
         self.sync_theme_and_size(theme, self.output_size);
     }
 
+    /// Rescans XDG `.desktop` directories when files changed (or unconditionally when `force` is true),
+    /// invalidating missing icon cache entries so newly installed apps appear immediately without rebooting.
+    pub fn refresh_apps(&mut self, force: bool) -> bool {
+        let fp = applications_fingerprint();
+        if !force && fp == self.apps_fingerprint {
+            return false;
+        }
+        self.apps_fingerprint = fp;
+        rage_ui::invalidate_missing_icons();
+        let fresh = scan_applications();
+        if fresh != self.apps {
+            self.apps = fresh;
+            let items = self.build_launchpad_items();
+            let m = LaunchpadMetrics::compute(
+                self.layout.launcher.size.w as f32,
+                self.layout.launcher.size.h as f32,
+            );
+            let total_pages = items.len().div_ceil(m.per_page).max(1);
+            if self.launchpad_page >= total_pages {
+                self.launchpad_page = total_pages.saturating_sub(1);
+            }
+            if let Some(folder_idx) = self.launchpad_folder_open {
+                if !matches!(items.get(folder_idx), Some(LaunchpadItem::Folder { .. })) {
+                    self.launchpad_folder_open = None;
+                }
+            }
+            self.overlay_dirty = true;
+            self.dock_dirty = true;
+            self.ui_dirty = true;
+            return true;
+        }
+        false
+    }
+
     pub fn toggle_overlay(&mut self, target: ActiveOverlay) {
         self.open_menu = None;
         let next = if self.overlay == target {
@@ -783,8 +879,14 @@ impl ShellState {
                 self.pending_polkit_cancel = Some(p.cookie);
             }
         }
+        if self.overlay == ActiveOverlay::ScreenshotSelect && next != ActiveOverlay::ScreenshotSelect {
+            self.screenshot_select = None;
+            self.screenshot_cancelled = true;
+        }
         self.overlay = next;
-        if self.overlay != ActiveOverlay::Launcher {
+        if self.overlay == ActiveOverlay::Launcher {
+            self.refresh_apps(true);
+        } else {
             self.model.launcher_query.clear();
             self.launchpad_page = 0;
             self.launchpad_folder_open = None;
@@ -803,6 +905,86 @@ impl ShellState {
             self.auth_model.clear_sensitive();
         }
         self.ui_dirty = true;
+    }
+
+    /// Starts native interactive fullscreen region/window screenshot selection overlay.
+    pub fn begin_screenshot_select(
+        &mut self,
+        mode: ScreenshotSelectMode,
+        dest_path: String,
+        include_pointer: bool,
+    ) {
+        if self.overlay == ActiveOverlay::LockScreen {
+            self.screenshot_cancelled = true;
+            return;
+        }
+        self.open_menu = None;
+        self.completed_screenshot = None;
+        self.screenshot_cancelled = false;
+        self.screenshot_select = Some(ScreenshotSelectState {
+            mode,
+            dest_path,
+            include_pointer,
+            drag_start: None,
+            drag_current: None,
+            hovered_window_rect: None,
+            hovered_window_title: None,
+        });
+        self.overlay = ActiveOverlay::ScreenshotSelect;
+        self.overlay_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    /// Updates hovered window highlight during `ScreenshotSelectMode::Window`.
+    pub fn update_screenshot_hovered_window(&mut self, rect: Option<Rect>, title: Option<String>) {
+        if self.overlay != ActiveOverlay::ScreenshotSelect {
+            return;
+        }
+        if let Some(sel) = &mut self.screenshot_select {
+            if sel.mode == ScreenshotSelectMode::Window
+                && (sel.hovered_window_rect != rect || sel.hovered_window_title != title)
+            {
+                sel.hovered_window_rect = rect;
+                sel.hovered_window_title = title;
+                self.overlay_dirty = true;
+            }
+        }
+    }
+
+    /// Cancels active screenshot selection overlay and restores normal shell state.
+    pub fn cancel_screenshot_select(&mut self) {
+        if self.overlay == ActiveOverlay::ScreenshotSelect || self.screenshot_select.is_some() {
+            self.screenshot_select = None;
+            if self.overlay == ActiveOverlay::ScreenshotSelect {
+                self.overlay = ActiveOverlay::None;
+            }
+            self.screenshot_cancelled = true;
+            self.overlay_dirty = true;
+            self.ui_dirty = true;
+        }
+    }
+
+    fn commit_screenshot_select(&mut self, crop: Option<Rect>) {
+        if let Some(sel) = self.screenshot_select.take() {
+            self.completed_screenshot = Some(CompletedScreenshotSelection {
+                path: sel.dest_path,
+                crop,
+                include_pointer: sel.include_pointer,
+            });
+        }
+        if self.overlay == ActiveOverlay::ScreenshotSelect {
+            self.overlay = ActiveOverlay::None;
+        }
+        self.overlay_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    pub fn take_completed_screenshot(&mut self) -> Option<CompletedScreenshotSelection> {
+        self.completed_screenshot.take()
+    }
+
+    pub fn take_screenshot_cancelled(&mut self) -> bool {
+        std::mem::take(&mut self.screenshot_cancelled)
     }
 
     pub fn set_focused_app_info(&mut self, name: &str, app_id: Option<&str>) {
@@ -960,6 +1142,14 @@ impl ShellState {
             }
         }
 
+        let mut apps_changed = false;
+        if now.duration_since(self.last_apps_check) >= Duration::from_secs(2) {
+            self.last_apps_check = now;
+            if self.refresh_apps(false) {
+                apps_changed = true;
+            }
+        }
+
         if dock_changed {
             self.dock_dirty = true;
         }
@@ -972,7 +1162,7 @@ impl ShellState {
         if osd_changed {
             self.osd_dirty = true;
         }
-        dock_changed || overlay_changed || toasts_changed || osd_changed
+        dock_changed || overlay_changed || toasts_changed || osd_changed || apps_changed
     }
 
     pub fn mark_backdrop_dirty(&mut self) {
@@ -1264,22 +1454,100 @@ impl ShellState {
         }
     }
 
-    pub fn cursor_element(
+    /// Resolves the context-aware detailed RageOS cursor shape for the current shell & client state.
+    pub fn effective_cursor_shape(
         &self,
+        theme: &RageTheme,
+        client_status: &CursorImageStatus,
+        panels_hidden: bool,
+    ) -> Option<CursorShape> {
+        let px = self.ui.pointer_x;
+        let py = self.ui.pointer_y;
+
+        if self.overlay == ActiveOverlay::ScreenshotSelect {
+            let tb = ScreenshotToolbarRegions::compute(self.output_size.w as f32);
+            let dragging_near_bar = self
+                .screenshot_select
+                .as_ref()
+                .is_some_and(|s| s.drag_start.is_some() && py < 82.0);
+            if !dragging_near_bar && tb.bar.contains(px, py) {
+                return Some(CursorShape::Pointer);
+            }
+            return match self.screenshot_select.as_ref().map(|s| s.mode) {
+                Some(ScreenshotSelectMode::Window) => Some(CursorShape::Pointer),
+                _ => Some(CursorShape::Crosshair),
+            };
+        }
+
+        if self.overlay == ActiveOverlay::LockScreen {
+            return Some(CursorShape::Default);
+        }
+
+        if self.overlay == ActiveOverlay::PolkitAuth {
+            let r = self.layout.polkit_dialog;
+            let reg = PolkitDialogRegions::compute(r.size.w as f32, r.size.h as f32);
+            let lx = px - r.loc.x as f32;
+            let ly = py - r.loc.y as f32;
+            if reg.cancel_btn.contains(lx, ly) || reg.auth_btn.contains(lx, ly) {
+                return Some(CursorShape::Pointer);
+            }
+            return Some(CursorShape::Default);
+        }
+
+        if let Some(menu) = &self.open_menu {
+            if menu.item_at(px, py).is_some() {
+                return Some(CursorShape::Pointer);
+            }
+            return Some(CursorShape::Default);
+        }
+
+        if self.overlay == ActiveOverlay::Launcher {
+            return Some(CursorShape::Default);
+        }
+
+        if !panels_hidden && self.overlay == ActiveOverlay::None {
+            if py <= self.layout.topbar.size.h as f32 {
+                if let Some(tb) = &self.topbar_regions {
+                    if tb.user_btn.contains(px, py)
+                        || tb.app_btn.contains(px, py)
+                        || tb.kbd_btn.contains(px, py)
+                        || tb.tray_cluster.contains(px, py)
+                        || tb.batt_icon.contains(px, py)
+                        || tb.wifi_icon.contains(px, py)
+                        || tb.search_icon.contains(px, py)
+                        || tb.cc_icon.contains(px, py)
+                        || tb.clock_btn.contains(px, py)
+                        || tb.menus.iter().any(|(_, r)| r.contains(px, py))
+                    {
+                        return Some(CursorShape::Pointer);
+                    }
+                }
+                return Some(CursorShape::Default);
+            }
+            if self.dock_slot_at(theme, px, py).is_some() {
+                return Some(CursorShape::Pointer);
+            }
+        }
+
+        match client_status {
+            CursorImageStatus::Hidden => None,
+            CursorImageStatus::Named(icon) => Some(CursorShape::from_cursor_icon(*icon)),
+            CursorImageStatus::Surface(_) => Some(CursorShape::Default),
+        }
+    }
+
+    pub fn cursor_element(
+        &mut self,
         renderer: &mut GlesRenderer,
         loc: Point<f64, Logical>,
+        theme: &RageTheme,
+        client_status: &CursorImageStatus,
+        panels_hidden: bool,
     ) -> Option<ShellRenderElement> {
-        MemoryRenderBufferRenderElement::from_buffer(
-            renderer,
-            Point::from((loc.x, loc.y)),
-            &self.cursor_buf,
-            None,
-            None,
-            None,
-            Kind::Unspecified,
-        )
-        .ok()
-        .map(ShellRenderElement::Ui)
+        let shape = self.effective_cursor_shape(theme, client_status, panels_hidden)?;
+        self.cursor_theme
+            .render_element(renderer, shape, loc)
+            .map(ShellRenderElement::Ui)
     }
 
     fn compute_bounce_lifts(&self) -> Vec<f32> {
@@ -1363,6 +1631,7 @@ impl ShellState {
         slots.push(DockSlot {
             rect: Rect::new(x, y, icon_sz, icon_sz),
             icon: IconKind::Launcher,
+            desktop_icon: None,
             tooltip: "Launcher".into(),
             running: self.overlay == ActiveOverlay::Launcher,
             is_divider: false,
@@ -1382,6 +1651,7 @@ impl ShellState {
             slots.push(DockSlot {
                 rect: Rect::new(x, y, icon_sz, icon_sz),
                 icon,
+                desktop_icon: None,
                 tooltip: tooltip.into(),
                 running,
                 is_divider: false,
@@ -1397,22 +1667,38 @@ impl ShellState {
         }
 
         for (j, rid) in unpinned.into_iter().enumerate() {
-            let label = rid
-                .trim_end_matches(".desktop")
-                .rsplit('.')
-                .next()
-                .unwrap_or(&rid)
-                .to_string();
+            let matched_app = self.apps.iter().find(|a| {
+                a.id.eq_ignore_ascii_case(&rid)
+                    || a.id.eq_ignore_ascii_case(rid.trim_end_matches(".desktop"))
+                    || a.clean_exec()
+                        .split_whitespace()
+                        .next()
+                        .is_some_and(|bin| bin.eq_ignore_ascii_case(&rid))
+            });
+            let label = matched_app
+                .map(|a| a.name.clone())
+                .unwrap_or_else(|| {
+                    rid.trim_end_matches(".desktop")
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&rid)
+                        .to_string()
+                });
+            let desktop_icon = matched_app.and_then(|a| a.icon.clone());
+            let exec = matched_app
+                .map(|a| a.clean_exec())
+                .unwrap_or_else(|| rid.clone());
             let icon = IconKind::from_app_id(&rid);
             slots.push(DockSlot {
                 rect: Rect::new(x, y, icon_sz, icon_sz),
                 icon,
+                desktop_icon,
                 tooltip: label,
                 running: true,
                 is_divider: false,
                 action: DockAction::LaunchOrFocus {
-                    app_id: rid.clone(),
-                    exec: rid,
+                    app_id: rid,
+                    exec,
                 },
             });
             x += icon_sz;
@@ -1424,6 +1710,7 @@ impl ShellState {
         slots.push(DockSlot {
             rect: Rect::new(x, y, divider_w, icon_sz),
             icon: IconKind::Trash,
+            desktop_icon: None,
             tooltip: String::new(),
             running: false,
             is_divider: true,
@@ -1434,6 +1721,7 @@ impl ShellState {
         slots.push(DockSlot {
             rect: Rect::new(x, y, icon_sz, icon_sz),
             icon: IconKind::Trash,
+            desktop_icon: None,
             tooltip: "Trash".into(),
             running: false,
             is_divider: false,
@@ -1802,6 +2090,15 @@ impl ShellState {
             self.overlay_dirty = true;
         }
 
+        if self.overlay == ActiveOverlay::ScreenshotSelect {
+            if let Some(sel) = &mut self.screenshot_select {
+                if sel.mode == ScreenshotSelectMode::Region && sel.drag_start.is_some() {
+                    sel.drag_current = Some((px, py));
+                }
+            }
+            return true;
+        }
+
         if self.overlay == ActiveOverlay::ControlCenter && self.cc_subpanel == ControlCenterSubpanel::Main {
             if let Some(active) = self.ui.active_slider_id.clone() {
                 let reg = ControlCenterRegions::compute(&self.layout);
@@ -1833,6 +2130,28 @@ impl ShellState {
     }
 
     pub fn handle_pointer_release(&mut self) {
+        if self.overlay == ActiveOverlay::ScreenshotSelect {
+            let out_w = self.output_size.w.max(1) as f32;
+            let out_h = self.output_size.h.max(1) as f32;
+            let finalized = self.screenshot_select.as_ref().and_then(|sel| {
+                if sel.mode == ScreenshotSelectMode::Region && sel.drag_start.is_some() {
+                    sel.selection_rect(out_w, out_h)
+                        .filter(|r| r.w >= 6.0 && r.h >= 6.0)
+                } else {
+                    None
+                }
+            });
+            if let Some(rect) = finalized {
+                self.commit_screenshot_select(Some(rect));
+            } else if let Some(sel) = &mut self.screenshot_select {
+                if sel.drag_start.is_some() {
+                    sel.drag_start = None;
+                    sel.drag_current = None;
+                    self.overlay_dirty = true;
+                }
+            }
+            return;
+        }
         if self.ui.pressed_id.is_some() || self.ui.active_slider_id.is_some() {
             self.ui.pressed_id = None;
             self.ui.active_slider_id = None;
@@ -1908,6 +2227,59 @@ impl ShellState {
     ) -> ShellClickResult {
         self.ui.pointer_x = px;
         self.ui.pointer_y = py;
+
+        if self.overlay == ActiveOverlay::ScreenshotSelect {
+            if is_right_click {
+                self.cancel_screenshot_select();
+                return ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                };
+            }
+            let tb = ScreenshotToolbarRegions::compute(self.output_size.w as f32);
+            if tb.cancel_btn.contains(px, py) {
+                self.cancel_screenshot_select();
+            } else if tb.fullscreen_btn.contains(px, py) {
+                self.commit_screenshot_select(None);
+            } else if tb.region_btn.contains(px, py) {
+                if let Some(sel) = &mut self.screenshot_select {
+                    sel.mode = ScreenshotSelectMode::Region;
+                    sel.drag_start = None;
+                    sel.drag_current = None;
+                    self.overlay_dirty = true;
+                }
+            } else if tb.window_btn.contains(px, py) {
+                if let Some(sel) = &mut self.screenshot_select {
+                    sel.mode = ScreenshotSelectMode::Window;
+                    sel.drag_start = None;
+                    sel.drag_current = None;
+                    self.overlay_dirty = true;
+                }
+            } else if let Some(mode) = self.screenshot_select.as_ref().map(|s| s.mode) {
+                match mode {
+                    ScreenshotSelectMode::Region => {
+                        if let Some(sel) = &mut self.screenshot_select {
+                            sel.drag_start = Some((px, py));
+                            sel.drag_current = Some((px, py));
+                            self.overlay_dirty = true;
+                        }
+                    }
+                    ScreenshotSelectMode::Window => {
+                        let win_rect = self
+                            .screenshot_select
+                            .as_ref()
+                            .and_then(|s| s.hovered_window_rect);
+                        if let Some(r) = win_rect {
+                            self.commit_screenshot_select(Some(r));
+                        }
+                    }
+                }
+            }
+            return ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+        }
 
         if self.overlay == ActiveOverlay::LockScreen {
             let reg = rage_ui::AuthHitRegions::compute(
@@ -2787,6 +3159,36 @@ impl ShellState {
                 }
                 true
             }
+            ActiveOverlay::ScreenshotSelect => {
+                if sym == keysyms::KEY_Escape.into() {
+                    self.cancel_screenshot_select();
+                } else if sym == keysyms::KEY_Return.into() || sym == keysyms::KEY_KP_Enter.into() {
+                    let out_w = self.output_size.w.max(1) as f32;
+                    let out_h = self.output_size.h.max(1) as f32;
+                    let crop = self.screenshot_select.as_ref().and_then(|sel| match sel.mode {
+                        ScreenshotSelectMode::Region => sel.selection_rect(out_w, out_h),
+                        ScreenshotSelectMode::Window => sel.hovered_window_rect,
+                    });
+                    self.commit_screenshot_select(crop);
+                } else if ch == Some('1') {
+                    if let Some(sel) = &mut self.screenshot_select {
+                        sel.mode = ScreenshotSelectMode::Region;
+                        sel.drag_start = None;
+                        sel.drag_current = None;
+                        self.overlay_dirty = true;
+                    }
+                } else if ch == Some('2') {
+                    if let Some(sel) = &mut self.screenshot_select {
+                        sel.mode = ScreenshotSelectMode::Window;
+                        sel.drag_start = None;
+                        sel.drag_current = None;
+                        self.overlay_dirty = true;
+                    }
+                } else if ch == Some('3') {
+                    self.commit_screenshot_select(None);
+                }
+                true
+            }
         }
     }
 
@@ -2882,6 +3284,7 @@ impl ShellState {
                 self.launchpad_folder_open,
                 &mut self.auth_model,
                 self.polkit_prompt.as_ref(),
+                self.screenshot_select.as_ref(),
                 &self.notif_history,
                 &self.ui,
                 Instant::now(),
@@ -3026,6 +3429,22 @@ impl ShellState {
                 out.push(el);
             }
             return out;
+        }
+
+        if self.overlay == ActiveOverlay::ScreenshotSelect {
+            if let Some((rect, buf)) = &self.overlay_ui_buf {
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::from((rect.x as f64, rect.y as f64)),
+                    buf,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(ShellRenderElement::Ui(elem));
+                }
+            }
         }
 
         // Floating Context / TopBar PopupMenu on very top
@@ -3275,21 +3694,23 @@ impl ShellState {
         }
 
         // Overlay (Control Center or Launchpad + Folder Glass) UI + Liquid Glass + Drop Shadow
-        if let Some((rect, buf)) = &self.overlay_ui_buf {
-            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                Point::from((rect.x as f64, rect.y as f64)),
-                buf,
-                None,
-                None,
-                None,
-                Kind::Unspecified,
-            ) {
-                out.push(ShellRenderElement::Ui(elem));
+        if self.overlay != ActiveOverlay::ScreenshotSelect {
+            if let Some((rect, buf)) = &self.overlay_ui_buf {
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::from((rect.x as f64, rect.y as f64)),
+                    buf,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(ShellRenderElement::Ui(elem));
+                }
             }
         }
         match self.overlay {
-            ActiveOverlay::None | ActiveOverlay::LockScreen => {}
+            ActiveOverlay::None | ActiveOverlay::LockScreen | ActiveOverlay::ScreenshotSelect => {}
             ActiveOverlay::ControlCenter => {
                 if let Some(el) = self.make_frosted_panel(
                     self.cc_id.clone(),
@@ -3746,6 +4167,62 @@ mod tests {
         shell.handle_pointer_press(cx, cy, false, &mut theme);
         assert!(shell.notif_history.is_empty());
         assert_eq!(shell.take_notif_actions(), vec![(11, None)]);
+    }
+
+    #[test]
+    fn screenshot_region_drag_commits_crop_and_uses_crosshair_cursor() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.begin_screenshot_select(
+            ScreenshotSelectMode::Region,
+            "/tmp/test-region.png".into(),
+            false,
+        );
+        assert_eq!(shell.overlay, ActiveOverlay::ScreenshotSelect);
+
+        assert!(shell.handle_pointer_motion(120.0, 180.0, &theme, false));
+        assert_eq!(
+            shell.effective_cursor_shape(&theme, &CursorImageStatus::default_named(), false),
+            Some(CursorShape::Crosshair)
+        );
+
+        let press = shell.handle_pointer_press_masked(120.0, 180.0, false, &mut theme, false);
+        assert!(press.consumed);
+        assert!(shell.handle_pointer_motion(420.0, 380.0, &theme, false));
+        shell.handle_pointer_release();
+
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+        let done = shell
+            .take_completed_screenshot()
+            .expect("region drag should commit screenshot");
+        assert_eq!(done.path, "/tmp/test-region.png");
+        assert!(!done.include_pointer);
+        assert_eq!(done.crop, Some(Rect::new(120.0, 180.0, 300.0, 200.0)));
+    }
+
+    #[test]
+    fn screenshot_select_escape_and_right_click_cancel_cleanly() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.begin_screenshot_select(
+            ScreenshotSelectMode::Region,
+            "/tmp/cancel.png".into(),
+            true,
+        );
+        assert!(shell.handle_overlay_key(keysyms::KEY_Escape.into(), None));
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+        assert!(shell.take_screenshot_cancelled());
+        assert!(shell.take_completed_screenshot().is_none());
+
+        shell.begin_screenshot_select(
+            ScreenshotSelectMode::Window,
+            "/tmp/cancel2.png".into(),
+            true,
+        );
+        let rc = shell.handle_pointer_press_masked(300.0, 300.0, true, &mut theme, false);
+        assert!(rc.consumed);
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+        assert!(shell.take_screenshot_cancelled());
     }
 }
 

@@ -1,6 +1,6 @@
 use std::{
-    sync::{mpsc, Arc},
-    time::{Duration, Instant},
+    sync::{mpsc, Arc, Mutex},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rage_proto::{
@@ -111,16 +111,53 @@ pub struct RageState {
     theme_rx: mpsc::Receiver<ThemeSnapshot>,
     notif_rx: mpsc::Receiver<NotificationEvent>,
     tray_rx: mpsc::Receiver<Vec<String>>,
-    screenshot_rx: mpsc::Receiver<(String, mpsc::Sender<bool>)>,
-    display_mode_rx: mpsc::Receiver<(i32, i32)>,
+    shell_cmd_rx: mpsc::Receiver<ShellDbusCommand>,
+    screenshot_status: Arc<Mutex<ScreenshotStatus>>,
     sleep_lock_rx: mpsc::Receiver<()>,
-    pending_screenshot: Option<(String, mpsc::Sender<bool>)>,
+    pending_screenshot: Option<PendingScreenshot>,
+    pending_display_mode: Option<(i32, i32)>,
+    screenshot_hidden_windows: Vec<(Window, Point<i32, Logical>)>,
     polkit_rx: mpsc::Receiver<PolkitEvent>,
     polkit_result_tx: mpsc::Sender<(String, bool)>,
     polkit_result_rx: mpsc::Receiver<(String, bool)>,
     overlay_focus_taken: bool,
     input_prefs_dirty: bool,
     display_prefs_dirty: bool,
+}
+
+/// Parameters for a framebuffer screenshot capture (full output or logical crop region).
+#[derive(Debug, Clone)]
+pub struct ScreenshotRequest {
+    pub path: String,
+    pub crop: Option<rage_ui::Rect>,
+    pub include_pointer: bool,
+}
+
+/// Queued compositor screenshot job with optional synchronous D-Bus reply channel.
+pub struct PendingScreenshot {
+    pub req: ScreenshotRequest,
+    pub reply_tx: Option<mpsc::Sender<bool>>,
+}
+
+#[derive(Debug, Clone)]
+struct ScreenshotStatus {
+    state: String,
+    path: String,
+}
+
+enum ShellDbusCommand {
+    CaptureScreenSync {
+        path: String,
+        reply_tx: mpsc::Sender<bool>,
+    },
+    StartScreenshot {
+        mode: String,
+        path: String,
+        include_pointer: bool,
+        exclude_app_id: String,
+    },
+    RefreshApps,
+    SetDisplayMode(i32, i32),
 }
 
 #[derive(Debug, Clone)]
@@ -178,7 +215,11 @@ impl RageState {
         let theme_rx = spawn_theme_sync();
         let notif_rx = spawn_notification_sync();
         let tray_rx = spawn_tray_sync();
-        let (screenshot_rx, display_mode_rx) = spawn_shell_dbus_service();
+        let screenshot_status = Arc::new(Mutex::new(ScreenshotStatus {
+            state: "idle".into(),
+            path: String::new(),
+        }));
+        let shell_cmd_rx = spawn_shell_dbus_service(screenshot_status.clone());
         let sleep_lock_rx = spawn_logind_sleep_lock_watcher();
         let polkit_rx = spawn_polkit_sync();
         let (polkit_result_tx, polkit_result_rx) = mpsc::channel();
@@ -228,10 +269,12 @@ impl RageState {
             theme_rx,
             notif_rx,
             tray_rx,
-            screenshot_rx,
-            display_mode_rx,
+            shell_cmd_rx,
+            screenshot_status,
             sleep_lock_rx,
             pending_screenshot: None,
+            pending_display_mode: None,
+            screenshot_hidden_windows: Vec::new(),
             polkit_rx,
             polkit_result_tx,
             polkit_result_rx,
@@ -359,9 +402,43 @@ impl RageState {
         while let Ok(items) = self.tray_rx.try_recv() {
             self.shell.set_tray_items(items);
         }
-        if self.pending_screenshot.is_none() {
-            if let Ok(req) = self.screenshot_rx.try_recv() {
-                self.pending_screenshot = Some(req);
+        let poll_serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        while let Ok(cmd) = self.shell_cmd_rx.try_recv() {
+            match cmd {
+                ShellDbusCommand::CaptureScreenSync { path, reply_tx } => {
+                    if self.pending_screenshot.is_none() {
+                        self.pending_screenshot = Some(PendingScreenshot {
+                            req: ScreenshotRequest {
+                                path,
+                                crop: None,
+                                include_pointer: true,
+                            },
+                            reply_tx: Some(reply_tx),
+                        });
+                    } else {
+                        let _ = reply_tx.send(false);
+                    }
+                }
+                ShellDbusCommand::StartScreenshot {
+                    mode,
+                    path,
+                    include_pointer,
+                    exclude_app_id,
+                } => {
+                    self.start_screenshot_session(
+                        &mode,
+                        path,
+                        include_pointer,
+                        &exclude_app_id,
+                        poll_serial,
+                    );
+                }
+                ShellDbusCommand::RefreshApps => {
+                    self.shell.refresh_apps(true);
+                }
+                ShellDbusCommand::SetDisplayMode(w, h) => {
+                    self.pending_display_mode = Some((w, h));
+                }
             }
         }
         // Exit greeter compositor immediately once rage-greeter finishes authenticating with greetd
@@ -398,12 +475,14 @@ impl RageState {
         }
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         self.flush_polkit_actions(serial);
+        self.flush_screenshot_selection(serial);
         self.check_idle_autolock();
     }
 
     pub fn sync_overlay_keyboard_focus(&mut self, serial: smithay::utils::Serial) {
         let wants_kbd = self.session_locked
-            || self.shell.overlay == crate::shell::ActiveOverlay::PolkitAuth;
+            || self.shell.overlay == crate::shell::ActiveOverlay::PolkitAuth
+            || self.shell.overlay == crate::shell::ActiveOverlay::ScreenshotSelect;
         if wants_kbd {
             if !self.overlay_focus_taken {
                 self.overlay_focus_taken = true;
@@ -506,11 +585,162 @@ impl RageState {
             .is_some_and(|(w, _, _)| self.space.elements().last() == Some(w))
     }
 
+    /// Returns a timestamped default PNG path inside `~/Pictures/Screenshots`.
+    pub fn default_screenshot_path() -> String {
+        let base = std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir)
+            .join("Pictures/Screenshots");
+        let _ = std::fs::create_dir_all(&base);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        base.join(format!("rageos-shot-{ts}.png"))
+            .to_string_lossy()
+            .to_string()
+    }
+
+    fn set_screenshot_status(&self, state: &str, path: String) {
+        if let Ok(mut guard) = self.screenshot_status.lock() {
+            guard.state = state.to_string();
+            guard.path = path;
+        }
+    }
+
+    fn hide_windows_for_screenshot(&mut self, app_id: &str) {
+        if app_id.is_empty() {
+            return;
+        }
+        let matching: Vec<(Window, Point<i32, Logical>)> = self
+            .space
+            .elements()
+            .filter_map(|w| {
+                let (_, id) = crate::handlers::window_title_and_app_id(w);
+                if crate::handlers::matches_app_id(id.as_deref(), app_id) {
+                    let loc = self.space.element_location(w).unwrap_or_default();
+                    Some((w.clone(), loc))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for (w, loc) in matching {
+            self.space.unmap_elem(&w);
+            self.screenshot_hidden_windows.push((w, loc));
+        }
+        if !self.screenshot_hidden_windows.is_empty() {
+            self.shell.mark_backdrop_dirty();
+        }
+    }
+
+    fn restore_windows_after_screenshot(&mut self, serial: smithay::utils::Serial) {
+        if self.screenshot_hidden_windows.is_empty() {
+            return;
+        }
+        let mut last_win = None;
+        for (w, loc) in self.screenshot_hidden_windows.drain(..) {
+            self.space.map_element(w.clone(), loc, true);
+            last_win = Some(w);
+        }
+        if let Some(w) = last_win {
+            self.activate_window(&w, serial);
+        }
+        self.sync_shell_windows();
+    }
+
+    /// Starts a native fullscreen, interactive region, or interactive window screenshot session.
+    pub fn start_screenshot_session(
+        &mut self,
+        mode: &str,
+        path: String,
+        include_pointer: bool,
+        exclude_app_id: &str,
+        serial: smithay::utils::Serial,
+    ) {
+        if self.session_locked {
+            self.set_screenshot_status("cancelled", String::new());
+            return;
+        }
+        self.restore_windows_after_screenshot(serial);
+        let resolved_path = if path.trim().is_empty() {
+            Self::default_screenshot_path()
+        } else {
+            path
+        };
+        self.set_screenshot_status("pending", resolved_path.clone());
+        self.hide_windows_for_screenshot(exclude_app_id);
+
+        match mode {
+            "region" => {
+                self.shell.begin_screenshot_select(
+                    crate::shell::ScreenshotSelectMode::Region,
+                    resolved_path,
+                    include_pointer,
+                );
+            }
+            "window" => {
+                self.shell.begin_screenshot_select(
+                    crate::shell::ScreenshotSelectMode::Window,
+                    resolved_path,
+                    include_pointer,
+                );
+            }
+            _ => {
+                self.pending_screenshot = Some(PendingScreenshot {
+                    req: ScreenshotRequest {
+                        path: resolved_path,
+                        crop: None,
+                        include_pointer,
+                    },
+                    reply_tx: None,
+                });
+            }
+        }
+        self.sync_overlay_keyboard_focus(serial);
+    }
+
+    /// Transfers finalized or cancelled interactive screenshot overlay outcomes into the capture pipeline.
+    pub fn flush_screenshot_selection(&mut self, serial: smithay::utils::Serial) {
+        if let Some(done) = self.shell.take_completed_screenshot() {
+            self.pending_screenshot = Some(PendingScreenshot {
+                req: ScreenshotRequest {
+                    path: done.path,
+                    crop: done.crop,
+                    include_pointer: done.include_pointer,
+                },
+                reply_tx: None,
+            });
+            self.sync_overlay_keyboard_focus(serial);
+        } else if self.shell.take_screenshot_cancelled() {
+            self.set_screenshot_status("cancelled", String::new());
+            self.restore_windows_after_screenshot(serial);
+            self.sync_overlay_keyboard_focus(serial);
+        }
+    }
+
+    /// Completes a framebuffer screenshot job, updating D-Bus status, restoring hidden windows, and showing OSD.
+    pub fn finish_screenshot(&mut self, pending: PendingScreenshot, saved: bool) {
+        self.set_screenshot_status(
+            if saved { "saved" } else { "failed" },
+            pending.req.path.clone(),
+        );
+        if let Some(tx) = pending.reply_tx {
+            let _ = tx.send(saved);
+        }
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        self.restore_windows_after_screenshot(serial);
+        if saved {
+            self.shell
+                .show_osd(rage_ui::IconKind::Screenshot, "Screenshot Saved", None);
+        }
+    }
+
     pub fn has_pending_screenshot(&self) -> bool {
         self.pending_screenshot.is_some()
     }
 
-    pub fn take_screenshot_request(&mut self) -> Option<(String, mpsc::Sender<bool>)> {
+    pub fn take_screenshot_request(&mut self) -> Option<PendingScreenshot> {
         self.pending_screenshot.take()
     }
 
@@ -531,7 +761,7 @@ impl RageState {
 
     /// Receives pending display resolution change requests sent via `org.rageos.Shell.SetDisplayMode`.
     pub fn take_display_mode_request(&mut self) -> Option<(i32, i32)> {
-        self.display_mode_rx.try_recv().ok()
+        self.pending_display_mode.take()
     }
 
     pub fn note_user_activity(&mut self) {
@@ -755,59 +985,103 @@ fn spawn_tray_sync() -> mpsc::Receiver<Vec<String>> {
 }
 
 struct ShellDbusService {
-    screenshot_tx: mpsc::Sender<(String, mpsc::Sender<bool>)>,
-    display_mode_tx: mpsc::Sender<(i32, i32)>,
+    cmd_tx: mpsc::Sender<ShellDbusCommand>,
+    screenshot_status: Arc<Mutex<ScreenshotStatus>>,
 }
 
 #[zbus::interface(name = "org.rageos.Shell")]
 impl ShellDbusService {
     fn capture_screen(&self, path: String) -> bool {
         let (reply_tx, reply_rx) = mpsc::channel();
-        if self.screenshot_tx.send((path, reply_tx)).is_err() {
+        if self
+            .cmd_tx
+            .send(ShellDbusCommand::CaptureScreenSync { path, reply_tx })
+            .is_err()
+        {
             return false;
         }
         reply_rx
-            .recv_timeout(Duration::from_secs(3))
+            .recv_timeout(Duration::from_secs(5))
             .unwrap_or(false)
+    }
+
+    fn start_screenshot(
+        &self,
+        mode: String,
+        path: String,
+        include_pointer: bool,
+        exclude_app_id: String,
+    ) -> bool {
+        if let Ok(mut guard) = self.screenshot_status.lock() {
+            guard.state = "pending".into();
+            guard.path = path.clone();
+        }
+        self.cmd_tx
+            .send(ShellDbusCommand::StartScreenshot {
+                mode,
+                path,
+                include_pointer,
+                exclude_app_id,
+            })
+            .is_ok()
+    }
+
+    fn poll_screenshot_result(&self) -> (String, String) {
+        if let Ok(guard) = self.screenshot_status.lock() {
+            (guard.state.clone(), guard.path.clone())
+        } else {
+            ("idle".into(), String::new())
+        }
+    }
+
+    fn refresh_apps(&self) -> bool {
+        self.cmd_tx.send(ShellDbusCommand::RefreshApps).is_ok()
     }
 
     fn set_display_mode(&self, width: i32, height: i32) -> bool {
         if width < 640 || height < 480 {
             return false;
         }
-        self.display_mode_tx.send((width, height)).is_ok()
+        self.cmd_tx
+            .send(ShellDbusCommand::SetDisplayMode(width, height))
+            .is_ok()
     }
 }
 
 fn spawn_shell_dbus_service(
-) -> (
-    mpsc::Receiver<(String, mpsc::Sender<bool>)>,
-    mpsc::Receiver<(i32, i32)>,
-) {
+    screenshot_status: Arc<Mutex<ScreenshotStatus>>,
+) -> mpsc::Receiver<ShellDbusCommand> {
     let (tx, rx) = mpsc::channel();
-    let (mode_tx, mode_rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = futures_lite::future::block_on(async move {
-            let conn = zbus::connection::Builder::session()?
-                .name(SHELL_SERVICE)?
-                .serve_at(
-                    SHELL_PATH,
-                    ShellDbusService {
-                        screenshot_tx: tx,
-                        display_mode_tx: mode_tx,
-                    },
-                )?
-                .build()
-                .await?;
-            let _keep_alive = conn;
-            loop {
-                std::thread::sleep(Duration::from_secs(60));
+        for attempt in 0..10 {
+            let tx_c = tx.clone();
+            let status_c = screenshot_status.clone();
+            let res = futures_lite::future::block_on(async move {
+                let conn = zbus::connection::Builder::session()?
+                    .name(SHELL_SERVICE)?
+                    .serve_at(
+                        SHELL_PATH,
+                        ShellDbusService {
+                            cmd_tx: tx_c,
+                            screenshot_status: status_c,
+                        },
+                    )?
+                    .build()
+                    .await?;
+                let _keep_alive = conn;
+                std::future::pending::<()>().await;
+                #[allow(unreachable_code)]
+                Ok::<(), zbus::Error>(())
+            });
+            if let Err(err) = res {
+                tracing::warn!(attempt, ?err, "org.rageos.Shell D-Bus service error; retrying");
+                std::thread::sleep(Duration::from_millis(300));
+            } else {
+                break;
             }
-            #[allow(unreachable_code)]
-            Ok::<(), zbus::Error>(())
-        });
+        }
     });
-    (rx, mode_rx)
+    rx
 }
 
 /// Watches `org.freedesktop.login1.Manager.PrepareForSleep` so laptops automatically lock before suspend.

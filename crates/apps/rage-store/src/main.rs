@@ -258,6 +258,7 @@ impl RageStoreApp {
         if let Some(ok) = finished_ok {
             self.task_rx = None;
             if ok {
+                rage_sys::dbus_clients::notify_shell_refresh_apps();
                 self.refresh_installed_async();
                 self.refresh_updates_async();
                 if let Some((name, src)) = self.detail_target.clone() {

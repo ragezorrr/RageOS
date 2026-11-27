@@ -207,6 +207,43 @@ impl IconKind {
     }
 }
 
+/// Renders an application icon from its `.desktop` `Icon=` entry (XDG theme or absolute path),
+/// falling back seamlessly to RageOS's built-in squircle icon art.
+pub fn draw_desktop_app_icon(
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    desktop_icon: Option<&str>,
+    app_id: &str,
+    app_name: &str,
+) {
+    let px = rect.w.max(rect.h).round() as i32;
+    if px >= 16 {
+        let mut candidates: Vec<&str> = Vec::with_capacity(3);
+        if let Some(ic) = desktop_icon.map(str::trim).filter(|s| !s.is_empty()) {
+            candidates.push(ic);
+        }
+        let id_clean = app_id.trim();
+        if !id_clean.is_empty() && !candidates.contains(&id_clean) {
+            candidates.push(id_clean);
+        }
+        if !candidates.is_empty() {
+            if let Some(img) = load_cached_icon(&candidates, px, None) {
+                canvas.blit_premul_bgra(rect.x, rect.y, rect.w, rect.h, &img, 1.0);
+                return;
+            }
+        }
+    }
+    let kind = {
+        let by_id = IconKind::from_app_id(app_id);
+        if by_id != IconKind::FileDoc {
+            by_id
+        } else {
+            IconKind::from_app_id(app_name)
+        }
+    };
+    draw_squircle_icon(canvas, rect, kind);
+}
+
 /// Renders an application squircle icon from the XDG SVG theme (`resvg`), falling back to procedural canvas art.
 pub fn draw_squircle_icon(canvas: &mut Canvas<'_>, rect: Rect, kind: IconKind) {
     let px = rect.w.max(rect.h).round() as i32;

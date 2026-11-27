@@ -827,6 +827,7 @@ impl RageState {
             self.should_exit = true;
         }
         self.flush_polkit_actions(serial);
+        self.flush_screenshot_selection(serial);
         click.consumed
     }
 
@@ -839,6 +840,25 @@ impl RageState {
         serial: Serial,
     ) {
         self.pointer_location = pos;
+        if self.shell.overlay == crate::shell::ActiveOverlay::ScreenshotSelect {
+            let hovered = self.space.element_under(pos).and_then(|(w, _)| {
+                let geo = self.space.element_geometry(w)?;
+                let (title, app_id) = window_title_and_app_id(w);
+                Some((
+                    rage_ui::Rect::new(
+                        geo.loc.x as f32,
+                        geo.loc.y as f32,
+                        geo.size.w as f32,
+                        geo.size.h as f32,
+                    ),
+                    title.or(app_id),
+                ))
+            });
+            match hovered {
+                Some((rect, title)) => self.shell.update_screenshot_hovered_window(Some(rect), title),
+                None => self.shell.update_screenshot_hovered_window(None, None),
+            }
+        }
         let panels_hidden = self.has_fullscreen_window();
         let captured = !pointer.is_grabbed()
             && (self
@@ -914,6 +934,7 @@ impl RageState {
             self.focus_window_at_pointer(serial);
         } else if state == ButtonState::Released {
             self.shell.handle_pointer_release();
+            self.flush_screenshot_selection(serial);
             if self.session_locked || self.shell_pointer_capture {
                 self.shell_pointer_capture = false;
                 return;
@@ -1181,6 +1202,18 @@ impl RageState {
             CompositorShortcut::OpenScreenshot => {
                 crate::shell::spawn_app_command("rage-screenshot", socket_name);
             }
+            CompositorShortcut::ScreenshotRegion => {
+                let path = Self::default_screenshot_path();
+                self.start_screenshot_session("region", path, false, "", serial);
+            }
+            CompositorShortcut::ScreenshotWindow => {
+                let path = Self::default_screenshot_path();
+                self.start_screenshot_session("window", path, false, "", serial);
+            }
+            CompositorShortcut::ScreenshotFull => {
+                let path = Self::default_screenshot_path();
+                self.start_screenshot_session("fullscreen", path, true, "", serial);
+            }
             CompositorShortcut::CloseWindow => {
                 self.close_focused_window();
             }
@@ -1242,7 +1275,7 @@ fn close_window(w: &Window) {
     }
 }
 
-fn window_title_and_app_id(w: &Window) -> (Option<String>, Option<String>) {
+pub(crate) fn window_title_and_app_id(w: &Window) -> (Option<String>, Option<String>) {
     let mut out = (None, None);
     if let Some(tl) = w.toplevel() {
         with_states(tl.wl_surface(), |states| {
@@ -1268,7 +1301,7 @@ fn window_title_and_app_id(w: &Window) -> (Option<String>, Option<String>) {
     out
 }
 
-fn matches_app_id(actual: Option<&str>, target: &str) -> bool {
+pub(crate) fn matches_app_id(actual: Option<&str>, target: &str) -> bool {
     let Some(actual) = actual else {
         return false;
     };
@@ -1321,6 +1354,9 @@ pub enum CompositorShortcut {
     SnapMaximize,
     SnapRestore,
     OpenScreenshot,
+    ScreenshotRegion,
+    ScreenshotWindow,
+    ScreenshotFull,
     CloseWindow,
     MediaPlayPause,
     MediaNext,
@@ -1381,12 +1417,24 @@ pub fn classify_shortcut(
         return Some(CompositorShortcut::BrightnessDown);
     }
     if has(keysyms::KEY_Print) {
+        if modifiers.shift {
+            return Some(CompositorShortcut::ScreenshotRegion);
+        }
+        if modifiers.alt {
+            return Some(CompositorShortcut::ScreenshotWindow);
+        }
+        if modifiers.ctrl {
+            return Some(CompositorShortcut::ScreenshotFull);
+        }
         return Some(CompositorShortcut::OpenScreenshot);
     }
     if modifiers.alt && has(keysyms::KEY_F4) {
         return Some(CompositorShortcut::CloseWindow);
     }
     if modifiers.logo {
+        if modifiers.shift && (has(keysyms::KEY_s) || has(keysyms::KEY_S)) {
+            return Some(CompositorShortcut::ScreenshotRegion);
+        }
         if has(keysyms::KEY_q) || has(keysyms::KEY_Q) {
             return Some(CompositorShortcut::CloseWindow);
         }

@@ -216,6 +216,9 @@ fn icon_search_roots() -> Vec<PathBuf> {
     let mut roots = Vec::new();
     if let Ok(home) = std::env::var("HOME") {
         roots.push(PathBuf::from(&home).join(".local/share/icons/RageOS"));
+        roots.push(PathBuf::from(&home).join(".local/share/icons/hicolor"));
+        roots.push(PathBuf::from(&home).join(".local/share/icons"));
+        roots.push(PathBuf::from(&home).join(".local/share/flatpak/exports/share/icons/hicolor"));
     }
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd.join("assets/icons"));
@@ -230,6 +233,7 @@ fn icon_search_roots() -> Vec<PathBuf> {
     roots.push(PathBuf::from("/usr/share/icons/hicolor"));
     roots.push(PathBuf::from("/usr/share/icons/Adwaita"));
     roots.push(PathBuf::from("/usr/share/pixmaps"));
+    roots.push(PathBuf::from("/var/lib/flatpak/exports/share/icons/hicolor"));
     roots
 }
 
@@ -242,9 +246,30 @@ struct IconCacheKey {
 
 static ICON_CACHE: OnceLock<Mutex<HashMap<IconCacheKey, Option<PremulImage>>>> = OnceLock::new();
 
+/// Clears cached icon-lookup misses (`None`) so newly installed applications immediately get icons.
+pub fn invalidate_missing_icons() {
+    if let Some(cache) = ICON_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.retain(|_, val| val.is_some());
+        }
+    }
+}
+
 fn find_icon_file(name: &str) -> Option<PathBuf> {
-    let clean = name.trim().trim_end_matches(".svg").trim_end_matches(".png");
-    if clean.is_empty() || clean.contains("..") || clean.contains('/') || clean.contains('\\') {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\\') {
+        return None;
+    }
+    // Support absolute paths directly specified in `.desktop` `Icon=` fields.
+    if trimmed.starts_with('/') {
+        let p = PathBuf::from(trimmed);
+        if p.is_file() {
+            return Some(p);
+        }
+        return None;
+    }
+    let clean = trimmed.trim_end_matches(".svg").trim_end_matches(".png");
+    if clean.is_empty() || clean.contains('/') {
         return None;
     }
     let svg_subdirs = [
@@ -265,10 +290,11 @@ fn find_icon_file(name: &str) -> Option<PathBuf> {
         "mimetypes/scalable",
     ];
     let png_subdirs = [
+        "256x256/apps",
         "128x128/apps",
+        "512x512/apps",
         "64x64/apps",
         "48x48/apps",
-        "256x256/apps",
     ];
     for root in icon_search_roots() {
         for sub in svg_subdirs {
@@ -357,25 +383,49 @@ pub fn save_rgba_png(
     rgba: &[u8],
     flip_y: bool,
 ) -> Result<(), String> {
+    save_rgba_png_cropped(path, width, height, rgba, flip_y, None)
+}
+
+/// Saves a full or cropped `(x, y, w, h)` rectangle from raw RGBA8888 pixels to a PNG file in pure Rust.
+pub fn save_rgba_png_cropped(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    flip_y: bool,
+    crop: Option<(u32, u32, u32, u32)>,
+) -> Result<(), String> {
     let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
     if width == 0 || height == 0 || rgba.len() < expected {
         return Err("invalid RGBA buffer dimensions".into());
     }
+    let (cx, cy, cw, ch) = match crop {
+        Some((x, y, w, h)) => {
+            let x = x.min(width.saturating_sub(1));
+            let y = y.min(height.saturating_sub(1));
+            let w = w.max(1).min(width - x);
+            let h = h.max(1).min(height - y);
+            (x, y, w, h)
+        }
+        None => (0, 0, width, height),
+    };
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    let mut out = vec![0u8; expected];
-    let row_bytes = (width as usize) * 4;
-    if flip_y {
-        for y in 0..(height as usize) {
-            let src_row = (height as usize - 1 - y) * row_bytes;
-            let dst_row = y * row_bytes;
-            out[dst_row..dst_row + row_bytes].copy_from_slice(&rgba[src_row..src_row + row_bytes]);
-        }
-    } else {
-        out.copy_from_slice(&rgba[..expected]);
+    let src_row_bytes = (width as usize) * 4;
+    let dst_row_bytes = (cw as usize) * 4;
+    let mut out = vec![0u8; (ch as usize).saturating_mul(dst_row_bytes)];
+    for row in 0..(ch as usize) {
+        let src_y = if flip_y {
+            (height as usize) - 1 - (cy as usize + row)
+        } else {
+            cy as usize + row
+        };
+        let src_off = src_y * src_row_bytes + (cx as usize) * 4;
+        let dst_off = row * dst_row_bytes;
+        out[dst_off..dst_off + dst_row_bytes].copy_from_slice(&rgba[src_off..src_off + dst_row_bytes]);
     }
-    let img = image::RgbaImage::from_raw(width, height, out)
+    let img = image::RgbaImage::from_raw(cw, ch, out)
         .ok_or_else(|| "failed to construct RgbaImage".to_string())?;
     img.save(path).map_err(|e| e.to_string())
 }
@@ -399,5 +449,26 @@ mod tests {
         assert_eq!(img.data[idx + 1], 133);
         assert_eq!(img.data[idx + 2], 51);
         assert_eq!(img.data[idx + 3], 255);
+    }
+
+    #[test]
+    fn saves_cropped_rgba_png_with_exact_subregion_pixels() {
+        // 4x4 RGBA image where pixel (x, y) stores (x * 40, y * 50, 200, 255)
+        let mut rgba = Vec::with_capacity(4 * 4 * 4);
+        for y in 0..4u8 {
+            for x in 0..4u8 {
+                rgba.extend_from_slice(&[x * 40, y * 50, 200, 255]);
+            }
+        }
+        let path = std::env::temp_dir().join("rageos-crop-test.png");
+        save_rgba_png_cropped(&path, 4, 4, &rgba, false, Some((1, 2, 2, 2)))
+            .expect("cropped png should save");
+        let decoded = image::open(&path).expect("saved png should decode").to_rgba8();
+        let _ = fs::remove_file(&path);
+        assert_eq!(decoded.dimensions(), (2, 2));
+        // Top-left of crop corresponds to source (1, 2)
+        assert_eq!(decoded.get_pixel(0, 0).0, [40, 100, 200, 255]);
+        // Bottom-right of crop corresponds to source (2, 3)
+        assert_eq!(decoded.get_pixel(1, 1).0, [80, 150, 200, 255]);
     }
 }

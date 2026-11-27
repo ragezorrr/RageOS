@@ -180,6 +180,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                             state.set_session_locked(locked);
                         }
                         state.flush_polkit_actions(serial);
+                        state.flush_screenshot_selection(serial);
                     }
                 }
                 InputEvent::PointerMotionAbsolute { event } => {
@@ -260,7 +261,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
 
             let clear_color = state.theme.palette().desktop_fallback_bg.to_array();
-            if let Some((path, reply_tx)) = state.take_screenshot_request() {
+            if let Some(pending) = state.take_screenshot_request() {
                 // Render screenshot via offscreen GlesTexture so wl_egl_window never loses its surface mid-frame.
                 let renderer = backend.renderer();
                 let hide_shell = state.has_fullscreen_window();
@@ -276,9 +277,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     state.shell.window_shadow_elements(&state.space, &state.theme)
                 };
                 let mut elems: Vec<DesktopElements> =
-                    Vec::with_capacity(shell_elems.len() + win_elems.len() + win_shadows.len() + 2);
+                    Vec::with_capacity(shell_elems.len() + win_elems.len() + win_shadows.len() + 3);
                 if let Some(nc) = state.shell.night_color_element() {
                     elems.push(DesktopElements::Shell(nc));
+                }
+                if pending.req.include_pointer {
+                    if let Some(cur) = state.shell.cursor_element(
+                        renderer,
+                        state.pointer_location,
+                        &state.theme,
+                        &state.cursor_status,
+                        hide_shell,
+                    ) {
+                        elems.push(DesktopElements::Shell(cur));
+                    }
                 }
                 elems.extend(shell_elems.into_iter().map(DesktopElements::Shell));
                 elems.extend(win_elems.into_iter().map(DesktopElements::Space));
@@ -295,6 +307,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     Size::from((out_phys.w.max(1), out_phys.h.max(1)));
                 let full_dmg = [Rectangle::from_size(out_phys)];
                 let region = Rectangle::from_size(buf_sz);
+                let phys_crop = pending.req.crop.map(|r| {
+                    let max_w = out_phys.w.max(1) as u32;
+                    let max_h = out_phys.h.max(1) as u32;
+                    let x = ((r.x as f64 * out_scale).round().max(0.0) as u32)
+                        .min(max_w.saturating_sub(1));
+                    let y = ((r.y as f64 * out_scale).round().max(0.0) as u32)
+                        .min(max_h.saturating_sub(1));
+                    let w = ((r.w as f64 * out_scale).round().max(1.0) as u32).min(max_w - x);
+                    let h = ((r.h as f64 * out_scale).round().max(1.0) as u32).min(max_h - y);
+                    (x, y, w, h)
+                });
                 let saved = Offscreen::<GlesTexture>::create_buffer(
                     renderer,
                     smithay::backend::allocator::Fourcc::Abgr8888,
@@ -314,22 +337,26 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         smithay::backend::allocator::Fourcc::Abgr8888,
                     )?;
                     let bytes = renderer.map_texture(&mapping)?;
-                    Ok(rage_ui::save_rgba_png(
-                        std::path::Path::new(&path),
+                    match rage_ui::save_rgba_png_cropped(
+                        std::path::Path::new(&pending.req.path),
                         out_phys.w.max(1) as u32,
                         out_phys.h.max(1) as u32,
                         bytes,
                         false,
-                    )
-                    .is_ok())
+                        phys_crop,
+                    ) {
+                        Ok(()) => Ok(true),
+                        Err(err) => {
+                            tracing::warn!(path = %pending.req.path, %err, "Failed to save screenshot PNG");
+                            Ok(false)
+                        }
+                    }
                 })
-                .unwrap_or(false);
-                let _ = reply_tx.send(saved);
-                if saved {
-                    state
-                        .shell
-                        .show_osd(rage_ui::IconKind::Screenshot, "Screenshot Saved", None);
-                }
+                .unwrap_or_else(|err| {
+                    tracing::warn!(?err, "Offscreen winit screenshot render failed");
+                    false
+                });
+                state.finish_screenshot(pending, saved);
             }
 
             {

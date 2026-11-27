@@ -1,9 +1,11 @@
 //! XDG Desktop Entry parser and application scanner for Dock and Launcher.
 
 use std::{
-    collections::HashMap,
+    collections::{hash_map::DefaultHasher, HashMap},
     fs,
+    hash::{Hash, Hasher},
     path::{Path, PathBuf},
+    time::UNIX_EPOCH,
 };
 
 use serde::{Deserialize, Serialize};
@@ -89,39 +91,121 @@ pub fn parse_desktop_entry(id: &str, path: &Path, content: &str) -> Option<Deskt
     })
 }
 
-/// Scans standard XDG application directories (`XDG_DATA_HOME` + `/usr/share/applications`).
-pub fn scan_applications() -> Vec<DesktopEntry> {
+/// Returns standard XDG application directories in user-override priority order.
+pub fn application_dirs() -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
-        dirs.push(PathBuf::from(data_home).join("applications"));
-    } else if let Some(home) = std::env::var_os("HOME") {
-        dirs.push(PathBuf::from(home).join(".local/share/applications"));
-    }
-    dirs.push(PathBuf::from("/usr/local/share/applications"));
-    dirs.push(PathBuf::from("/usr/share/applications"));
+    let mut push_unique = |p: PathBuf| {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    };
 
-    let mut seen: HashMap<String, DesktopEntry> = HashMap::new();
-    for dir in dirs {
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        for item in entries.flatten() {
-            let path = item.path();
-            if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
-                continue;
-            }
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-                continue;
-            };
-            if seen.contains_key(stem) {
-                continue;
-            }
-            if let Ok(content) = fs::read_to_string(&path) {
-                if let Some(parsed) = parse_desktop_entry(stem, &path, &content) {
-                    seen.insert(stem.to_string(), parsed);
-                }
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME") {
+        if !data_home.is_empty() {
+            push_unique(PathBuf::from(data_home).join("applications"));
+        }
+    } else if let Some(home) = std::env::var_os("HOME") {
+        let home_path = PathBuf::from(home);
+        push_unique(home_path.join(".local/share/applications"));
+        push_unique(home_path.join(".local/share/flatpak/exports/share/applications"));
+    }
+
+    if let Some(xdg_dirs) = std::env::var_os("XDG_DATA_DIRS") {
+        for base in std::env::split_paths(&xdg_dirs) {
+            if !base.as_os_str().is_empty() {
+                push_unique(base.join("applications"));
             }
         }
+    }
+
+    push_unique(PathBuf::from("/usr/local/share/applications"));
+    push_unique(PathBuf::from("/usr/share/applications"));
+    push_unique(PathBuf::from("/var/lib/flatpak/exports/share/applications"));
+    dirs
+}
+
+/// Computes a fast filesystem fingerprint across all XDG `applications/` directories so the
+/// compositor detects newly installed or removed `.desktop` files without polling file contents.
+pub fn applications_fingerprint() -> u64 {
+    let mut hasher = DefaultHasher::new();
+    for dir in application_dirs() {
+        dir.hash(&mut hasher);
+        let Ok(meta) = fs::metadata(&dir) else {
+            0u8.hash(&mut hasher);
+            continue;
+        };
+        1u8.hash(&mut hasher);
+        if let Ok(mtime) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))) {
+            mtime.as_secs().hash(&mut hasher);
+            mtime.subsec_nanos().hash(&mut hasher);
+        }
+        if let Ok(entries) = fs::read_dir(&dir) {
+            let mut names: Vec<String> = Vec::new();
+            for item in entries.flatten() {
+                let name = item.file_name();
+                if let Some(s) = name.to_str() {
+                    if s.ends_with(".desktop") {
+                        names.push(s.to_string());
+                    } else if item.file_type().is_ok_and(|ft| ft.is_dir()) && !s.starts_with('.') {
+                        let sub = item.path();
+                        if let Ok(sm) = fs::metadata(&sub) {
+                            names.push(format!(
+                                "d:{s}:{}",
+                                sm.modified()
+                                    .ok()
+                                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                                    .map(|d| d.as_secs())
+                                    .unwrap_or(0)
+                            ));
+                        }
+                    }
+                }
+            }
+            names.sort();
+            names.hash(&mut hasher);
+        }
+    }
+    hasher.finish()
+}
+
+fn scan_desktop_dir(dir: &Path, depth: usize, seen: &mut HashMap<String, DesktopEntry>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for item in entries.flatten() {
+        let path = item.path();
+        if depth > 0 && item.file_type().is_ok_and(|ft| ft.is_dir()) {
+            let hidden = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with('.'));
+            if !hidden {
+                scan_desktop_dir(&path, depth - 1, seen);
+            }
+            continue;
+        }
+        if path.extension().and_then(|e| e.to_str()) != Some("desktop") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if seen.contains_key(stem) {
+            continue;
+        }
+        if let Ok(content) = fs::read_to_string(&path) {
+            if let Some(parsed) = parse_desktop_entry(stem, &path, &content) {
+                seen.insert(stem.to_string(), parsed);
+            }
+        }
+    }
+}
+
+/// Scans standard XDG application directories (`XDG_DATA_HOME`, `XDG_DATA_DIRS`, `/usr/share/applications`, Flatpak).
+pub fn scan_applications() -> Vec<DesktopEntry> {
+    let mut seen: HashMap<String, DesktopEntry> = HashMap::new();
+    for dir in application_dirs() {
+        scan_desktop_dir(&dir, 1, &mut seen);
     }
 
     let mut list: Vec<_> = seen.into_values().collect();
@@ -171,5 +255,14 @@ Terminal=false
     fn skips_hidden_entries() {
         let raw = "[Desktop Entry]\nType=Application\nName=Hidden\nExec=foo\nNoDisplay=true\n";
         assert!(parse_desktop_entry("hidden", Path::new("/tmp/h.desktop"), raw).is_none());
+    }
+
+    #[test]
+    fn application_dirs_includes_system_applications_and_fingerprint_is_deterministic() {
+        let dirs = application_dirs();
+        assert!(dirs.iter().any(|d| d == Path::new("/usr/share/applications")));
+        let fp1 = applications_fingerprint();
+        let fp2 = applications_fingerprint();
+        assert_eq!(fp1, fp2);
     }
 }

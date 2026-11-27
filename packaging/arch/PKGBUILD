@@ -8,7 +8,7 @@ pkgname=(
     'rage-installer'
     'rage-desktop'
 )
-pkgver=0.1.2
+pkgver=0.1.3
 pkgrel=1
 pkgdesc='Pure-Rust Wayland desktop environment and apps for Arch Linux'
 arch=('x86_64')

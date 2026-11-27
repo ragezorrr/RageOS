@@ -15,10 +15,10 @@ pub use app::{
 };
 pub use auth_ui::{render_auth_screen, AuthClickAction, AuthHitRegions, AuthModel};
 pub use canvas::{Canvas, FontCache};
-pub use icons::{draw_glyph_icon, draw_squircle_icon, IconKind};
+pub use icons::{draw_desktop_app_icon, draw_glyph_icon, draw_squircle_icon, IconKind};
 pub use media::{
-    load_cached_icon, load_image_file, render_svg_bytes, resolve_asset_path, save_rgba_png,
-    PremulImage,
+    invalidate_missing_icons, load_cached_icon, load_image_file, render_svg_bytes,
+    resolve_asset_path, save_rgba_png, save_rgba_png_cropped, PremulImage,
 };
 pub use rage_proto::ThemeSnapshot;
 pub use smithay_client_toolkit::seat::keyboard::Keysym;

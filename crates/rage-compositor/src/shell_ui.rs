@@ -7,8 +7,8 @@ use std::time::Instant;
 use rage_sys::desktop_apps::DesktopEntry;
 use rage_theme::{Color, RageTheme, ThemeMode};
 use rage_ui::{
-    draw_glyph_icon, draw_squircle_icon, render_auth_screen, AuthModel, Canvas, FontCache,
-    IconKind, PremulImage, Rect, UiInteraction,
+    draw_desktop_app_icon, draw_glyph_icon, draw_squircle_icon, render_auth_screen, AuthModel,
+    Canvas, FontCache, IconKind, PremulImage, Rect, UiInteraction,
 };
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
@@ -17,7 +17,8 @@ use smithay::{
 
 use crate::shell::{
     ActiveOverlay, ControlCenterSubpanel, DockSlot, LaunchpadItem, NotificationHistoryItem,
-    PolkitPromptState, PopupMenu, ShellLayout, ShellModel,
+    PolkitPromptState, PopupMenu, ScreenshotSelectMode, ScreenshotSelectState, ShellLayout,
+    ShellModel,
 };
 
 /// Extra space above and around the Dock buffer reserved for magnification overhang, bounce lift, and tooltips.
@@ -535,7 +536,17 @@ pub fn render_dock_buffer(
         };
         let ix = cx - draw_sz * 0.5;
         let draw_iy = iy - (draw_sz - size) * 0.5;
-        draw_squircle_icon(&mut canvas, Rect::new(ix, draw_iy, draw_sz, draw_sz), slot.icon);
+        if let Some(desk_icon) = slot.desktop_icon.as_deref() {
+            draw_desktop_app_icon(
+                &mut canvas,
+                Rect::new(ix, draw_iy, draw_sz, draw_sz),
+                Some(desk_icon),
+                &slot.tooltip,
+                &slot.tooltip,
+            );
+        } else {
+            draw_squircle_icon(&mut canvas, Rect::new(ix, draw_iy, draw_sz, draw_sz), slot.icon);
+        }
 
         if slot.running && dock_hidden_offset < 18.0 {
             let dot_y = DOCK_TOOLTIP_HEADROOM as f32 + layout.dock.size.h as f32 - 6.5 + dock_hidden_offset;
@@ -976,7 +987,49 @@ impl NotificationCenterRegions {
     }
 }
 
-/// Rasterizes active overlay foreground (`ControlCenter`, `NotificationCenter`, `Launcher`, `PolkitAuth`, or `LockScreen`).
+/// Interactive toolbar geometry for the native fullscreen screenshot region/window selector.
+#[derive(Debug, Clone, Copy)]
+pub struct ScreenshotToolbarRegions {
+    pub bar: Rect,
+    pub region_btn: Rect,
+    pub window_btn: Rect,
+    pub fullscreen_btn: Rect,
+    pub cancel_btn: Rect,
+}
+
+impl ScreenshotToolbarRegions {
+    pub fn compute(screen_w: f32) -> Self {
+        let bar_w = 436.0_f32.min((screen_w - 24.0).max(280.0));
+        let bar_h = 44.0_f32;
+        let bx = ((screen_w - bar_w) * 0.5).max(12.0);
+        let by = 22.0_f32;
+        let pad = 6.0_f32;
+        let gap = 6.0_f32;
+        let inner_w = bar_w - pad * 2.0 - gap * 3.0;
+        let btn_h = bar_h - pad * 2.0;
+        let region_w = (inner_w * 0.24).round();
+        let window_w = (inner_w * 0.24).round();
+        let full_w = (inner_w * 0.30).round();
+        let cancel_w = (inner_w - region_w - window_w - full_w).max(52.0);
+
+        let x0 = bx + pad;
+        let x1 = x0 + region_w + gap;
+        let x2 = x1 + window_w + gap;
+        let x3 = x2 + full_w + gap;
+        let y0 = by + pad;
+
+        Self {
+            bar: Rect::new(bx, by, bar_w, bar_h),
+            region_btn: Rect::new(x0, y0, region_w, btn_h),
+            window_btn: Rect::new(x1, y0, window_w, btn_h),
+            fullscreen_btn: Rect::new(x2, y0, full_w, btn_h),
+            cancel_btn: Rect::new(x3, y0, cancel_w, btn_h),
+        }
+    }
+}
+
+/// Rasterizes active overlay foreground (`ControlCenter`, `NotificationCenter`, `Launcher`,
+/// `PolkitAuth`, `LockScreen`, or `ScreenshotSelect`).
 #[allow(clippy::too_many_arguments)]
 pub fn render_overlay_buffer(
     overlay: ActiveOverlay,
@@ -990,6 +1043,7 @@ pub fn render_overlay_buffer(
     launchpad_folder_open: Option<usize>,
     auth_model: &mut AuthModel,
     polkit_prompt: Option<&PolkitPromptState>,
+    screenshot_select: Option<&ScreenshotSelectState>,
     notif_history: &[NotificationHistoryItem],
     ui: &UiInteraction,
     now: Instant,
@@ -1358,7 +1412,13 @@ pub fn render_overlay_buffer(
                                 let mc = mi % 3;
                                 let mx = ix + pad + mc as f32 * (mini + mgap);
                                 let my = iy + pad + mr as f32 * (mini + mgap);
-                                rage_ui::draw_squircle_icon(&mut canvas, Rect::new(mx, my, mini, mini), IconKind::from_app_id(&sub.name));
+                                draw_desktop_app_icon(
+                                    &mut canvas,
+                                    Rect::new(mx, my, mini, mini),
+                                    sub.icon.as_deref(),
+                                    &sub.id,
+                                    &sub.name,
+                                );
                             }
                             let lw = fonts.measure_width(title, 12.5);
                             canvas.draw_text(fonts, title, tx + (m.cell_w - lw) * 0.5, iy + isz + 18.0, 12.5, white);
@@ -1626,6 +1686,211 @@ pub fn render_overlay_buffer(
             let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
             Some((Rect::new(r.loc.x as f32, r.loc.y as f32, wf, hf), buf))
         }
+        ActiveOverlay::ScreenshotSelect => {
+            let sel_state = screenshot_select?;
+            let w = layout.fullscreen.size.w.max(1);
+            let h = layout.fullscreen.size.h.max(1);
+            let wf = w as f32;
+            let hf = h as f32;
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            let mut canvas = Canvas::new(w, h, &mut pixels);
+            let palette = theme.palette();
+            let white = Color::from_rgb_hex(0xFFFFFF);
+            let veil = Color::from_rgba8(8, 10, 18, 122);
+
+            let active_rect = match sel_state.mode {
+                ScreenshotSelectMode::Region => sel_state.selection_rect(wf, hf),
+                ScreenshotSelectMode::Window => sel_state.hovered_window_rect.map(|r| {
+                    let x0 = r.x.clamp(0.0, wf);
+                    let y0 = r.y.clamp(0.0, hf);
+                    let x1 = (r.x + r.w).clamp(x0, wf);
+                    let y1 = (r.y + r.h).clamp(y0, hf);
+                    Rect::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
+                }),
+            };
+
+            if let Some(r) = active_rect {
+                // Dim only the 4 strips outside the selected rectangle so inside stays 100% clear
+                if r.y > 0.0 {
+                    canvas.fill_rounded_rect(0.0, 0.0, wf, r.y, 0.0, veil);
+                }
+                let bottom_y = r.y + r.h;
+                if bottom_y < hf {
+                    canvas.fill_rounded_rect(0.0, bottom_y, wf, hf - bottom_y, 0.0, veil);
+                }
+                if r.x > 0.0 {
+                    canvas.fill_rounded_rect(0.0, r.y, r.x, r.h, 0.0, veil);
+                }
+                let right_x = r.x + r.w;
+                if right_x < wf {
+                    canvas.fill_rounded_rect(right_x, r.y, wf - right_x, r.h, 0.0, veil);
+                }
+
+                // Subtle rule-of-thirds guides for large region drags
+                if sel_state.mode == ScreenshotSelectMode::Region && r.w >= 96.0 && r.h >= 96.0 {
+                    let guide = white.with_alpha(0.22);
+                    let t1x = r.x + r.w / 3.0;
+                    let t2x = r.x + r.w * 2.0 / 3.0;
+                    let t1y = r.y + r.h / 3.0;
+                    let t2y = r.y + r.h * 2.0 / 3.0;
+                    canvas.draw_line(t1x, r.y + 2.0, t1x, r.y + r.h - 2.0, 1.0, guide);
+                    canvas.draw_line(t2x, r.y + 2.0, t2x, r.y + r.h - 2.0, 1.0, guide);
+                    canvas.draw_line(r.x + 2.0, t1y, r.x + r.w - 2.0, t1y, 1.0, guide);
+                    canvas.draw_line(r.x + 2.0, t2y, r.x + r.w - 2.0, t2y, 1.0, guide);
+                }
+
+                // Dual-contrast selection border + accent corner brackets
+                let border_r = if sel_state.mode == ScreenshotSelectMode::Window { 8.0 } else { 2.0 };
+                canvas.stroke_rounded_rect(
+                    (r.x - 1.0).max(0.0),
+                    (r.y - 1.0).max(0.0),
+                    (r.w + 2.0).min(wf),
+                    (r.h + 2.0).min(hf),
+                    border_r,
+                    1.5,
+                    Color::from_rgba8(0, 0, 0, 130),
+                );
+                canvas.stroke_rounded_rect(
+                    r.x,
+                    r.y,
+                    r.w,
+                    r.h,
+                    border_r,
+                    2.0,
+                    if sel_state.mode == ScreenshotSelectMode::Window {
+                        palette.accent
+                    } else {
+                        white.with_alpha(0.95)
+                    },
+                );
+
+                // Crisp accent corner L-handles in Region mode
+                if sel_state.mode == ScreenshotSelectMode::Region && r.w >= 20.0 && r.h >= 20.0 {
+                    let arm = 14.0_f32.min(r.w * 0.35).min(r.h * 0.35);
+                    let acc = palette.accent;
+                    let rx = r.x + r.w;
+                    let by = r.y + r.h;
+                    // Top-left
+                    canvas.draw_line(r.x, r.y, r.x + arm, r.y, 3.0, acc);
+                    canvas.draw_line(r.x, r.y, r.x, r.y + arm, 3.0, acc);
+                    // Top-right
+                    canvas.draw_line(rx - arm, r.y, rx, r.y, 3.0, acc);
+                    canvas.draw_line(rx, r.y, rx, r.y + arm, 3.0, acc);
+                    // Bottom-left
+                    canvas.draw_line(r.x, by, r.x + arm, by, 3.0, acc);
+                    canvas.draw_line(r.x, by - arm, r.x, by, 3.0, acc);
+                    // Bottom-right
+                    canvas.draw_line(rx - arm, by, rx, by, 3.0, acc);
+                    canvas.draw_line(rx, by - arm, rx, by, 3.0, acc);
+                }
+
+                // Live W x H (and window title) dimension badge
+                let dim_text = match (sel_state.mode, sel_state.hovered_window_title.as_deref()) {
+                    (ScreenshotSelectMode::Window, Some(t)) if !t.is_empty() => {
+                        let short = fonts.elide_text(t, 180.0, 12.0, true);
+                        format!("{short} · {} × {}", r.w.round() as i32, r.h.round() as i32)
+                    }
+                    _ => format!("{} × {}", r.w.round() as i32, r.h.round() as i32),
+                };
+                let tw = fonts.measure_width_bold(&dim_text, 12.0);
+                let pill_w = tw + 18.0;
+                let pill_h = 24.0;
+                let px = r.x.clamp(10.0, (wf - pill_w - 10.0).max(10.0));
+                let py = if r.y >= pill_h + 10.0 {
+                    r.y - pill_h - 6.0
+                } else {
+                    (r.y + 8.0).min(hf - pill_h - 10.0)
+                };
+                canvas.fill_continuous_rect(px, py, pill_w, pill_h, 8.0, Color::from_rgba8(18, 20, 28, 224));
+                canvas.stroke_continuous_rect(px, py, pill_w, pill_h, 8.0, 1.0, white.with_alpha(0.22));
+                canvas.draw_text_bold(fonts, &dim_text, px + 9.0, py + 16.0, 12.0, white);
+            } else {
+                canvas.fill_rounded_rect(0.0, 0.0, wf, hf, 0.0, Color::from_rgba8(8, 10, 18, 108));
+            }
+
+            // Floating HUD toolbar (hidden only while actively dragging a region across the top)
+            let dragging_near_bar = sel_state.drag_start.is_some()
+                && active_rect.is_some_and(|r| r.y < 82.0);
+            if !dragging_near_bar {
+                let tb = ScreenshotToolbarRegions::compute(wf);
+                canvas.fill_continuous_rect(
+                    tb.bar.x,
+                    tb.bar.y + 3.0,
+                    tb.bar.w,
+                    tb.bar.h,
+                    14.0,
+                    Color::from_rgba8(0, 0, 0, 84),
+                );
+                canvas.fill_continuous_rect(
+                    tb.bar.x,
+                    tb.bar.y,
+                    tb.bar.w,
+                    tb.bar.h,
+                    14.0,
+                    Color::from_rgba8(24, 27, 36, 234),
+                );
+                canvas.stroke_continuous_rect(
+                    tb.bar.x,
+                    tb.bar.y,
+                    tb.bar.w,
+                    tb.bar.h,
+                    14.0,
+                    1.0,
+                    white.with_alpha(0.18),
+                );
+
+                let btns = [
+                    (tb.region_btn, "Region", sel_state.mode == ScreenshotSelectMode::Region, false),
+                    (tb.window_btn, "Window", sel_state.mode == ScreenshotSelectMode::Window, false),
+                    (tb.fullscreen_btn, "Full Screen", false, false),
+                    (tb.cancel_btn, "Cancel", false, true),
+                ];
+                for (rect, label, active, danger) in btns {
+                    let hovered = rect.contains(ui.pointer_x, ui.pointer_y);
+                    let bg = if active {
+                        palette.accent
+                    } else if hovered && danger {
+                        Color::from_rgba8(229, 72, 77, 200)
+                    } else if hovered {
+                        white.with_alpha(0.18)
+                    } else {
+                        Color::from_rgba8(255, 255, 255, 14)
+                    };
+                    canvas.fill_continuous_rect(rect.x, rect.y, rect.w, rect.h, 9.0, bg);
+                    let lw = fonts.measure_width_bold(label, 12.5);
+                    canvas.draw_text_bold(
+                        fonts,
+                        label,
+                        rect.x + (rect.w - lw) * 0.5,
+                        rect.y + 20.5,
+                        12.5,
+                        white,
+                    );
+                }
+
+                if sel_state.drag_start.is_none() {
+                    let hint = match sel_state.mode {
+                        ScreenshotSelectMode::Region => "Drag to select region · Enter for full screen · Esc to cancel",
+                        ScreenshotSelectMode::Window => "Click any window to capture · Esc to cancel",
+                    };
+                    let hw = fonts.measure_width(hint, 12.0);
+                    let hx = ((wf - hw - 24.0) * 0.5).max(12.0);
+                    let hy = tb.bar.y + tb.bar.h + 10.0;
+                    canvas.fill_continuous_rect(
+                        hx,
+                        hy,
+                        hw + 24.0,
+                        26.0,
+                        10.0,
+                        Color::from_rgba8(18, 20, 28, 192),
+                    );
+                    canvas.draw_text(fonts, hint, hx + 12.0, hy + 17.0, 12.0, white.with_alpha(0.90));
+                }
+            }
+
+            let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+            Some((Rect::new(0.0, 0.0, wf, hf), buf))
+        }
     }
 }
 
@@ -1693,30 +1958,17 @@ fn draw_launchpad_app_cell(
     let icon_sz = if hovered { base_icon * 1.07 } else { base_icon };
     let ix = tx + (cell_w - icon_sz) * 0.5;
     let iy = ty + 8.0 - if hovered { 2.0 } else { 0.0 };
-    rage_ui::draw_squircle_icon(canvas, Rect::new(ix, iy, icon_sz, icon_sz), IconKind::from_app_id(&app.name));
+    draw_desktop_app_icon(
+        canvas,
+        Rect::new(ix, iy, icon_sz, icon_sz),
+        app.icon.as_deref(),
+        &app.id,
+        &app.name,
+    );
 
     let label = fonts.elide_text(&app.name, cell_w - 8.0, 12.5, false);
     let lw = fonts.measure_width(&label, 12.5);
     canvas.draw_text(fonts, &label, tx + (cell_w - lw) * 0.5, iy + icon_sz + 18.0, 12.5, white);
-}
-
-/// Rasterizes a crisp 24x24 white-outlined dark pointer arrow cursor for DRM/TTY outputs.
-pub fn render_cursor_buffer() -> MemoryRenderBuffer {
-    let w = 24_i32;
-    let h = 24_i32;
-    let mut pixels = vec![0u8; (w * h * 4) as usize];
-    let mut canvas = Canvas::new(w, h, &mut pixels);
-    let white = Color::from_rgb_hex(0xFFFFFF);
-    let black = Color::from_rgb_hex(0x111114);
-    let shadow = Color::from_rgba8(0, 0, 0, 72);
-
-    canvas.fill_triangle((2.0, 3.0), (2.0, 21.0), (16.0, 14.5), shadow);
-    canvas.fill_triangle((1.0, 1.0), (1.0, 20.0), (15.5, 13.5), white);
-    canvas.fill_triangle((2.8, 3.8), (2.8, 17.0), (12.8, 12.6), black);
-    canvas.draw_line(7.5, 13.5, 11.5, 20.5, 3.4, white);
-    canvas.draw_line(7.5, 13.5, 11.5, 20.5, 1.8, black);
-
-    MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
 }
 
 /// Shared renderer for toast banners and Notification Center cards including close & action pills.

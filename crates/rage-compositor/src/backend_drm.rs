@@ -477,22 +477,28 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
             };
             let mut elems: Vec<DrmElements> =
                 Vec::with_capacity(shell_elems.len() + win_elems.len() + win_shadows.len() + 3);
+            let mut cursor_insert_idx = 0;
             if let Some(nc) = rt.state.shell.night_color_element() {
                 elems.push(DrmElements::Shell(nc));
+                cursor_insert_idx = 1;
             }
-            if !matches!(
-                rt.state.cursor_status,
-                smithay::input::pointer::CursorImageStatus::Hidden
-            ) {
-                let out_pos = rt.state.space.output_geometry(&surf.output).map(|g| g.loc).unwrap_or_default();
-                let rel_cursor = smithay::utils::Point::from((
-                    rt.state.pointer_location.x - out_pos.x as f64,
-                    rt.state.pointer_location.y - out_pos.y as f64,
-                ));
-                if let Some(cur) = rt.state.shell.cursor_element(&mut gpu.renderer, rel_cursor) {
-                    elems.push(DrmElements::Shell(cur));
-                }
-            }
+            let out_pos = rt.state.space.output_geometry(&surf.output).map(|g| g.loc).unwrap_or_default();
+            let rel_cursor = smithay::utils::Point::from((
+                rt.state.pointer_location.x - out_pos.x as f64,
+                rt.state.pointer_location.y - out_pos.y as f64,
+            ));
+            let mut cursor_elem = rt
+                .state
+                .shell
+                .cursor_element(
+                    &mut gpu.renderer,
+                    rel_cursor,
+                    &rt.state.theme,
+                    &rt.state.cursor_status,
+                    hide_shell,
+                )
+                .map(DrmElements::Shell);
+
             elems.extend(shell_elems.into_iter().map(DrmElements::Shell));
             elems.extend(win_elems.into_iter().map(DrmElements::Space));
             elems.extend(
@@ -506,11 +512,27 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
             }
 
             if is_primary_target {
-                if let Some((shot_path, reply_tx)) = pending_shot.take() {
+                if let Some(pending) = pending_shot.take() {
+                    if pending.req.include_pointer {
+                        if let Some(cur) = cursor_elem.take() {
+                            elems.insert(cursor_insert_idx, cur);
+                        }
+                    }
                     let phys = surf.output.current_mode().map(|m| m.size).unwrap_or(out_sz);
                     let buf_sz: Size<i32, BufferCoord> = Size::from((phys.w.max(1), phys.h.max(1)));
                     let full_dmg = [Rectangle::from_size(phys)];
                     let region = Rectangle::from_size(buf_sz);
+                    let phys_crop = pending.req.crop.map(|r| {
+                        let max_w = phys.w.max(1) as u32;
+                        let max_h = phys.h.max(1) as u32;
+                        let x = ((r.x as f64 * out_scale).round().max(0.0) as u32)
+                            .min(max_w.saturating_sub(1));
+                        let y = ((r.y as f64 * out_scale).round().max(0.0) as u32)
+                            .min(max_h.saturating_sub(1));
+                        let w = ((r.w as f64 * out_scale).round().max(1.0) as u32).min(max_w - x);
+                        let h = ((r.h as f64 * out_scale).round().max(1.0) as u32).min(max_h - y);
+                        (x, y, w, h)
+                    });
                     let saved = Offscreen::<GlesTexture>::create_buffer(
                         &mut gpu.renderer,
                         Fourcc::Abgr8888,
@@ -531,23 +553,30 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                             Fourcc::Abgr8888,
                         )?;
                         let bytes = gpu.renderer.map_texture(&mapping)?;
-                        Ok(rage_ui::save_rgba_png(
-                            Path::new(&shot_path),
+                        match rage_ui::save_rgba_png_cropped(
+                            Path::new(&pending.req.path),
                             phys.w.max(1) as u32,
                             phys.h.max(1) as u32,
                             bytes,
                             false,
-                        )
-                        .is_ok())
+                            phys_crop,
+                        ) {
+                            Ok(()) => Ok(true),
+                            Err(err) => {
+                                warn!(path = %pending.req.path, %err, "Failed to save screenshot PNG");
+                                Ok(false)
+                            }
+                        }
                     })
-                    .unwrap_or(false);
-                    let _ = reply_tx.send(saved);
-                    if saved {
-                        rt.state
-                            .shell
-                            .show_osd(rage_ui::IconKind::Screenshot, "Screenshot Saved", None);
-                    }
+                    .unwrap_or_else(|err| {
+                        warn!(?err, "Offscreen DRM screenshot render failed");
+                        false
+                    });
+                    rt.state.finish_screenshot(pending, saved);
                 }
+            }
+            if let Some(cur) = cursor_elem.take() {
+                elems.insert(cursor_insert_idx, cur);
             }
 
             if !surf.vblank_pending {
@@ -567,8 +596,8 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
         let _ = gpu.gbm.as_fd();
     }
 
-    if let Some((_, reply_tx)) = pending_shot.take() {
-        let _ = reply_tx.send(false);
+    if let Some(pending) = pending_shot.take() {
+        rt.state.finish_screenshot(pending, false);
     }
 }
 
@@ -640,6 +669,7 @@ fn handle_input(
                         state.set_session_locked(locked);
                     }
                     state.flush_polkit_actions(serial);
+                    state.flush_screenshot_selection(serial);
                 }
                 None => {}
             }
