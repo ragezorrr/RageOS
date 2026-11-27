@@ -1,0 +1,12 @@
+[Unit]
+Description=Prepare RageOS live user home and password before greetd
+After=systemd-sysusers.service local-fs.target
+Before=greetd.service display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/bash -c 'mkdir -p /home/live && chown 1000:1000 /home/live && printf "live:live\nroot:rageos\n" | /usr/bin/chpasswd'
+
+[Install]
+WantedBy=multi-user.target

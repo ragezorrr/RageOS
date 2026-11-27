@@ -8,7 +8,7 @@ pkgname=(
     'rage-installer'
     'rage-desktop'
 )
-pkgver=0.1.0
+pkgver=0.1.1
 pkgrel=1
 pkgdesc='Pure-Rust Wayland desktop environment and apps for Arch Linux'
 arch=('x86_64')
@@ -65,7 +65,7 @@ package_rage-compositor() {
         'xorg-xwayland'
         'rage-assets'
     )
-    backup=('etc/greetd/config.toml')
+    backup=('etc/greetd/rageos.toml')
 
     local root target_bin sess_dir
     root="$(_src_root)"
@@ -75,7 +75,9 @@ package_rage-compositor() {
     install -Dm755 "$target_bin/rage-compositor" "$pkgdir/usr/bin/rage-compositor"
     install -Dm644 "$sess_dir/rageos.desktop" "$pkgdir/usr/share/wayland-sessions/rageos.desktop"
     install -Dm644 "$sess_dir/rageos-session.target" "$pkgdir/usr/lib/systemd/user/rageos-session.target"
-    install -Dm644 "$sess_dir/greetd-config.toml" "$pkgdir/etc/greetd/config.toml"
+    install -Dm644 "$sess_dir/greetd-config.toml" "$pkgdir/etc/greetd/rageos.toml"
+    install -Dm644 "$sess_dir/greetd-rageos.conf" "$pkgdir/usr/lib/systemd/system/greetd.service.d/rageos.conf"
+    install -Dm644 "$sess_dir/rageos-greeter.sysusers" "$pkgdir/usr/lib/sysusers.d/rageos-greeter.conf"
 }
 
 package_rage-session() {
@@ -146,21 +148,34 @@ EOF
 }
 
 package_rage-assets() {
-    pkgdesc='RageOS icons, wallpapers, and user avatars'
+    pkgdesc='RageOS icons, wallpapers, user avatars, and Plymouth boot splash theme'
     arch=('any')
 
     local root
     root="$(_src_root)"
-    install -dm755 "$pkgdir/usr/share/rageos" "$pkgdir/usr/share/icons"
+    install -dm755 "$pkgdir/usr/share/rageos" "$pkgdir/usr/share/icons" "$pkgdir/usr/share/plymouth/themes"
     cp -a "$root/assets/icons" "$pkgdir/usr/share/rageos/icons"
     cp -a "$root/assets/wallpapers" "$pkgdir/usr/share/rageos/wallpapers"
     cp -a "$root/assets/avatars" "$pkgdir/usr/share/rageos/avatars"
+    cp -a "$root/assets/plymouth/rageos" "$pkgdir/usr/share/plymouth/themes/rageos"
     ln -s /usr/share/rageos/icons "$pkgdir/usr/share/icons/RageOS"
 }
 
 package_rage-installer() {
     pkgdesc='Native graphical Arch Linux / RageOS installer'
-    depends=('wayland' 'rage-assets' 'arch-install-scripts' 'dosfstools' 'e2fsprogs' 'parted' 'polkit')
+    depends=(
+        'wayland'
+        'rage-assets'
+        'arch-install-scripts'
+        'dosfstools'
+        'e2fsprogs'
+        'btrfs-progs'
+        'xfsprogs'
+        'parted'
+        'gptfdisk'
+        'util-linux'
+        'polkit'
+    )
 
     local target_bin
     target_bin="${CARGO_TARGET_DIR:-$srcdir/target}/release"
@@ -187,18 +202,30 @@ package_rage-desktop() {
         'rage-session'
         'rage-apps'
         'rage-assets'
+        'archlinux-keyring'
+        'ca-certificates'
+        'seatd'
         'greetd'
+        'plymouth'
         'polkit'
         'networkmanager'
+        'wpa_supplicant'
         'bluez'
+        'bluez-utils'
         'upower'
         'pipewire'
+        'pipewire-pulse'
+        'pipewire-alsa'
         'wireplumber'
+        'mesa'
+        'wl-clipboard'
+        'xdg-user-dirs'
         'pacman-contrib'
         'xdg-desktop-portal-wlr'
         'inter-font'
         'ttf-dejavu'
         'ttf-jetbrains-mono'
         'noto-fonts'
+        'noto-fonts-emoji'
     )
 }

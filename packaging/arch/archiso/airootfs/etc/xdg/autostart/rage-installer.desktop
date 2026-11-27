@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Install RageOS
+Comment=Install RageOS on this computer
+Exec=rage-installer
+Icon=rage-installer
+OnlyShowIn=RageOS;
+Terminal=false

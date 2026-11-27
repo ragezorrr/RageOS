@@ -258,8 +258,23 @@ resolve_part_by_start() {
 
     let extra_str: String = extra_pkgs.into_iter().collect::<Vec<_>>().join(" ");
     script.push_str("emit_stage copy 0.04\n");
+    script.push_str(
+        r#"if [[ ! -d /etc/pacman.d/gnupg/private-keys-v1.d ]]; then
+  pacman-key --init
+  pacman-key --populate archlinux
+fi
+if [[ ! -s /etc/pacman.d/mirrorlist ]]; then
+  cat > /etc/pacman.d/mirrorlist <<'MIRROR_EOF'
+Server = https://geo.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://fastly.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://berlin.mirror.pkgbuild.com/$repo/os/$arch
+Server = https://mirror.rackspace.com/archlinux/$repo/os/$arch
+MIRROR_EOF
+fi
+"#,
+    );
     script.push_str(&format!(
-        r#"pacstrap -K /mnt base linux linux-firmware networkmanager sudo grub {extra_str} rage-desktop | while IFS= read -r line; do
+        r#"pacstrap -K /mnt base linux linux-firmware mkinitcpio archlinux-keyring ca-certificates networkmanager seatd sudo grub {extra_str} rage-desktop | while IFS= read -r line; do
   printf '%s\n' "$line"
   case "$line" in
     *"downloading"*) emit_stage copy 0.22 ;;
@@ -272,6 +287,7 @@ emit_stage configure 0.70
     ));
 
     script.push_str("genfstab -U /mnt >> /mnt/etc/fstab\n");
+    script.push_str("if [[ ! -s /mnt/etc/pacman.d/mirrorlist && -s /etc/pacman.d/mirrorlist ]]; then cp -f /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist; fi\n");
     script.push_str(&format!(
         r#"if ! grep -q '^\[rageos\]' /mnt/etc/pacman.conf; then
   printf '\n[rageos]\nSigLevel = Optional TrustAll\nServer = %s\n' {} >> /mnt/etc/pacman.conf
@@ -310,8 +326,17 @@ fi
         "printf '127.0.0.1\\tlocalhost\\n127.0.1.1\\t%s\\n\\n::1\\t\\tlocalhost ip6-localhost ip6-loopback\\n' {} > /mnt/etc/hosts\n",
         shell_quote(&opts.host_name)
     ));
+    script.push_str(
+        r#"USER_GROUPS="wheel"
+for grp in video input render audio seat; do
+  if grep -q "^${grp}:" /mnt/etc/group; then
+    USER_GROUPS="${USER_GROUPS},${grp}"
+  fi
+done
+"#,
+    );
     script.push_str(&format!(
-        "arch-chroot /mnt useradd -m -G wheel -c {} {}\n",
+        "arch-chroot /mnt useradd -m -G \"$USER_GROUPS\" -c {} {}\n",
         shell_quote(&gecos),
         shell_quote(&opts.user_name)
     ));
@@ -349,7 +374,14 @@ fi
         }
     }
 
-    script.push_str("arch-chroot /mnt systemctl enable greetd NetworkManager bluetooth\n");
+    script.push_str("arch-chroot /mnt systemctl enable greetd seatd NetworkManager bluetooth systemd-timesyncd\n");
+    script.push_str(
+        r#"mkdir -p /mnt/etc/plymouth /mnt/etc/mkinitcpio.conf.d
+printf '[Daemon]\nTheme=rageos\nShowDelay=0\nDeviceTimeout=5\n' > /mnt/etc/plymouth/plymouthd.conf
+printf 'HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block filesystems fsck)\n' > /mnt/etc/mkinitcpio.conf.d/rageos-plymouth.conf
+"#,
+    );
+    script.push_str("arch-chroot /mnt mkinitcpio -P\n");
     script.push_str("emit_stage bootloader 0.82\n");
 
     if opts.uefi {
@@ -359,6 +391,13 @@ fi
     } else {
         script.push_str("arch-chroot /mnt grub-install --target=i386-pc --recheck \"$DISK\"\n");
     }
+    script.push_str(
+        r#"if [[ -f /mnt/etc/default/grub ]]; then
+  sed -i 's|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT="quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0"|' /mnt/etc/default/grub
+  sed -i 's|^#*GRUB_TIMEOUT=.*|GRUB_TIMEOUT=2|' /mnt/etc/default/grub
+fi
+"#,
+    );
     script.push_str("arch-chroot /mnt grub-mkconfig -o /boot/grub/grub.cfg\n");
     script.push_str("emit_stage finish 0.92\n");
     script.push_str("mkdir -p /mnt/var/log/installer && cp -f \"$LOG_FILE\" /mnt/var/log/installer/rage-installer.log && chmod 600 /mnt/var/log/installer/rage-installer.log || true\n");
@@ -486,9 +525,14 @@ mod tests {
         assert!(script.contains("mkfs.vfat -F 32 -n 'EFI'"));
         assert!(script.contains("mkfs.ext4 -F -q -L 'RageOS'"));
         assert!(script.contains("pacstrap -K /mnt"));
+        assert!(script.contains("archlinux-keyring"));
         assert!(script.contains(ONLINE_REPO_URL));
         assert!(script.contains("--efi-directory=/boot/efi --bootloader-id=RageOS"));
-        assert!(script.contains("useradd -m -G wheel -c 'Alex User' 'alex'"));
+        assert!(script.contains("useradd -m -G \"$USER_GROUPS\" -c 'Alex User' 'alex'"));
+        assert!(script.contains("systemctl enable greetd seatd NetworkManager bluetooth systemd-timesyncd"));
+        assert!(script.contains("Theme=rageos"));
+        assert!(script.contains("sd-vconsole plymouth block filesystems fsck"));
+        assert!(script.contains("quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0"));
         assert!(script.contains("emit_stage finish 1.00"));
     }
 }
