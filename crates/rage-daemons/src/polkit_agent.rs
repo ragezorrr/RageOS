@@ -7,10 +7,13 @@
 use std::{
     collections::HashMap,
     future::poll_fn,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
+    os::unix::net::UnixStream,
+    path::Path,
     process::{Command, Stdio},
     sync::{Arc, Mutex, OnceLock},
     task::{Poll, Waker},
+    time::Duration,
 };
 
 use rage_proto::dbus::POLKIT_PATH;
@@ -327,14 +330,78 @@ pub fn build_polkit_subject() -> (String, HashMap<String, OwnedValue>) {
     ("unix-process".into(), details)
 }
 
-/// Verifies a PolicyKit authentication cookie via `/usr/lib/polkit-1/polkit-agent-helper-1`.
+pub const POLKIT_HELPER_SOCKET: &str = "/run/polkit/agent-helper.socket";
+
+/// Drives the line-based `polkit-agent-helper-1` PAM conversation over any bidirectional stream
+/// (either the polkit 127+ Unix socket or legacy SUID helper stdin/stdout pipes).
+fn drive_polkit_helper_conversation<R: Read, W: Write>(
+    reader: R,
+    mut writer: W,
+    user_line: Option<&str>,
+    cookie: &str,
+    password: &str,
+) -> (bool, bool) {
+    if let Some(user) = user_line {
+        if writeln!(writer, "{user}").is_err() {
+            return (false, false);
+        }
+    }
+    if writeln!(writer, "{cookie}").is_err() || writer.flush().is_err() {
+        return (false, false);
+    }
+
+    let mut saw_success = false;
+    let mut sent_password = false;
+    let buf = BufReader::new(reader);
+    for line in buf.lines().map_while(Result::ok) {
+        if !sent_password
+            && (line.starts_with("PAM_PROMPT_ECHO_OFF") || line.starts_with("PAM_PROMPT_ECHO_ON"))
+        {
+            if writeln!(writer, "{password}").is_err() || writer.flush().is_err() {
+                return (false, sent_password);
+            }
+            sent_password = true;
+        } else if line.starts_with("SUCCESS") {
+            saw_success = true;
+            break;
+        } else if line.starts_with("FAILURE") {
+            saw_success = false;
+            break;
+        }
+    }
+    (saw_success, sent_password)
+}
+
+/// Connects to a socket-activated polkit agent helper (polkit >= 127) and completes authentication.
+fn authenticate_via_socket(socket_path: &Path, user: &str, cookie: &str, password: &str) -> Result<bool, std::io::Error> {
+    let stream = UnixStream::connect(socket_path)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+    let reader = stream.try_clone()?;
+    let (saw_success, _sent_password) =
+        drive_polkit_helper_conversation(reader, stream, Some(user), cookie, password);
+    Ok(saw_success)
+}
+
+/// Verifies a PolicyKit authentication cookie via systemd socket-activated
+/// `/run/polkit/agent-helper.socket` (polkit >= 127) with fallback to legacy setuid `polkit-agent-helper-1`.
 pub fn authenticate_with_polkit_helper(user: &str, cookie: &str, password: &str) -> bool {
+    let sock = Path::new(POLKIT_HELPER_SOCKET);
+    if sock.exists() {
+        match authenticate_via_socket(sock, user, cookie, password) {
+            Ok(ok) => return ok,
+            Err(err) => {
+                warn!(?err, path = POLKIT_HELPER_SOCKET, "Polkit socket helper failed; falling back to helper binary");
+            }
+        }
+    }
+
     let helper = [
         "/usr/lib/polkit-1/polkit-agent-helper-1",
         "/usr/libexec/polkit-agent-helper-1",
     ]
     .into_iter()
-    .find(|p| std::path::Path::new(p).exists());
+    .find(|p| Path::new(p).exists());
     let Some(bin) = helper else {
         return false;
     };
@@ -347,30 +414,12 @@ pub fn authenticate_with_polkit_helper(user: &str, cookie: &str, password: &str)
     else {
         return false;
     };
-    let mut stdin = child.stdin.take();
-    if let Some(ref mut sin) = stdin {
-        let _ = writeln!(sin, "{cookie}");
-        let _ = sin.flush();
-    }
-    let mut saw_success = false;
-    let mut sent_password = false;
-    if let Some(stdout) = child.stdout.take() {
-        let reader = BufReader::new(stdout);
-        for line in reader.lines().map_while(Result::ok) {
-            if !sent_password
-                && (line.starts_with("PAM_PROMPT_ECHO_OFF") || line.starts_with("PAM_PROMPT_ECHO_ON"))
-            {
-                if let Some(ref mut sin) = stdin {
-                    let _ = writeln!(sin, "{password}");
-                    let _ = sin.flush();
-                }
-                sent_password = true;
-            } else if line.starts_with("SUCCESS") {
-                saw_success = true;
-            }
-        }
-    }
-    drop(stdin);
+    let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
+        let _ = child.kill();
+        return false;
+    };
+    let (saw_success, sent_password) =
+        drive_polkit_helper_conversation(stdout, stdin, None, cookie, password);
     child
         .wait()
         .map(|s| s.success() && (saw_success || !sent_password))
@@ -452,5 +501,43 @@ mod tests {
         assert!(bridge.first_pending().is_none());
         let approved = futures_lite::future::block_on(waiter.wait());
         assert!(approved);
+    }
+
+    #[test]
+    fn socket_helper_protocol_sends_user_cookie_and_password_in_order() {
+        use std::os::unix::net::UnixListener;
+
+        let sock_path = std::env::temp_dir().join(format!(
+            "rageos-polkit-test-{}.sock",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock polkit socket");
+        let server_handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().expect("accept");
+            let mut reader = BufReader::new(conn.try_clone().expect("clone"));
+            let mut user = String::new();
+            let mut cookie = String::new();
+            reader.read_line(&mut user).expect("read user");
+            reader.read_line(&mut cookie).expect("read cookie");
+            assert_eq!(user.trim(), "alice");
+            assert_eq!(cookie.trim(), "cookie-xyz");
+            writeln!(conn, "PAM_PROMPT_ECHO_OFF Password: ").expect("write prompt");
+            conn.flush().expect("flush");
+            let mut pw = String::new();
+            reader.read_line(&mut pw).expect("read password");
+            if pw.trim() == "secret-pass" {
+                writeln!(conn, "SUCCESS").expect("write success");
+            } else {
+                writeln!(conn, "FAILURE").expect("write failure");
+            }
+            conn.flush().expect("flush");
+        });
+
+        let ok = authenticate_via_socket(&sock_path, "alice", "cookie-xyz", "secret-pass")
+            .expect("socket auth");
+        server_handle.join().expect("server thread");
+        let _ = std::fs::remove_file(&sock_path);
+        assert!(ok);
     }
 }
