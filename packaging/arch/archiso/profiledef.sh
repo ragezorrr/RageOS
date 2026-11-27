@@ -5,7 +5,7 @@ iso_name="rageos"
 iso_label="RAGEOS_$(date --date="@${SOURCE_DATE_EPOCH:-$(date +%s)}" +%Y%m)"
 iso_publisher="RageOS <https://github.com/ragezorrr/RageOS>"
 iso_application="RageOS Live & Install Media"
-iso_version="0.1.1"
+iso_version="0.1.2"
 install_dir="arch"
 buildmodes=('iso')
 bootmodes=(

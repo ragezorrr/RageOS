@@ -14,7 +14,7 @@ export SRCDEST="$BUILD_WORK"
 export BUILDDIR="$BUILD_WORK"
 
 echo "==> Building RageOS Arch packages from $ROOT_DIR"
-rm -f "$REPO_DIR"/rage-*.pkg.tar.zst "$REPO_DIR"/rageos-*.pkg.tar.zst "$REPO_DIR"/rageos.db* "$REPO_DIR"/rageos.files*
+rm -f "$REPO_DIR"/rage-*.pkg.tar.zst "$REPO_DIR"/rageos-*.pkg.tar.zst "$REPO_DIR"/yay-bin-*.pkg.tar.zst "$REPO_DIR"/rageos.db* "$REPO_DIR"/rageos.files*
 
 cd "$SCRIPT_DIR"
 # --nodeps allows packaging locally even before all target runtime deps (e.g. greetd/archiso) are installed on host.
@@ -22,6 +22,18 @@ if [[ "${RAGEOS_STRICT_DEPS:-0}" == "1" ]]; then
     makepkg -f --noconfirm
 else
     makepkg -f -d --noconfirm
+fi
+
+if [[ -f "$SCRIPT_DIR/yay-bin/PKGBUILD" ]]; then
+    echo "==> Building yay-bin AUR helper package for [rageos]"
+    (
+        cd "$SCRIPT_DIR/yay-bin"
+        if [[ "${RAGEOS_STRICT_DEPS:-0}" == "1" ]]; then
+            makepkg -f --noconfirm
+        else
+            makepkg -f -d --noconfirm
+        fi
+    )
 fi
 
 echo "==> Indexing local [rageos] pacman repository in $REPO_DIR"

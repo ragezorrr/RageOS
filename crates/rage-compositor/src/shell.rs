@@ -1313,6 +1313,7 @@ impl ShellState {
         let divider_w = (gap * 1.5).round().max(16.0);
         let pinned = [
             ("rage-files", "Files", IconKind::Files),
+            ("rage-store", "App Store", IconKind::Store),
             ("rage-terminal", "Terminal", IconKind::Terminal),
             ("rage-settings", "Settings", IconKind::Settings),
             ("rage-editor", "Text Editor", IconKind::Editor),

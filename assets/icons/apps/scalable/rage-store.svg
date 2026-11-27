@@ -1,0 +1,21 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none">
+  <defs>
+    <linearGradient id="storeBg" x1="8" y1="6" x2="56" y2="58" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1FD1FF"/>
+      <stop offset="52%" stop-color="#1D84FF"/>
+      <stop offset="100%" stop-color="#2050E5"/>
+    </linearGradient>
+    <linearGradient id="storeSheen" x1="32" y1="4" x2="32" y2="40" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="56" height="56" rx="14.5" fill="url(#storeBg)"/>
+  <rect x="4" y="4" width="56" height="56" rx="14.5" fill="url(#storeSheen)"/>
+  <path d="M32 16.5L19.5 41.5" stroke="#FFFFFF" stroke-width="4.4" stroke-linecap="round"/>
+  <path d="M32 16.5L44.5 41.5" stroke="#FFFFFF" stroke-width="4.4" stroke-linecap="round"/>
+  <path d="M16.5 39.2H35.6" stroke="#FFFFFF" stroke-width="4.4" stroke-linecap="round"/>
+  <path d="M41.8 39.2H47.5" stroke="#FFFFFF" stroke-width="4.4" stroke-linecap="round"/>
+  <path d="M18.2 44.2L15.8 48.2" stroke="#FFFFFF" stroke-width="4.0" stroke-linecap="round" stroke-opacity="0.82"/>
+  <path d="M45.8 44.2L48.2 48.2" stroke="#FFFFFF" stroke-width="4.0" stroke-linecap="round" stroke-opacity="0.82"/>
+</svg>

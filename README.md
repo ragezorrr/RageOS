@@ -61,7 +61,7 @@
 
 ## Architecture
 
-RageOS is organized as a single Cargo workspace of **21 crates** with zero C/C++ source files:
+RageOS is organized as a single Cargo workspace of **22 crates** with zero C/C++ source files:
 
 ### Core Platform & Shell
 
@@ -81,6 +81,7 @@ RageOS is organized as a single Cargo workspace of **21 crates** with zero C/C++
 | Crate | Application |
 | :--- | :--- |
 | `rage-settings` | 13-section System Settings (Appearance, Wallpaper, Dock, Menu Bar, Display, Input, Wi-Fi, Bluetooth, Sound, Software Update, etc.) |
+| `rage-store` | Native App Store for official Arch (`pacman`), `[rageos]`, and AUR (`yay`) packages with search, categories, updates, and live Polkit install logs |
 | `rage-files` | Split-sidebar file manager with Grid/List view, search, rename, clipboard, and Freedesktop Trash |
 | `rage-terminal` | Native PTY terminal emulator with ANSI/VT escape parser and scrollback |
 | `rage-editor` | Lightweight text & code editor with search and keyboard shortcuts |

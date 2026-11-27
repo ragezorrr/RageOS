@@ -8,7 +8,7 @@ pkgname=(
     'rage-installer'
     'rage-desktop'
 )
-pkgver=0.1.1
+pkgver=0.1.2
 pkgrel=1
 pkgdesc='Pure-Rust Wayland desktop environment and apps for Arch Linux'
 arch=('x86_64')
@@ -107,7 +107,7 @@ package_rage-session() {
 
 package_rage-apps() {
     pkgdesc='Native Wayland desktop application suite for RageOS'
-    depends=('wayland' 'rage-assets' 'pipewire' 'wireplumber' 'networkmanager' 'bluez' 'upower')
+    depends=('wayland' 'rage-assets' 'pipewire' 'wireplumber' 'networkmanager' 'bluez' 'upower' 'curl' 'polkit')
 
     local target_bin app_dir
     target_bin="${CARGO_TARGET_DIR:-$srcdir/target}/release"
@@ -116,6 +116,7 @@ package_rage-apps() {
 
     local entries=(
         "rage-files|Files|File Manager|rage-files|System;FileManager;"
+        "rage-store|App Store|Arch, RageOS & AUR Software Center|rage-store|System;PackageManager;"
         "rage-terminal|Terminal|Terminal Emulator|rage-terminal|System;TerminalEmulator;"
         "rage-settings|Settings|System Settings|rage-settings|Settings;System;"
         "rage-editor|Editor|Text Editor|rage-editor|Utility;TextEditor;"
@@ -204,6 +205,10 @@ package_rage-desktop() {
         'rage-assets'
         'archlinux-keyring'
         'ca-certificates'
+        'base-devel'
+        'git'
+        'curl'
+        'yay-bin'
         'seatd'
         'greetd'
         'plymouth'

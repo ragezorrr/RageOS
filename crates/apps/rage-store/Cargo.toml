@@ -1,0 +1,13 @@
+[package]
+name = "rage-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rage-theme = { workspace = true }
+rage-proto = { workspace = true }
+rage-sys = { workspace = true }
+rage-ui = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }

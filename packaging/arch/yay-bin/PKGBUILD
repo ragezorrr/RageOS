@@ -1,0 +1,30 @@
+# Maintainer: RageOS <https://github.com/ragezorrr/RageOS>
+pkgname=yay-bin
+pkgver=13.1.0
+pkgrel=1
+pkgdesc='Yet another yogurt. Pacman wrapper and AUR helper written in go (pre-compiled)'
+arch=('x86_64')
+url='https://github.com/Jguer/yay'
+license=('GPL-3.0-or-later')
+depends=('pacman>6.1' 'git')
+optdepends=('sudo: privilege elevation' 'polkit: graphical privilege elevation')
+provides=('yay')
+conflicts=('yay' 'yay-git')
+options=('!strip' '!debug')
+source=("https://github.com/Jguer/yay/releases/download/v${pkgver}/yay_${pkgver}_x86_64.tar.gz")
+sha256sums=('18acab0ff3aa3927eba21cd774bac52cfd6dd366dc68b0d1a12b10120190cd3c')
+
+package() {
+    cd "$srcdir/yay_${pkgver}_x86_64"
+    install -Dm755 yay "$pkgdir/usr/bin/yay"
+    install -Dm644 yay.8 "$pkgdir/usr/share/man/man8/yay.8"
+    install -Dm644 bash "$pkgdir/usr/share/bash-completion/completions/yay"
+    install -Dm644 zsh "$pkgdir/usr/share/zsh/site-functions/_yay"
+    install -Dm644 fish "$pkgdir/usr/share/fish/vendor_completions.d/yay.fish"
+
+    for lang in *.mo; do
+        [[ -f "$lang" ]] || continue
+        local code="${lang%.mo}"
+        install -Dm644 "$lang" "$pkgdir/usr/share/locale/${code}/LC_MESSAGES/yay.mo"
+    done
+}

@@ -19,6 +19,7 @@ pub enum IconKind {
     Player,
     Clock,
     Disks,
+    Store,
     Trash,
     Folder,
     Home,
@@ -103,6 +104,8 @@ impl IconKind {
             Self::Screenshot
         } else if lower.contains("play") || lower.contains("video") || lower.contains("music") {
             Self::Player
+        } else if lower.contains("store") || lower.contains("software") || lower.contains("pacman") {
+            Self::Store
         } else if lower.contains("install") {
             Self::Launcher
         } else if lower.contains("trash") {
@@ -129,6 +132,7 @@ impl IconKind {
             Self::Player => &["rage-player", "multimedia-video-player"],
             Self::Clock => &["rage-clock", "preferences-system-time"],
             Self::Disks => &["rage-disks", "gnome-disks"],
+            Self::Store => &["rage-store", "system-software-install"],
             Self::Trash => &["user-trash", "rage-trash"],
             Self::Home => &["user-home"],
             Self::Desktop => &["user-desktop", "folder-desktop"],
@@ -196,7 +200,8 @@ impl IconKind {
             | Self::Monitor
             | Self::Preview
             | Self::Screenshot
-            | Self::Disks => &[],
+            | Self::Disks
+            | Self::Store => &[],
             _ => self.xdg_names(),
         }
     }
@@ -222,6 +227,7 @@ pub fn draw_squircle_icon(canvas: &mut Canvas<'_>, rect: Rect, kind: IconKind) {
         IconKind::Calendar => (Color::from_rgb_hex(0xFFFFFF), Color::from_rgb_hex(0xECEFF5)),
         IconKind::Clock => (Color::from_rgb_hex(0x2C2C2E), Color::from_rgb_hex(0x18181A)),
         IconKind::Disks => (Color::from_rgb_hex(0x8E95A3), Color::from_rgb_hex(0x5E6470)),
+        IconKind::Store => (Color::from_rgb_hex(0x1EC8FF), Color::from_rgb_hex(0x2253E6)),
         IconKind::Monitor => (Color::from_rgb_hex(0x2C2F3A), Color::from_rgb_hex(0x171920)),
         IconKind::Preview => (Color::from_rgb_hex(0xC66BFF), Color::from_rgb_hex(0x8E35D6)),
         IconKind::Screenshot => (Color::from_rgb_hex(0x64D2FF), Color::from_rgb_hex(0x1AA3E8)),
@@ -348,6 +354,11 @@ pub fn draw_squircle_icon(canvas: &mut Canvas<'_>, rect: Rect, kind: IconKind) {
             canvas.fill_rounded_rect(cx - bw * 0.5, cy - bh * 0.5, bw, bh, 4.0, white.with_alpha(0.92));
             canvas.fill_circle(cx + bw * 0.3, cy, 2.2, Color::from_rgb_hex(0x3385FF));
         }
+        IconKind::Store => {
+            canvas.draw_line(cx, cy - s * 0.72, cx - s * 0.62, cy + s * 0.62, 2.6, white);
+            canvas.draw_line(cx, cy - s * 0.72, cx + s * 0.62, cy + s * 0.62, 2.6, white);
+            canvas.draw_line(cx - s * 0.72, cy + s * 0.25, cx + s * 0.72, cy + s * 0.25, 2.6, white);
+        }
         IconKind::Trash => {
             let bw = rect.w * 0.42;
             let bh = rect.h * 0.44;
@@ -457,6 +468,11 @@ pub fn draw_glyph_icon(
         IconKind::Disks => {
             canvas.stroke_rounded_rect(cx - r * 0.78, cy - r * 0.48, r * 1.56, r * 0.96, 2.2, 1.4, color);
             canvas.fill_circle(cx + r * 0.38, cy, r * 0.16, color);
+        }
+        IconKind::Store => {
+            canvas.draw_line(cx, cy - r * 0.68, cx - r * 0.55, cy + r * 0.58, 1.5, color);
+            canvas.draw_line(cx, cy - r * 0.68, cx + r * 0.55, cy + r * 0.58, 1.5, color);
+            canvas.draw_line(cx - r * 0.65, cy + r * 0.22, cx + r * 0.65, cy + r * 0.22, 1.5, color);
         }
         IconKind::Terminal => {
             canvas.draw_line(cx - r * 0.55, cy - r * 0.38, cx - r * 0.1, cy, 1.45, color);

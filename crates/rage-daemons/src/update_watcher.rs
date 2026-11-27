@@ -53,7 +53,9 @@ pub fn spawn_update_watcher(conn: Connection) {
                 if let Ok((id, key)) = msg.body().deserialize::<(u32, String)>() {
                     let expected = *tracked_poll.lock().expect("update notif lock");
                     if id == expected && key == "open_updates" {
-                        let _ = Command::new("rage-settings").arg("--software-update").spawn();
+                        if Command::new("rage-store").arg("--updates").spawn().is_err() {
+                            let _ = Command::new("rage-settings").arg("--software-update").spawn();
+                        }
                     }
                 }
             }
