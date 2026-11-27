@@ -1,0 +1,5 @@
+[Unit]
+Description=RageOS User Graphical Session
+BindsTo=graphical-session.target
+After=graphical-session-pre.target
+Wants=graphical-session-pre.target

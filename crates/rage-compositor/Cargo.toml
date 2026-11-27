@@ -1,0 +1,24 @@
+[package]
+name = "rage-compositor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rage-theme.workspace = true
+rage-proto.workspace = true
+rage-sys = { path = "../rage-sys" }
+rage-ui = { path = "../rage-ui" }
+smithay.workspace = true
+futures-lite.workspace = true
+zbus.workspace = true
+wayland-server.workspace = true
+wayland-protocols.workspace = true
+calloop.workspace = true
+drm.workspace = true
+drm-fourcc.workspace = true
+input.workspace = true
+rustix.workspace = true
+winit.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true

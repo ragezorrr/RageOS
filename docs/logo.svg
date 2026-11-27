@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="rageGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#00C0FF"/>
+      <stop offset="52%" stop-color="#3385FF"/>
+      <stop offset="100%" stop-color="#5558FF"/>
+    </linearGradient>
+    <linearGradient id="rageSheen" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.0"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="32" fill="url(#rageGrad)"/>
+  <rect x="8" y="8" width="112" height="56" rx="32" fill="url(#rageSheen)"/>
+  <path d="M40 89V39h28.8c12.2 0 20.3 6.7 20.3 17.3 0 8.0-4.7 13.7-12.2 15.8L91.5 89H77.1L64.5 73.5H52.5V89H40zm12.5-25.8h15c5.8 0 9.2-2.5 9.2-7s-3.4-6.9-9.2-6.9h-15v13.9z" fill="#FFFFFF"/>
+</svg>

@@ -1,0 +1,1869 @@
+//! Rasterizes crisp UI foreground textures (`MemoryRenderBuffer`) for adaptive TopBar,
+//! dynamic Dock with raised-cosine magnification & arrow tooltips, multi-panel Control Center,
+//! adaptive Launchpad with pagination & folders, Context/Global Menus, and unified LockScreen.
+
+use std::time::Instant;
+
+use rage_sys::desktop_apps::DesktopEntry;
+use rage_theme::{Color, RageTheme, ThemeMode};
+use rage_ui::{
+    draw_glyph_icon, draw_squircle_icon, render_auth_screen, AuthModel, Canvas, FontCache,
+    IconKind, PremulImage, Rect, UiInteraction,
+};
+use smithay::{
+    backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
+    utils::Transform,
+};
+
+use crate::shell::{
+    ActiveOverlay, ControlCenterSubpanel, DockSlot, LaunchpadItem, NotificationHistoryItem,
+    PolkitPromptState, PopupMenu, ShellLayout, ShellModel,
+};
+
+/// Extra space above and around the Dock buffer reserved for magnification overhang, bounce lift, and tooltips.
+pub const DOCK_TOOLTIP_HEADROOM: i32 = 56;
+pub const DOCK_HORIZ_OVERHANG: i32 = 120;
+
+/// Computed hitboxes inside TopBar for user menu, active app, Global Menu items, status icons & clock.
+#[derive(Debug, Clone)]
+pub struct TopBarRegions {
+    pub user_btn: Rect,
+    pub app_btn: Rect,
+    pub menus: Vec<(String, Rect)>,
+    pub tray_items: Vec<(String, Rect)>,
+    pub kbd_btn: Rect,
+    pub tray_cluster: Rect,
+    pub batt_icon: Rect,
+    pub wifi_icon: Rect,
+    pub search_icon: Rect,
+    pub cc_icon: Rect,
+    pub clock_btn: Rect,
+}
+
+impl TopBarRegions {
+    pub fn compute(layout: &ShellLayout, fonts: &mut FontCache, model: &ShellModel) -> Self {
+        let w = layout.topbar.size.w.max(1) as f32;
+        let h = layout.topbar.size.h.max(1) as f32;
+        let pill_h = (h - 8.0).max(18.0);
+        let pill_y = 4.0;
+
+        let user_btn = Rect::new(8.0, pill_y, 28.0, pill_h);
+
+        let app_w = fonts.measure_width_bold(&model.focused_app_name, 13.0);
+        let app_btn = Rect::new(38.0, pill_y, app_w + 18.0, pill_h);
+
+        let mut mx = app_btn.x + app_btn.w + 4.0;
+        let mut menus = Vec::new();
+        for name in ["File", "Edit", "View", "Window"] {
+            let iw = fonts.measure_width(name, 13.0);
+            let r = Rect::new(mx, pill_y, iw + 18.0, pill_h);
+            menus.push((name.to_string(), r));
+            mx += r.w + 2.0;
+        }
+
+        let clock_w = fonts.measure_width_tabular(&model.clock_text, 13.0, false);
+        let clock_btn = Rect::new((w - clock_w - 20.0).max(mx + 12.0), pill_y, clock_w + 12.0, pill_h);
+
+        let cc_icon = Rect::new(clock_btn.x - 28.0, pill_y, 26.0, pill_h);
+        let mut cursor_x = cc_icon.x;
+        let search_icon = if model.show_search {
+            cursor_x -= 28.0;
+            Rect::new(cursor_x, pill_y, 26.0, pill_h)
+        } else {
+            Rect::new(cursor_x, pill_y, 0.0, 0.0)
+        };
+        let wifi_icon = if model.show_wifi {
+            cursor_x -= 28.0;
+            Rect::new(cursor_x, pill_y, 26.0, pill_h)
+        } else {
+            Rect::new(cursor_x, pill_y, 0.0, 0.0)
+        };
+        let batt_icon = if model.show_battery {
+            cursor_x -= 30.0;
+            Rect::new(cursor_x, pill_y, 28.0, pill_h)
+        } else {
+            Rect::new(cursor_x, pill_y, 0.0, 0.0)
+        };
+        let tray_x = cursor_x;
+        let tray_cluster = Rect::new(tray_x, pill_y, clock_btn.x - tray_x - 2.0, pill_h);
+
+        let kbd_tw = fonts.measure_width_bold(&model.keyboard_layout, 11.5);
+        let kbd_w = (kbd_tw + 14.0).max(28.0);
+        let kbd_btn = Rect::new(tray_cluster.x - kbd_w - 6.0, pill_y, kbd_w, pill_h);
+
+        let mut tray_items = Vec::new();
+        let mut tx = kbd_btn.x - 4.0;
+        for svc in model.tray_items.iter().take(4) {
+            let badge_w = 22.0;
+            tx -= badge_w + 2.0;
+            if tx <= mx + 10.0 {
+                break;
+            }
+            tray_items.push((svc.clone(), Rect::new(tx, pill_y, badge_w, pill_h)));
+        }
+
+        Self {
+            user_btn,
+            app_btn,
+            menus,
+            tray_items,
+            kbd_btn,
+            tray_cluster,
+            batt_icon,
+            wifi_icon,
+            search_icon,
+            cc_icon,
+            clock_btn,
+        }
+    }
+}
+
+/// Optional 96px top protective scrim preventing bright wallpaper areas from washing out white bar ink.
+pub fn render_topbar_scrim(width: i32, top_light_fg: bool) -> MemoryRenderBuffer {
+    let w = width.max(1);
+    let h = 96;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    const STOPS: [f32; 6] = [1.0, 0.896, 0.648, 0.352, 0.104, 0.0];
+    let (rgb, max_a) = if top_light_fg {
+        ((0u8, 0u8, 0u8), 0.36_f32)
+    } else {
+        ((255u8, 255u8, 255u8), 0.44_f32)
+    };
+    for y in 0..h {
+        let t = (y as f32 / (h - 1) as f32) * 5.0;
+        let i0 = (t.floor() as usize).min(4);
+        let frac = t - i0 as f32;
+        let curve = STOPS[i0] + (STOPS[i0 + 1] - STOPS[i0]) * frac;
+        let a = (curve * max_a).clamp(0.0, 1.0);
+        let b = (rgb.2 as f32 * a).round() as u8;
+        let g = (rgb.1 as f32 * a).round() as u8;
+        let r = (rgb.0 as f32 * a).round() as u8;
+        let alpha = (a * 255.0).round() as u8;
+        let row_off = (y * w * 4) as usize;
+        for x in 0..(w as usize) {
+            let idx = row_off + x * 4;
+            pixels[idx] = b;
+            pixels[idx + 1] = g;
+            pixels[idx + 2] = r;
+            pixels[idx + 3] = alpha;
+        }
+    }
+    MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
+}
+
+/// Rasterizes the 32px TopBar with adaptive foreground contrast, user avatar, Global Menu,
+/// status icons + battery %, and right-aligned tabular clock.
+pub fn render_topbar_buffer(
+    layout: &ShellLayout,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+    model: &ShellModel,
+    overlay: ActiveOverlay,
+    open_menu: Option<&PopupMenu>,
+    user_avatar: Option<&PremulImage>,
+    _pointer_x: f32,
+    _pointer_y: f32,
+) -> (MemoryRenderBuffer, TopBarRegions) {
+    let w = layout.topbar.size.w.max(1);
+    let h = layout.topbar.size.h.max(1);
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let mut canvas = Canvas::new(w, h, &mut pixels);
+    let reg = TopBarRegions::compute(layout, fonts, model);
+
+    let light_fg = model.top_light_fg;
+    let fg = if light_fg {
+        Color::from_rgb_hex(0xFFFFFF)
+    } else {
+        Color::from_rgba8(0, 0, 0, 217)
+    };
+    let dim_fg = fg.with_alpha(fg.a * 0.55);
+    let shadow = if light_fg {
+        Some(Color::from_rgba8(0, 0, 0, 64))
+    } else {
+        None
+    };
+    let pill_fill = if light_fg {
+        Color::from_rgba8(255, 255, 255, 51)
+    } else {
+        Color::from_rgba8(0, 0, 0, 26)
+    };
+
+    let baseline = h as f32 * 0.5 + 4.5;
+    let cy = h as f32 * 0.5;
+
+    let menu_tag = open_menu.map(|m| m.tag.as_str());
+
+    let draw_pill = |c: &mut Canvas<'_>, r: Rect, active: bool| {
+        if active {
+            c.fill_continuous_rect(r.x, r.y, r.w, r.h, 8.0, pill_fill);
+        }
+    };
+
+    // 1. User Avatar (16x16 circular)
+    draw_pill(&mut canvas, reg.user_btn, menu_tag == Some("user"));
+    let ucx = reg.user_btn.x + reg.user_btn.w * 0.5;
+    if let Some(av) = user_avatar {
+        canvas.fill_image_circle(ucx, cy, 8.0, av);
+    } else {
+        canvas.fill_circle(ucx, cy, 8.0, rage_ui::auth_ui::user_fallback_color(&model.username));
+        let init = model
+            .username
+            .chars()
+            .next()
+            .unwrap_or('R')
+            .to_uppercase()
+            .to_string();
+        let iw = fonts.measure_width_bold(&init, 9.5);
+        canvas.draw_text_bold(fonts, &init, ucx - iw * 0.5, cy + 3.2, 9.5, Color::from_rgb_hex(0xFFFFFF));
+    }
+
+    // 2. Bold Focused Application Name
+    draw_pill(&mut canvas, reg.app_btn, menu_tag == Some("app"));
+    if let Some(sh) = shadow {
+        canvas.draw_text_bold(fonts, &model.focused_app_name, reg.app_btn.x + 9.0, baseline + 1.0, 13.0, sh);
+    }
+    canvas.draw_text_bold(fonts, &model.focused_app_name, reg.app_btn.x + 9.0, baseline, 13.0, fg);
+
+    // 3. Global Menu Items
+    for (label, r) in &reg.menus {
+        let tag = format!("menu:{label}");
+        draw_pill(&mut canvas, *r, menu_tag == Some(tag.as_str()));
+        if let Some(sh) = shadow {
+            canvas.draw_text(fonts, label, r.x + 9.0, baseline + 1.0, 13.0, sh);
+        }
+        canvas.draw_text(fonts, label, r.x + 9.0, baseline, 13.0, fg);
+    }
+
+    // 3b. StatusNotifier Tray Items + Keyboard Layout Pill
+    for (svc, r) in &reg.tray_items {
+        draw_pill(&mut canvas, *r, false);
+        let lower = svc.to_ascii_lowercase();
+        let glyph = if lower.contains("wifi") || lower.contains("nm-") || lower.contains("network") {
+            Some(IconKind::Wifi)
+        } else if lower.contains("blue") || lower.contains("bt") {
+            Some(IconKind::Bluetooth)
+        } else if lower.contains("vol") || lower.contains("audio") || lower.contains("pulse") || lower.contains("pipewire") {
+            Some(IconKind::Volume)
+        } else if lower.contains("mic") {
+            Some(IconKind::Mic)
+        } else if lower.contains("batt") || lower.contains("power") {
+            Some(IconKind::Battery)
+        } else if lower.contains("media") || lower.contains("player") || lower.contains("spotify") {
+            Some(IconKind::Player)
+        } else {
+            None
+        };
+        if let Some(kind) = glyph {
+            draw_glyph_icon(&mut canvas, (r.x + r.w * 0.5).round(), cy.round(), 14.0, kind, fg);
+        } else {
+            let init = svc
+                .trim_start_matches(|c: char| !c.is_ascii_alphabetic())
+                .chars()
+                .next()
+                .unwrap_or('•')
+                .to_uppercase()
+                .to_string();
+            let tw = fonts.measure_width_bold(&init, 10.5);
+            canvas.draw_text_bold(
+                fonts,
+                &init,
+                r.x + (r.w - tw) * 0.5,
+                cy + 3.8,
+                10.5,
+                fg,
+            );
+        }
+    }
+
+    draw_pill(&mut canvas, reg.kbd_btn, false);
+    let kbd_tw = fonts.measure_width_bold(&model.keyboard_layout, 11.5);
+    let kbd_tx = reg.kbd_btn.x + (reg.kbd_btn.w - kbd_tw) * 0.5;
+    if let Some(sh) = shadow {
+        canvas.draw_text_bold(fonts, &model.keyboard_layout, kbd_tx, baseline + 0.5, 11.5, sh);
+    }
+    canvas.draw_text_bold(fonts, &model.keyboard_layout, kbd_tx, baseline - 0.5, 11.5, fg);
+
+    // 4. Status Icons (Battery, Wi-Fi, Search, Control Center)
+    let cc_open = overlay == ActiveOverlay::ControlCenter;
+    let search_open = overlay == ActiveOverlay::Launcher;
+    if cc_open {
+        canvas.fill_continuous_rect(
+            reg.cc_icon.x - 2.0,
+            reg.cc_icon.y,
+            reg.cc_icon.w + 4.0,
+            reg.cc_icon.h,
+            8.0,
+            pill_fill,
+        );
+    }
+    if search_open {
+        canvas.fill_continuous_rect(
+            reg.search_icon.x - 2.0,
+            reg.search_icon.y,
+            reg.search_icon.w + 4.0,
+            reg.search_icon.h,
+            8.0,
+            pill_fill,
+        );
+    }
+
+    let draw_icon = |c: &mut Canvas<'_>, r: Rect, kind: IconKind, size: f32, enabled: bool| {
+        let col = if enabled { fg } else { dim_fg };
+        let icx = (r.x + r.w * 0.5).round();
+        draw_glyph_icon(c, icx, cy.round(), size, kind, col);
+    };
+
+    let batt_kind = if model.battery_charging {
+        IconKind::BatteryCharging
+    } else {
+        IconKind::Battery
+    };
+    if model.show_battery {
+        draw_icon(&mut canvas, reg.batt_icon, batt_kind, 18.0, true);
+    }
+    if model.show_wifi {
+        draw_icon(&mut canvas, reg.wifi_icon, IconKind::Wifi, 16.0, model.wifi_enabled);
+    }
+    if model.show_search {
+        draw_icon(&mut canvas, reg.search_icon, IconKind::Search, 16.0, true);
+    }
+    draw_icon(&mut canvas, reg.cc_icon, IconKind::ControlCenter, 16.0, true);
+
+    // 5. Tabular Clock on far right ("Thu Nov 26  11:32")
+    draw_pill(&mut canvas, reg.clock_btn, menu_tag == Some("clock"));
+    if let Some(sh) = shadow {
+        canvas.draw_text_tabular(fonts, &model.clock_text, reg.clock_btn.x + 7.0, baseline + 1.0, 13.0, sh, false);
+    }
+    canvas.draw_text_tabular(fonts, &model.clock_text, reg.clock_btn.x + 7.0, baseline, 13.0, fg, false);
+    if model.notif_unread_count > 0 {
+        let pal = theme.palette();
+        let dot_col = if model.dnd_enabled {
+            pal.text_secondary
+        } else {
+            pal.accent
+        };
+        canvas.fill_circle(
+            reg.clock_btn.x + reg.clock_btn.w - 3.5,
+            reg.clock_btn.y + 6.5,
+            2.5,
+            dot_col,
+        );
+    }
+
+    let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+    (buf, reg)
+}
+
+/// Computed hitboxes and dynamic glass expansion for magnified Dock slots (desktop logical coords).
+#[derive(Debug, Clone)]
+pub struct DockMagLayout {
+    pub slots: Vec<(f32, f32, f32)>, // (center_x, top_y, visual_size)
+    pub left_expand: f32,
+    pub right_expand: f32,
+}
+
+/// Computes magnification scale and horizontal displacement using an integral raised-cosine curve (`3.5` slots).
+pub fn dock_slot_magnification(
+    slots: &[DockSlot],
+    dock_rect_x: f32,
+    icon_sz: f32,
+    gap: f32,
+    mag_ramp: f32,
+    focus_x: f32,
+) -> Vec<(f32, f32)> {
+    let pitch = icon_sz + gap;
+    let radius = 3.5 * pitch;
+    let peak = 1.40_f32;
+    let slot_peak = (peak * icon_sz + gap) / pitch.max(1.0);
+    let height = ((slot_peak - 1.0) * mag_ramp).max(0.0);
+
+    let mut out = Vec::with_capacity(slots.len());
+    for slot in slots {
+        if height <= 0.001 {
+            out.push((0.0, 1.0));
+            continue;
+        }
+        let cx = (slot.rect.x - dock_rect_x) + slot.rect.w * 0.5;
+        let d = cx - focus_x;
+        let disp = if d.abs() >= radius {
+            let sign = d.signum();
+            sign * height * radius * 0.5
+        } else {
+            height * (d * 0.5 + (radius / (2.0 * std::f32::consts::PI)) * (std::f32::consts::PI * d / radius).sin())
+        };
+        let scale = if slot.is_divider || d.abs() >= radius {
+            1.0
+        } else {
+            1.0 + (peak - 1.0) * mag_ramp * 0.5 * (1.0 + (std::f32::consts::PI * d / radius).cos())
+        };
+        out.push((disp, scale));
+    }
+    out
+}
+
+/// Computes world-space magnified icon positions and symmetrical Dock glass expansion bounds.
+pub fn compute_dock_mag_layout(
+    layout: &ShellLayout,
+    theme: &RageTheme,
+    slots: &[DockSlot],
+    mag_ramp: f32,
+    mag_focus_x: f32,
+    bounce_lifts: &[f32],
+    dock_hidden_offset: f32,
+) -> DockMagLayout {
+    let icon_sz = theme.shell.dock_icon_size as f32;
+    let gap = (icon_sz * 16.0 / 54.0).round().max(8.0);
+    let mag = dock_slot_magnification(
+        slots,
+        layout.dock.loc.x as f32,
+        icon_sz,
+        gap,
+        mag_ramp,
+        mag_focus_x,
+    );
+
+    let mut first_dx = None;
+    let mut last_dx = 0.0_f32;
+    let mut first_scale = 1.0_f32;
+    let mut last_scale = 1.0_f32;
+    for (idx, s) in slots.iter().enumerate() {
+        if s.is_divider {
+            continue;
+        }
+        let (dx, sc) = mag.get(idx).copied().unwrap_or((0.0, 1.0));
+        if first_dx.is_none() {
+            first_dx = Some(dx);
+            first_scale = sc;
+        }
+        last_dx = dx;
+        last_scale = sc;
+    }
+    let first_dx = first_dx.unwrap_or(0.0);
+    let mid_dx = 0.5 * (first_dx + last_dx);
+    let left_expand = (-(first_dx - mid_dx) + 0.5 * (first_scale - 1.0) * icon_sz).max(0.0);
+    let right_expand = ((last_dx - mid_dx) + 0.5 * (last_scale - 1.0) * icon_sz).max(0.0);
+
+    let mut out_slots = Vec::with_capacity(slots.len());
+    for (idx, slot) in slots.iter().enumerate() {
+        let (dx, scale) = mag.get(idx).copied().unwrap_or((0.0, 1.0));
+        let shift = dx - mid_dx;
+        let cx = slot.rect.x + slot.rect.w * 0.5 + shift;
+        let size = slot.rect.w * scale;
+        let bounce = bounce_lifts.get(idx).copied().unwrap_or(0.0);
+        let lift = (scale - 1.0) * icon_sz * 0.28;
+        let top_y = (slot.rect.y + slot.rect.h - size - lift - bounce) + dock_hidden_offset;
+        out_slots.push((cx, top_y, size));
+    }
+
+    // Always center dividers geometrically between neighboring icons' visual edges during magnification
+    for (idx, slot) in slots.iter().enumerate() {
+        if slot.is_divider && idx > 0 && idx + 1 < out_slots.len() {
+            let (prev_cx, _, prev_sz) = out_slots[idx - 1];
+            let (next_cx, _, next_sz) = out_slots[idx + 1];
+            let prev_right = prev_cx + prev_sz * 0.5;
+            let next_left = next_cx - next_sz * 0.5;
+            out_slots[idx].0 = 0.5 * (prev_right + next_left);
+        }
+    }
+
+    DockMagLayout {
+        slots: out_slots,
+        left_expand,
+        right_expand,
+    }
+}
+
+/// Rasterizes Dock squircle icons with smooth raised-cosine magnification, bounce lift,
+/// `4x4` running dots, divider, and bubble tooltip with bottom triangle arrow.
+pub fn render_dock_buffer(
+    layout: &ShellLayout,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+    slots: &[DockSlot],
+    mag_ramp: f32,
+    mag_focus_x: f32,
+    hovered_idx: Option<usize>,
+    bounce_lifts: &[f32],
+    dock_hidden_offset: f32,
+) -> MemoryRenderBuffer {
+    let w = layout.dock.size.w.max(1) + DOCK_HORIZ_OVERHANG * 2;
+    let h = layout.dock.size.h.max(1) + DOCK_TOOLTIP_HEADROOM;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let mut canvas = Canvas::new(w, h, &mut pixels);
+    let palette = theme.palette();
+
+    let buf_x0 = (layout.dock.loc.x - DOCK_HORIZ_OVERHANG) as f32;
+    let buf_y0 = (layout.dock.loc.y - DOCK_TOOLTIP_HEADROOM) as f32;
+    let mag_layout = compute_dock_mag_layout(
+        layout,
+        theme,
+        slots,
+        mag_ramp,
+        mag_focus_x,
+        bounce_lifts,
+        dock_hidden_offset,
+    );
+
+    let mut hovered_tooltip: Option<(f32, f32, &str)> = None;
+
+    for (idx, slot) in slots.iter().enumerate() {
+        let (cx_w, iy_w, size) = mag_layout.slots[idx];
+        let cx = cx_w - buf_x0;
+        let iy = iy_w - buf_y0;
+
+        if slot.is_divider {
+            let div_h = ((layout.dock.size.h as f32) * 44.0 / 86.0).round();
+            let div_y = DOCK_TOOLTIP_HEADROOM as f32 + (layout.dock.size.h as f32 - div_h) * 0.5 + dock_hidden_offset;
+            let div_col = if matches!(theme.mode, ThemeMode::Dark) {
+                Color::from_rgba8(255, 255, 255, 84)
+            } else {
+                Color::from_rgba8(28, 32, 40, 68)
+            };
+            canvas.fill_rounded_rect(cx - 0.5, div_y, 1.0, div_h, 0.5, div_col);
+            continue;
+        }
+
+        if hovered_idx == Some(idx) {
+            hovered_tooltip = Some((cx, iy, slot.tooltip.as_str()));
+        }
+
+        // Compensate SVG 4px drop-shadow margin (56/64 visual plate) so squircles fill the icon slot like native assets
+        let draw_sz = if slot.icon == IconKind::Trash {
+            size
+        } else {
+            size * (64.0 / 56.0)
+        };
+        let ix = cx - draw_sz * 0.5;
+        let draw_iy = iy - (draw_sz - size) * 0.5;
+        draw_squircle_icon(&mut canvas, Rect::new(ix, draw_iy, draw_sz, draw_sz), slot.icon);
+
+        if slot.running && dock_hidden_offset < 18.0 {
+            let dot_y = DOCK_TOOLTIP_HEADROOM as f32 + layout.dock.size.h as f32 - 6.5 + dock_hidden_offset;
+            if dot_y < h as f32 - 2.0 {
+                let dot_col = if matches!(theme.mode, ThemeMode::Dark) {
+                    Color::from_rgba8(255, 255, 255, 215)
+                } else {
+                    Color::from_rgba8(32, 34, 42, 200)
+                };
+                canvas.fill_circle(cx, dot_y, 2.1, dot_col);
+            }
+        }
+    }
+
+    // Floating bubble tooltip with 12x6 pointer arrow above hovered dock icon
+    if dock_hidden_offset < 4.0 {
+        if let Some((cx, hovered_iy, label)) = hovered_tooltip {
+            let tw = fonts.measure_width(label, 12.5);
+            let pill_w = (tw + 22.0).max(40.0);
+            let pill_h = 26.0;
+            let px = (cx - pill_w * 0.5).clamp(6.0, (w as f32 - pill_w - 6.0).max(6.0));
+            let py = (hovered_iy - pill_h - 10.0).clamp(2.0, (h as f32 - pill_h - 8.0).max(2.0));
+            let is_dark = matches!(theme.mode, ThemeMode::Dark);
+            let bg = if is_dark {
+                Color::from_rgba8(42, 43, 48, 232)
+            } else {
+                Color::from_rgba8(245, 247, 250, 235)
+            };
+            canvas.fill_continuous_rect(px, py + 1.5, pill_w, pill_h, 9.0, Color::from_rgba8(0, 0, 0, 38));
+            canvas.fill_continuous_rect(px, py, pill_w, pill_h, 9.0, bg);
+            canvas.stroke_continuous_rect(px, py, pill_w, pill_h, 9.0, 0.75, palette.shell_border);
+            let ax = cx.clamp(px + 10.0, px + pill_w - 10.0);
+            canvas.fill_triangle(
+                (ax - 6.0, py + pill_h - 0.5),
+                (ax + 6.0, py + pill_h - 0.5),
+                (ax, py + pill_h + 5.5),
+                bg,
+            );
+            canvas.draw_text(fonts, label, px + 11.0, py + 17.5, 12.5, palette.text_primary);
+        }
+    }
+
+    MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
+}
+
+/// Interactive hitboxes inside Control Center (overlay-local coordinates).
+#[derive(Debug, Clone)]
+pub struct ControlCenterRegions {
+    pub wifi_toggle: Rect,
+    pub wifi_detail: Rect,
+    pub bt_toggle: Rect,
+    pub bt_detail: Rect,
+    pub dark_mode: Rect,
+    pub dnd: Rect,
+    pub camera: Rect,
+    pub mic: Rect,
+    pub brightness_slider: Rect,
+    pub volume_slider: Rect,
+    pub media_prev: Rect,
+    pub media_toggle: Rect,
+    pub media_next: Rect,
+    pub screenshot: Rect,
+    pub settings: Rect,
+    pub lock: Rect,
+    pub power: Rect,
+    pub sub_back: Rect,
+    pub sub_primary_toggle: Rect,
+    pub sub_open_settings: Rect,
+}
+
+impl ControlCenterRegions {
+    pub fn compute(layout: &ShellLayout) -> Self {
+        let w = layout.control_center.size.w as f32;
+        let pad = 10.0;
+        let gap = 10.0;
+        let tile_w = (w - pad * 2.0 - gap) * 0.5;
+        let tile_h = 56.0;
+
+        let wifi_rect = Rect::new(pad, pad, tile_w, tile_h);
+        let bt_rect = Rect::new(pad + tile_w + gap, pad, tile_w, tile_h);
+        let split_x = 46.0;
+
+        let dark_mode = Rect::new(pad, pad + tile_h + gap, tile_w, tile_h);
+        let dnd = Rect::new(pad + tile_w + gap, pad + tile_h + gap, tile_w, tile_h);
+
+        let camera = Rect::new(pad, pad + (tile_h + gap) * 2.0, tile_w, tile_h);
+        let mic = Rect::new(pad + tile_w + gap, pad + (tile_h + gap) * 2.0, tile_w, tile_h);
+
+        // Reference vertical order: 2x3 quick toggles -> Media card -> Display & Sound sliders
+        let media_y = pad + (tile_h + gap) * 3.0;
+        let btn_cy = media_y + 16.0;
+        let media_prev = Rect::new(w - pad - 106.0, btn_cy, 28.0, 28.0);
+        let media_toggle = Rect::new(w - pad - 72.0, btn_cy, 28.0, 28.0);
+        let media_next = Rect::new(w - pad - 38.0, btn_cy, 28.0, 28.0);
+
+        let slider_y = media_y + 70.0;
+        let inner_w = w - pad * 2.0;
+        let brightness_slider = Rect::new(pad + 12.0, slider_y + 22.0, inner_w - 24.0, 22.0);
+        let volume_slider = Rect::new(pad + 12.0, slider_y + 78.0, inner_w - 24.0, 22.0);
+
+        // Zero-sized footer rects (utility actions live in TopBar user menu per reference)
+        let screenshot = Rect::new(-100.0, -100.0, 0.0, 0.0);
+        let settings = Rect::new(-100.0, -100.0, 0.0, 0.0);
+        let lock = Rect::new(-100.0, -100.0, 0.0, 0.0);
+        let power = Rect::new(-100.0, -100.0, 0.0, 0.0);
+
+        let sub_back = Rect::new(12.0, 12.0, 64.0, 28.0);
+        let sub_primary_toggle = Rect::new(w - 58.0, 58.0, 42.0, 24.0);
+        let sub_open_settings = Rect::new(14.0, 290.0, w - 28.0, 34.0);
+
+        Self {
+            wifi_toggle: Rect::new(wifi_rect.x, wifi_rect.y, split_x, tile_h),
+            wifi_detail: Rect::new(wifi_rect.x + split_x, wifi_rect.y, (tile_w - split_x).max(20.0), tile_h),
+            bt_toggle: Rect::new(bt_rect.x, bt_rect.y, split_x, tile_h),
+            bt_detail: Rect::new(bt_rect.x + split_x, bt_rect.y, (tile_w - split_x).max(20.0), tile_h),
+            dark_mode,
+            dnd,
+            camera,
+            mic,
+            brightness_slider,
+            volume_slider,
+            media_prev,
+            media_toggle,
+            media_next,
+            screenshot,
+            settings,
+            lock,
+            power,
+            sub_back,
+            sub_primary_toggle,
+            sub_open_settings,
+        }
+    }
+}
+
+fn draw_cc_tile(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    theme: &RageTheme,
+    rect: Rect,
+    icon: IconKind,
+    title: &str,
+    subtitle: &str,
+    active: bool,
+    has_chevron: bool,
+    hovered: bool,
+) {
+    let palette = theme.palette();
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
+    let tile_bg = if is_dark {
+        Color::from_rgba8(255, 255, 255, if hovered { 34 } else { 22 })
+    } else {
+        Color::from_rgba8(255, 255, 255, if hovered { 148 } else { 108 })
+    };
+    canvas.fill_continuous_rect(rect.x, rect.y + 1.0, rect.w, rect.h, 12.0, Color::from_rgba8(0, 0, 0, if is_dark { 45 } else { 18 }));
+    canvas.fill_continuous_rect(rect.x, rect.y, rect.w, rect.h, 12.0, tile_bg);
+
+    let badge_cx = rect.x + 24.0;
+    let badge_cy = rect.y + rect.h * 0.5;
+    let badge_bg = if active {
+        palette.accent
+    } else if is_dark {
+        Color::from_rgba8(255, 255, 255, 36)
+    } else {
+        Color::from_rgba8(0, 0, 0, 22)
+    };
+    canvas.fill_circle(badge_cx, badge_cy, 14.0, badge_bg);
+
+    let icon_fg = if active || is_dark {
+        Color::from_rgb_hex(0xFFFFFF)
+    } else {
+        palette.text_primary
+    };
+    draw_glyph_icon(canvas, badge_cx, badge_cy, 15.0, icon, icon_fg);
+    canvas.draw_text_bold(fonts, title, rect.x + 44.0, rect.y + 24.0, 12.0, palette.text_primary);
+    canvas.draw_text(fonts, subtitle, rect.x + 44.0, rect.y + 41.0, 10.5, palette.text_secondary);
+
+    if has_chevron && hovered {
+        draw_glyph_icon(
+            canvas,
+            rect.x + rect.w - 13.0,
+            badge_cy,
+            11.0,
+            IconKind::ChevronRight,
+            palette.text_secondary,
+        );
+    }
+}
+
+fn draw_level_slider(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    theme: &RageTheme,
+    rect: Rect,
+    label: &str,
+    icon: IconKind,
+    value: f32,
+) {
+    let palette = theme.palette();
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
+    let v = value.clamp(0.0, 1.0);
+
+    // Enclosing card around slider label + 22px sunken track (reference clean style)
+    let card_bg = if is_dark {
+        Color::from_rgba8(255, 255, 255, 22)
+    } else {
+        Color::from_rgba8(255, 255, 255, 108)
+    };
+    canvas.fill_continuous_rect(rect.x - 12.0, rect.y - 22.0, rect.w + 24.0, 50.0, 12.0, card_bg);
+
+    canvas.draw_text_bold(fonts, label, rect.x, rect.y - 7.0, 11.5, palette.text_primary);
+
+    let r = rect.h * 0.5;
+    let track_bg = Color::from_rgba8(0, 0, 0, if is_dark { 76 } else { 22 });
+    canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, track_bg);
+
+    let fill_w = (rect.w * v).max(rect.h);
+    let fill_col = Color::from_rgb_hex(0xFFFFFF);
+    canvas.fill_rounded_rect(rect.x, rect.y, fill_w, rect.h, r, fill_col);
+    canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, 0.75, Color::from_rgba8(0, 0, 0, 22));
+
+    let knob_cx = (rect.x + fill_w - r).max(rect.x + r);
+    canvas.fill_circle(knob_cx, rect.y + r, r - 1.5, Color::from_rgb_hex(0xFFFFFF));
+    canvas.stroke_circle(knob_cx, rect.y + r, r - 1.5, 0.75, Color::from_rgba8(0, 0, 0, 20));
+    draw_glyph_icon(canvas, rect.x + r, rect.y + r, 13.0, icon, Color::from_rgb_hex(0x323238));
+}
+
+/// Adaptive Launchpad grid metrics matching reference resolution thresholds.
+#[derive(Debug, Clone, Copy)]
+pub struct LaunchpadMetrics {
+    pub cols: usize,
+    #[allow(dead_code)]
+    pub rows: usize,
+    pub per_page: usize,
+    pub cell_w: f32,
+    pub cell_h: f32,
+    pub gap: f32,
+    pub icon_sz: f32,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub search_rect: Rect,
+    pub dots_y: f32,
+    pub dot_size: f32,
+    pub dot_step: f32,
+}
+
+impl LaunchpadMetrics {
+    pub fn compute(w: f32, h: f32) -> Self {
+        let cols: usize = if w < 720.0 {
+            4
+        } else if w < 1100.0 {
+            5
+        } else if w < 1500.0 {
+            6
+        } else {
+            7
+        };
+        let rows: usize = if h < 420.0 {
+            2
+        } else if h < 620.0 {
+            3
+        } else {
+            4
+        };
+
+        let search_w = (w * 0.22).min(h * 0.42).clamp(240.0, (w - 48.0).max(240.0));
+        let search_px = (h * 0.017).clamp(12.0, 22.0);
+        let search_h = (search_px * 2.3).round().max(34.0);
+        let search_rect = Rect::new((w - search_w) * 0.5, 42.0, search_w, search_h);
+
+        let dot_size = (h * 0.0115).clamp(9.0, 14.0);
+        let dot_step = (dot_size * 1.4).round() + dot_size;
+        let dots_y = (h - 24.0).max(search_rect.y + search_h + 60.0);
+
+        let gw = (w * 0.86).max(240.0);
+        let start_y = search_rect.y + search_h + (h * 0.035).clamp(16.0, 36.0);
+        let gh = (dots_y - start_y - 22.0).max(120.0);
+
+        let gap = 14.0;
+        let cell_w = ((gw - (cols.saturating_sub(1) as f32) * gap) / cols as f32).max(74.0);
+        let cell_h = ((gh - (rows.saturating_sub(1) as f32) * gap) / rows as f32).max(74.0);
+        let grid_w = cols as f32 * cell_w + (cols.saturating_sub(1) as f32) * gap;
+        let start_x = ((w - grid_w) * 0.5).max(16.0);
+
+        let icon_sz = (cell_w * 0.48)
+            .min((cell_h - 24.0) / 1.4)
+            .clamp(38.0, 96.0);
+
+        Self {
+            cols,
+            rows,
+            per_page: cols * rows,
+            cell_w,
+            cell_h,
+            gap,
+            icon_sz,
+            start_x,
+            start_y,
+            search_rect,
+            dots_y,
+            dot_size,
+            dot_step,
+        }
+    }
+}
+
+/// Renders floating dropdown / context menu popup (`PopupMenu`).
+pub fn render_popup_menu_buffer(
+    menu: &PopupMenu,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+    pointer_x: f32,
+    pointer_y: f32,
+) -> MemoryRenderBuffer {
+    let w = menu.rect.w.round().max(1.0) as i32;
+    let h = menu.rect.h.round().max(1.0) as i32;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let mut canvas = Canvas::new(w, h, &mut pixels);
+    let palette = theme.palette();
+
+    let lx = pointer_x - menu.rect.x;
+    let ly = pointer_y - menu.rect.y;
+    let mut y = 6.0;
+    for item in &menu.items {
+        if item.is_separator {
+            canvas.fill_rounded_rect(12.0, y + 4.5, w as f32 - 24.0, 1.0, 0.5, palette.separator);
+            y += 10.0;
+            continue;
+        }
+        let row_r = Rect::new(5.0, y, w as f32 - 10.0, 26.0);
+        let hov = row_r.contains(lx, ly);
+        if hov {
+            canvas.fill_continuous_rect(row_r.x, row_r.y, row_r.w, row_r.h, 8.0, palette.accent);
+        }
+        let fg = if hov {
+            Color::from_rgb_hex(0xFFFFFF)
+        } else if item.destructive {
+            palette.destructive
+        } else {
+            palette.text_primary
+        };
+        canvas.draw_text(fonts, &item.label, row_r.x + 10.0, row_r.y + 17.5, 13.0, fg);
+        y += 26.0;
+    }
+
+    MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
+}
+
+/// Interactive hitboxes inside the centered floating Polkit authentication dialog (`dialog-local coords`).
+#[derive(Debug, Clone, Copy)]
+pub struct PolkitDialogRegions {
+    pub password_box: Rect,
+    pub cancel_btn: Rect,
+    pub auth_btn: Rect,
+}
+
+impl PolkitDialogRegions {
+    pub fn compute(w: f32, h: f32) -> Self {
+        let btn_h = 32.0;
+        let pad = 20.0;
+        let by = h - pad - btn_h;
+        let auth_w = 122.0;
+        let cancel_w = 92.0;
+        let auth_btn = Rect::new(w - pad - auth_w, by, auth_w, btn_h);
+        let cancel_btn = Rect::new(auth_btn.x - 10.0 - cancel_w, by, cancel_w, btn_h);
+        let password_box = Rect::new(pad, h - pad - btn_h - 52.0, (w - pad * 2.0).max(120.0), 34.0);
+        Self {
+            password_box,
+            cancel_btn,
+            auth_btn,
+        }
+    }
+}
+
+/// Interactive hitboxes inside a floating notification toast (desktop logical coords).
+#[derive(Debug, Clone, Copy)]
+pub struct ToastHitRegions {
+    pub card: Rect,
+    pub close_btn: Rect,
+    pub action_btn: Option<Rect>,
+}
+
+impl ToastHitRegions {
+    pub fn compute(rect: Rect, has_action: bool) -> Self {
+        let close_btn = Rect::new(rect.x + rect.w - 26.0, rect.y + 8.0, 18.0, 18.0);
+        let action_btn = has_action.then(|| {
+            Rect::new(rect.x + rect.w - 86.0, rect.y + rect.h - 30.0, 74.0, 22.0)
+        });
+        Self {
+            card: rect,
+            close_btn,
+            action_btn,
+        }
+    }
+}
+
+/// Interactive hitboxes inside Notification Center (overlay-local coords).
+#[derive(Debug, Clone)]
+pub struct NotificationCenterRegions {
+    pub calendar_btn: Rect,
+    pub clock_btn: Rect,
+    pub clear_btn: Rect,
+    pub items: Vec<(Rect, Rect, Option<Rect>)>,
+}
+
+impl NotificationCenterRegions {
+    pub fn compute(
+        layout: &ShellLayout,
+        dnd_enabled: bool,
+        history: &[NotificationHistoryItem],
+    ) -> Self {
+        let wf = layout.notification_center.size.w as f32;
+        let calendar_btn = Rect::new(wf - 180.0, 13.0, 56.0, 24.0);
+        let clock_btn = Rect::new(wf - 118.0, 13.0, 48.0, 24.0);
+        let clear_btn = Rect::new(wf - 64.0, 13.0, 52.0, 24.0);
+
+        let mut items = Vec::new();
+        let mut y = if dnd_enabled { 78.0 } else { 48.0 };
+        let max_cards = if dnd_enabled { 3 } else { 4 };
+        let card_w = (wf - 24.0).max(180.0);
+        let card_h = 76.0;
+        for item in history.iter().take(max_cards) {
+            let card = Rect::new(12.0, y, card_w, card_h);
+            let close_btn = Rect::new(card.x + card.w - 26.0, card.y + 8.0, 18.0, 18.0);
+            let action_btn = (!item.actions.is_empty()).then(|| {
+                Rect::new(card.x + card.w - 86.0, card.y + card.h - 30.0, 74.0, 22.0)
+            });
+            items.push((card, close_btn, action_btn));
+            y += card_h + 8.0;
+        }
+
+        Self {
+            calendar_btn,
+            clock_btn,
+            clear_btn,
+            items,
+        }
+    }
+}
+
+/// Rasterizes active overlay foreground (`ControlCenter`, `NotificationCenter`, `Launcher`, `PolkitAuth`, or `LockScreen`).
+#[allow(clippy::too_many_arguments)]
+pub fn render_overlay_buffer(
+    overlay: ActiveOverlay,
+    layout: &ShellLayout,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+    model: &ShellModel,
+    subpanel: ControlCenterSubpanel,
+    launchpad_items: &[LaunchpadItem],
+    launchpad_page: usize,
+    launchpad_folder_open: Option<usize>,
+    auth_model: &mut AuthModel,
+    polkit_prompt: Option<&PolkitPromptState>,
+    notif_history: &[NotificationHistoryItem],
+    ui: &UiInteraction,
+    now: Instant,
+) -> Option<(Rect, MemoryRenderBuffer)> {
+    match overlay {
+        ActiveOverlay::None => None,
+        ActiveOverlay::ControlCenter => {
+            let w = layout.control_center.size.w.max(1);
+            let h = layout.control_center.size.h.max(1);
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            let mut canvas = Canvas::new(w, h, &mut pixels);
+            let palette = theme.palette();
+            let reg = ControlCenterRegions::compute(layout);
+            let lx = ui.pointer_x - layout.control_center.loc.x as f32;
+            let ly = ui.pointer_y - layout.control_center.loc.y as f32;
+
+            if subpanel != ControlCenterSubpanel::Main {
+                let is_dark = matches!(theme.mode, ThemeMode::Dark);
+                let title = match subpanel {
+                    ControlCenterSubpanel::Wifi => "Wi-Fi",
+                    ControlCenterSubpanel::Bluetooth => "Bluetooth",
+                    ControlCenterSubpanel::Sound => "Sound",
+                    ControlCenterSubpanel::Main => "",
+                };
+                canvas.fill_continuous_rect(
+                    reg.sub_back.x,
+                    reg.sub_back.y,
+                    reg.sub_back.w,
+                    reg.sub_back.h,
+                    9.0,
+                    if reg.sub_back.contains(lx, ly) {
+                        palette.accent
+                    } else {
+                        palette.separator
+                    },
+                );
+                let back_fg = if reg.sub_back.contains(lx, ly) {
+                    Color::from_rgb_hex(0xFFFFFF)
+                } else {
+                    palette.text_primary
+                };
+                draw_glyph_icon(&mut canvas, reg.sub_back.x + 15.0, reg.sub_back.y + 14.0, 12.0, IconKind::ArrowLeft, back_fg);
+                canvas.draw_text_bold(fonts, "Back", reg.sub_back.x + 24.0, reg.sub_back.y + 18.5, 12.0, back_fg);
+                canvas.draw_text_bold(fonts, title, 140.0, 31.0, 14.5, palette.text_primary);
+
+                let card_y = 50.0;
+                let card_bg = if is_dark {
+                    Color::from_rgba8(255, 255, 255, 22)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 112)
+                };
+                canvas.fill_continuous_rect(12.0, card_y, w as f32 - 24.0, 224.0, 12.0, card_bg);
+                let (toggle_lbl, enabled, hint) = match subpanel {
+                    ControlCenterSubpanel::Wifi => (
+                        "Wi-Fi Radio",
+                        model.wifi_enabled,
+                        if model.wifi_enabled { "Connected via NetworkManager" } else { "Wireless hardware off" },
+                    ),
+                    ControlCenterSubpanel::Bluetooth => (
+                        "Bluetooth Adapter",
+                        model.bluetooth_enabled,
+                        if model.bluetooth_enabled { "Discoverable / BlueZ ready" } else { "Adapter powered off" },
+                    ),
+                    _ => (
+                        "Audio Output",
+                        model.volume > 0.01,
+                        "Default Sink (Control volume slider)",
+                    ),
+                };
+                canvas.draw_text_bold(fonts, toggle_lbl, 24.0, card_y + 26.0, 13.0, palette.text_primary);
+                canvas.draw_text(fonts, hint, 24.0, card_y + 48.0, 11.5, palette.text_secondary);
+
+                let tr = reg.sub_primary_toggle;
+                let off_track = if matches!(theme.mode, ThemeMode::Dark) {
+                    Color::from_rgba8(255, 255, 255, 48)
+                } else {
+                    Color::from_rgba8(120, 125, 138, 92)
+                };
+                canvas.fill_rounded_rect(
+                    tr.x,
+                    tr.y,
+                    tr.w,
+                    tr.h,
+                    tr.h * 0.5,
+                    if enabled { palette.accent } else { off_track },
+                );
+                let kr = (tr.h - 4.0) * 0.5;
+                let kx = if enabled { tr.x + tr.w - 2.0 - kr } else { tr.x + 2.0 + kr };
+                canvas.fill_circle(kx, tr.y + tr.h * 0.5, kr, Color::from_rgb_hex(0xFFFFFF));
+
+                canvas.fill_continuous_rect(
+                    reg.sub_open_settings.x,
+                    reg.sub_open_settings.y,
+                    reg.sub_open_settings.w,
+                    reg.sub_open_settings.h,
+                    10.0,
+                    if reg.sub_open_settings.contains(lx, ly) {
+                        palette.accent
+                    } else {
+                        card_bg
+                    },
+                );
+                let s_lbl = format!("Open {title} Settings...");
+                let sw = fonts.measure_width(&s_lbl, 12.5);
+                canvas.draw_text(
+                    fonts,
+                    &s_lbl,
+                    reg.sub_open_settings.x + (reg.sub_open_settings.w - sw) * 0.5,
+                    reg.sub_open_settings.y + 21.5,
+                    12.5,
+                    if reg.sub_open_settings.contains(lx, ly) {
+                        Color::from_rgb_hex(0xFFFFFF)
+                    } else {
+                        palette.text_primary
+                    },
+                );
+            } else {
+                let wifi_rect = Rect::new(
+                    reg.wifi_toggle.x,
+                    reg.wifi_toggle.y,
+                    reg.wifi_toggle.w + reg.wifi_detail.w,
+                    reg.wifi_toggle.h,
+                );
+                draw_cc_tile(
+                    &mut canvas,
+                    fonts,
+                    theme,
+                    wifi_rect,
+                    IconKind::Wifi,
+                    "Wi-Fi",
+                    if model.wifi_enabled { "Connected" } else { "Off" },
+                    model.wifi_enabled,
+                    true,
+                    wifi_rect.contains(lx, ly),
+                );
+                let bt_rect = Rect::new(
+                    reg.bt_toggle.x,
+                    reg.bt_toggle.y,
+                    reg.bt_toggle.w + reg.bt_detail.w,
+                    reg.bt_toggle.h,
+                );
+                draw_cc_tile(
+                    &mut canvas,
+                    fonts,
+                    theme,
+                    bt_rect,
+                    IconKind::Bluetooth,
+                    "Bluetooth",
+                    if model.bluetooth_enabled { "Active" } else { "Off" },
+                    model.bluetooth_enabled,
+                    true,
+                    bt_rect.contains(lx, ly),
+                );
+                let is_dark = matches!(theme.mode, ThemeMode::Dark);
+                draw_cc_tile(
+                    &mut canvas,
+                    fonts,
+                    theme,
+                    reg.dark_mode,
+                    IconKind::DarkMode,
+                    "Dark Mode",
+                    if is_dark { "On" } else { "Light" },
+                    is_dark,
+                    false,
+                    reg.dark_mode.contains(lx, ly),
+                );
+                draw_cc_tile(
+                    &mut canvas,
+                    fonts,
+                    theme,
+                    reg.dnd,
+                    IconKind::DoNotDisturb,
+                    "Do Not Disturb",
+                    if model.dnd_enabled { "Silent" } else { "Off" },
+                    model.dnd_enabled,
+                    false,
+                    reg.dnd.contains(lx, ly),
+                );
+                draw_cc_tile(
+                    &mut canvas,
+                    fonts,
+                    theme,
+                    reg.camera,
+                    IconKind::Camera,
+                    "Camera",
+                    if model.camera_enabled { "Ready" } else { "Muted" },
+                    model.camera_enabled,
+                    false,
+                    reg.camera.contains(lx, ly),
+                );
+                draw_cc_tile(
+                    &mut canvas,
+                    fonts,
+                    theme,
+                    reg.mic,
+                    IconKind::Mic,
+                    "Microphone",
+                    if model.mic_enabled { "Ready" } else { "Muted" },
+                    model.mic_enabled,
+                    false,
+                    reg.mic.contains(lx, ly),
+                );
+
+                // Media tile (60px height, 36x36 album art, Prev / Play-Pause / Next circular buttons)
+                let media_y = reg.media_toggle.y - 16.0;
+                let media_bg = if is_dark {
+                    Color::from_rgba8(255, 255, 255, 22)
+                } else {
+                    Color::from_rgba8(255, 255, 255, 112)
+                };
+                canvas.fill_continuous_rect(10.0, media_y, w as f32 - 20.0, 60.0, 12.0, media_bg);
+                canvas.fill_continuous_gradient(
+                    22.0,
+                    media_y + 12.0,
+                    36.0,
+                    36.0,
+                    8.0,
+                    palette.accent,
+                    Color::from_rgb_hex(0x8266FF),
+                );
+                draw_glyph_icon(&mut canvas, 40.0, media_y + 30.0, 18.0, IconKind::Volume, Color::from_rgb_hex(0xFFFFFF));
+                let media_t = fonts.elide_text(&model.media_title, 155.0, 12.0, true);
+                canvas.draw_text_bold(fonts, &media_t, 66.0, media_y + 26.0, 12.0, palette.text_primary);
+                canvas.draw_text(
+                    fonts,
+                    if model.media_playing { "Playing" } else { "Paused" },
+                    66.0,
+                    media_y + 42.0,
+                    10.5,
+                    palette.text_secondary,
+                );
+
+                for (r, ic, is_play) in [
+                    (reg.media_prev, IconKind::ArrowLeft, false),
+                    (reg.media_toggle, IconKind::Player, true),
+                    (reg.media_next, IconKind::ArrowRight, false),
+                ] {
+                    let hov = r.contains(lx, ly);
+                    canvas.fill_circle(
+                        r.x + 14.0,
+                        r.y + 14.0,
+                        14.0,
+                        if hov || (is_play && model.media_playing) {
+                            palette.accent
+                        } else {
+                            palette.separator
+                        },
+                    );
+                    let fg = if hov || (is_play && model.media_playing) {
+                        Color::from_rgb_hex(0xFFFFFF)
+                    } else {
+                        palette.text_primary
+                    };
+                    draw_glyph_icon(&mut canvas, r.x + 14.0, r.y + 14.0, 14.0, ic, fg);
+                }
+
+                // Sliders (Display + Sound) at bottom per reference
+                draw_level_slider(
+                    &mut canvas,
+                    fonts,
+                    theme,
+                    reg.brightness_slider,
+                    "Display",
+                    IconKind::Brightness,
+                    model.brightness,
+                );
+                draw_level_slider(
+                    &mut canvas,
+                    fonts,
+                    theme,
+                    reg.volume_slider,
+                    "Sound",
+                    IconKind::volume_for_level(model.volume),
+                    model.volume,
+                );
+            }
+
+            let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+            Some((
+                Rect::new(
+                    layout.control_center.loc.x as f32,
+                    layout.control_center.loc.y as f32,
+                    w as f32,
+                    h as f32,
+                ),
+                buf,
+            ))
+        }
+        ActiveOverlay::Launcher => {
+            let w = layout.launcher.size.w.max(1);
+            let h = layout.launcher.size.h.max(1);
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            let mut canvas = Canvas::new(w, h, &mut pixels);
+            let m = LaunchpadMetrics::compute(w as f32, h as f32);
+            let white = Color::from_rgb_hex(0xFFFFFF);
+
+            // Search Pill (reference white @ 0.18 / 0.28 focused)
+            let sr = m.search_rect;
+            let fill_a = if model.launcher_query.is_empty() { 0.18 } else { 0.28 };
+            canvas.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, sr.h * 0.5, white.with_alpha(fill_a));
+            canvas.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, sr.h * 0.5, 1.0, white.with_alpha(0.30));
+            draw_glyph_icon(&mut canvas, sr.x + 18.0, sr.y + sr.h * 0.5, 15.0, IconKind::Search, white.with_alpha(0.85));
+            let (disp, dcol) = if model.launcher_query.is_empty() {
+                ("Search", white.with_alpha(0.68))
+            } else {
+                (model.launcher_query.as_str(), white)
+            };
+            canvas.draw_text(fonts, disp, sr.x + 36.0, sr.y + sr.h * 0.64, 14.0, dcol);
+
+            if let Some(folder_idx) = launchpad_folder_open {
+                if let Some(LaunchpadItem::Folder { title, entries }) = launchpad_items.get(folder_idx) {
+                    canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, 0.0, Color::from_rgba8(0, 0, 0, 76));
+                    let fcols = m.cols.min(4).max(2);
+                    let frows = entries.len().div_ceil(fcols).max(1);
+                    let fw = (fcols as f32 * 112.0 + 48.0).min(w as f32 - 48.0);
+                    let fh = (frows as f32 * 104.0 + 92.0).min(h as f32 - 120.0);
+                    let fx = (w as f32 - fw) * 0.5;
+                    let fy = (h as f32 - fh) * 0.5;
+                    let tw = fonts.measure_width_bold(title, 18.0);
+                    canvas.draw_text_bold(fonts, title, fx + (fw - tw) * 0.5, fy + 38.0, 18.0, white);
+                    for (idx, app) in entries.iter().enumerate() {
+                        let r = idx / fcols;
+                        let c = idx % fcols;
+                        let cell_x = fx + 24.0 + c as f32 * 112.0;
+                        let cell_y = fy + 64.0 + r as f32 * 104.0;
+                        draw_launchpad_app_cell(&mut canvas, fonts, cell_x, cell_y, 108.0, 98.0, m.icon_sz.min(56.0), app, ui);
+                    }
+                    let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+                    return Some((Rect::new(0.0, 0.0, w as f32, h as f32), buf));
+                }
+            }
+
+            let total_pages = launchpad_items.len().div_ceil(m.per_page).max(1);
+            let cur_page = launchpad_page.min(total_pages - 1);
+            let start = cur_page * m.per_page;
+
+            if launchpad_items.is_empty() {
+                let msg = "No matching applications";
+                let mw = fonts.measure_width(msg, 15.0);
+                canvas.draw_text(fonts, msg, (w as f32 - mw) * 0.5, h as f32 * 0.45, 15.0, white.with_alpha(0.65));
+            } else {
+                for (i, item) in launchpad_items.iter().skip(start).take(m.per_page).enumerate() {
+                    let r = i / m.cols;
+                    let c = i % m.cols;
+                    let tx = m.start_x + c as f32 * (m.cell_w + m.gap);
+                    let ty = m.start_y + r as f32 * (m.cell_h + m.gap);
+                    match item {
+                        LaunchpadItem::App(entry) => {
+                            draw_launchpad_app_cell(&mut canvas, fonts, tx, ty, m.cell_w, m.cell_h, m.icon_sz, entry, ui);
+                        }
+                        LaunchpadItem::Folder { title, entries } => {
+                            let hovered = ui.pointer_x >= tx
+                                && ui.pointer_x <= tx + m.cell_w
+                                && ui.pointer_y >= ty
+                                && ui.pointer_y <= ty + m.cell_h;
+                            let isz = if hovered { m.icon_sz * 1.07 } else { m.icon_sz };
+                            let ix = tx + (m.cell_w - isz) * 0.5;
+                            let iy = ty + 8.0;
+                            canvas.fill_continuous_rect(ix, iy, isz, isz, isz * 0.22, white.with_alpha(if hovered { 0.30 } else { 0.22 }));
+                            canvas.stroke_continuous_rect(ix, iy, isz, isz, isz * 0.22, 1.0, white.with_alpha(0.32));
+                            let pad = isz * 0.14;
+                            let mgap = (isz * 0.04).max(1.5);
+                            let mini = ((isz - pad * 2.0 - mgap * 2.0) / 3.0).max(8.0);
+                            for (mi, sub) in entries.iter().take(9).enumerate() {
+                                let mr = mi / 3;
+                                let mc = mi % 3;
+                                let mx = ix + pad + mc as f32 * (mini + mgap);
+                                let my = iy + pad + mr as f32 * (mini + mgap);
+                                rage_ui::draw_squircle_icon(&mut canvas, Rect::new(mx, my, mini, mini), IconKind::from_app_id(&sub.name));
+                            }
+                            let lw = fonts.measure_width(title, 12.5);
+                            canvas.draw_text(fonts, title, tx + (m.cell_w - lw) * 0.5, iy + isz + 18.0, 12.5, white);
+                        }
+                    }
+                }
+            }
+
+            // Pagination dots
+            if total_pages > 1 {
+                let total_dots_w = total_pages as f32 * m.dot_size + (total_pages - 1) as f32 * (m.dot_step - m.dot_size);
+                let dx0 = (w as f32 - total_dots_w) * 0.5;
+                for p in 0..total_pages {
+                    let cx = dx0 + p as f32 * m.dot_step + m.dot_size * 0.5;
+                    let a = if p == cur_page { 1.0 } else { 0.45 };
+                    canvas.fill_circle(cx, m.dots_y, m.dot_size * 0.5, white.with_alpha(a));
+                }
+            }
+
+            let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+            Some((Rect::new(0.0, 0.0, w as f32, h as f32), buf))
+        }
+        ActiveOverlay::LockScreen => {
+            let w = layout.fullscreen.size.w.max(1);
+            let h = layout.fullscreen.size.h.max(1);
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            let mut canvas = Canvas::new(w, h, &mut pixels);
+            render_auth_screen(
+                &mut canvas,
+                fonts,
+                auth_model,
+                w as f32,
+                h as f32,
+                ui.pointer_x,
+                ui.pointer_y,
+                now,
+            );
+            let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+            Some((Rect::new(0.0, 0.0, w as f32, h as f32), buf))
+        }
+        ActiveOverlay::PolkitAuth => {
+            let prompt = polkit_prompt?;
+            let r = layout.polkit_dialog;
+            let w = r.size.w.max(1);
+            let h = r.size.h.max(1);
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            let mut canvas = Canvas::new(w, h, &mut pixels);
+            let palette = theme.palette();
+            let is_dark = matches!(theme.mode, ThemeMode::Dark);
+            let wf = w as f32;
+            let hf = h as f32;
+            let reg = PolkitDialogRegions::compute(wf, hf);
+            let lx = ui.pointer_x - r.loc.x as f32;
+            let ly = ui.pointer_y - r.loc.y as f32;
+
+            // Lock badge + Title
+            canvas.fill_continuous_rect(20.0, 20.0, 36.0, 36.0, 10.0, palette.accent);
+            draw_glyph_icon(&mut canvas, 38.0, 38.0, 18.0, IconKind::Lock, Color::from_rgb_hex(0xFFFFFF));
+            canvas.draw_text_bold(fonts, "Authentication Required", 68.0, 36.0, 14.5, palette.text_primary);
+            let sub = fonts.elide_text(
+                &format!("User: {}  •  {}", prompt.user, prompt.action_id),
+                wf - 88.0,
+                11.5,
+                false,
+            );
+            canvas.draw_text(fonts, &sub, 68.0, 54.0, 11.5, palette.text_secondary);
+
+            // Wrapped prompt message (up to 2 lines)
+            let max_msg_w = wf - 40.0;
+            let (line1, line2) = wrap_two_lines(fonts, &prompt.message, max_msg_w, 12.5);
+            canvas.draw_text(fonts, &line1, 20.0, 82.0, 12.5, palette.text_primary);
+            if !line2.is_empty() {
+                canvas.draw_text(fonts, &line2, 20.0, 100.0, 12.5, palette.text_primary);
+            }
+
+            // Password field with optional error shake
+            let shake_dx = prompt
+                .shake_start
+                .map(|s| {
+                    let t = now.duration_since(s).as_secs_f32();
+                    if t < 0.42 {
+                        (t * 42.0).sin() * 7.0 * (1.0 - t / 0.42)
+                    } else {
+                        0.0
+                    }
+                })
+                .unwrap_or(0.0);
+            let pb = Rect::new(
+                reg.password_box.x + shake_dx,
+                reg.password_box.y,
+                reg.password_box.w,
+                reg.password_box.h,
+            );
+            let field_bg = if is_dark {
+                Color::from_rgba8(20, 21, 25, 215)
+            } else {
+                Color::from_rgba8(255, 255, 255, 225)
+            };
+            let rim_col = if prompt.error.is_some() {
+                palette.destructive
+            } else {
+                palette.accent
+            };
+            canvas.fill_continuous_rect(pb.x, pb.y, pb.w, pb.h, 8.0, field_bg);
+            canvas.stroke_continuous_rect(pb.x, pb.y, pb.w, pb.h, 8.0, 1.4, rim_col);
+            if prompt.password.is_empty() {
+                canvas.draw_text(
+                    fonts,
+                    "Enter administrator password...",
+                    pb.x + 12.0,
+                    pb.y + 21.5,
+                    12.5,
+                    palette.placeholder_text,
+                );
+            } else {
+                let dots_count = prompt.password.chars().count().min(32);
+                let dot_col = palette.text_primary;
+                let mut dx = pb.x + 15.0;
+                for _ in 0..dots_count {
+                    if dx > pb.x + pb.w - 14.0 {
+                        break;
+                    }
+                    canvas.fill_circle(dx, pb.y + pb.h * 0.5, 3.2, dot_col);
+                    dx += 10.0;
+                }
+            }
+
+            if let Some(err) = &prompt.error {
+                let err_txt = fonts.elide_text(err, wf - 40.0, 11.5, false);
+                canvas.draw_text(fonts, &err_txt, 20.0, reg.password_box.y - 6.0, 11.5, palette.destructive);
+            }
+
+            // Cancel & Authenticate buttons
+            let cancel_hov = reg.cancel_btn.contains(lx, ly);
+            let cancel_bg = if cancel_hov {
+                palette.separator
+            } else {
+                palette.alt_surface_bg
+            };
+            canvas.fill_continuous_rect(
+                reg.cancel_btn.x,
+                reg.cancel_btn.y,
+                reg.cancel_btn.w,
+                reg.cancel_btn.h,
+                8.0,
+                cancel_bg,
+            );
+            let cw = fonts.measure_width("Cancel", 12.5);
+            canvas.draw_text(
+                fonts,
+                "Cancel",
+                reg.cancel_btn.x + (reg.cancel_btn.w - cw) * 0.5,
+                reg.cancel_btn.y + 20.5,
+                12.5,
+                palette.text_primary,
+            );
+
+            let auth_hov = reg.auth_btn.contains(lx, ly);
+            let auth_bg = if prompt.submitting {
+                palette.accent.with_alpha(0.65)
+            } else if auth_hov {
+                palette.accent.with_alpha(0.92)
+            } else {
+                palette.accent
+            };
+            canvas.fill_continuous_rect(
+                reg.auth_btn.x,
+                reg.auth_btn.y,
+                reg.auth_btn.w,
+                reg.auth_btn.h,
+                8.0,
+                auth_bg,
+            );
+            let auth_lbl = if prompt.submitting { "Verifying..." } else { "Authenticate" };
+            let aw = fonts.measure_width_bold(auth_lbl, 12.5);
+            canvas.draw_text_bold(
+                fonts,
+                auth_lbl,
+                reg.auth_btn.x + (reg.auth_btn.w - aw) * 0.5,
+                reg.auth_btn.y + 20.5,
+                12.5,
+                Color::from_rgb_hex(0xFFFFFF),
+            );
+
+            let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+            Some((Rect::new(r.loc.x as f32, r.loc.y as f32, wf, hf), buf))
+        }
+        ActiveOverlay::NotificationCenter => {
+            let r = layout.notification_center;
+            let w = r.size.w.max(1);
+            let h = r.size.h.max(1);
+            let wf = w as f32;
+            let hf = h as f32;
+            let mut pixels = vec![0u8; (w * h * 4) as usize];
+            let mut canvas = Canvas::new(w, h, &mut pixels);
+            let palette = theme.palette();
+            let reg = NotificationCenterRegions::compute(layout, model.dnd_enabled, notif_history);
+            let lx = ui.pointer_x - r.loc.x as f32;
+            let ly = ui.pointer_y - r.loc.y as f32;
+
+            canvas.draw_text_bold(fonts, "Notifications", 14.0, 29.0, 14.0, palette.text_primary);
+
+            let draw_pill = |canvas: &mut Canvas, fonts: &mut FontCache, rect: Rect, label: &str, active: bool| {
+                let bg = if active {
+                    palette.accent
+                } else if rect.contains(lx, ly) {
+                    palette.separator
+                } else {
+                    palette.alt_surface_bg
+                };
+                canvas.fill_continuous_rect(rect.x, rect.y, rect.w, rect.h, 8.0, bg);
+                let fg = if active { Color::from_rgb_hex(0xFFFFFF) } else { palette.text_primary };
+                let tw = fonts.measure_width(label, 11.0);
+                canvas.draw_text(fonts, label, rect.x + (rect.w - tw) * 0.5, rect.y + 15.5, 11.0, fg);
+            };
+            draw_pill(&mut canvas, fonts, reg.calendar_btn, "Calendar", false);
+            draw_pill(&mut canvas, fonts, reg.clock_btn, "Clock", false);
+            draw_pill(&mut canvas, fonts, reg.clear_btn, "Clear", !notif_history.is_empty());
+
+            if model.dnd_enabled {
+                canvas.fill_continuous_rect(12.0, 44.0, wf - 24.0, 26.0, 8.0, palette.alt_surface_bg);
+                canvas.draw_text(
+                    fonts,
+                    "Do Not Disturb active — banners silenced",
+                    22.0,
+                    61.0,
+                    11.0,
+                    palette.text_secondary,
+                );
+            }
+
+            if notif_history.is_empty() {
+                draw_glyph_icon(
+                    &mut canvas,
+                    wf * 0.5,
+                    hf * 0.5 - 12.0,
+                    28.0,
+                    IconKind::Notifications,
+                    palette.text_secondary,
+                );
+                let empty = "No Notifications";
+                let ew = fonts.measure_width(empty, 13.0);
+                canvas.draw_text(fonts, empty, (wf - ew) * 0.5, hf * 0.5 + 18.0, 13.0, palette.text_secondary);
+            } else {
+                for (item, (card, close_btn, action_btn)) in notif_history.iter().zip(reg.items.iter()) {
+                    canvas.fill_continuous_rect(card.x, card.y, card.w, card.h, 12.0, palette.alt_surface_bg);
+                    draw_toast_card_contents(
+                        &mut canvas,
+                        fonts,
+                        theme,
+                        *card,
+                        *close_btn,
+                        *action_btn,
+                        &item.app_name,
+                        &item.summary,
+                        &item.body,
+                        item.actions.first().map(|(_, lbl)| lbl.as_str()),
+                        action_btn.is_some_and(|ab| ab.contains(lx, ly)),
+                        close_btn.contains(lx, ly),
+                        Some(&item.time_label),
+                    );
+                }
+            }
+
+            let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+            Some((Rect::new(r.loc.x as f32, r.loc.y as f32, wf, hf), buf))
+        }
+    }
+}
+
+fn wrap_two_lines(fonts: &mut FontCache, text: &str, max_w: f32, size: f32) -> (String, String) {
+    if fonts.measure_width(text, size) <= max_w {
+        return (text.to_string(), String::new());
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut l1 = String::new();
+    let mut split_at = words.len();
+    for (i, w) in words.iter().enumerate() {
+        let cand = if l1.is_empty() {
+            (*w).to_string()
+        } else {
+            format!("{l1} {w}")
+        };
+        if fonts.measure_width(&cand, size) <= max_w {
+            l1 = cand;
+        } else {
+            if l1.is_empty() {
+                l1 = fonts.elide_text(w, max_w, size, false);
+                split_at = i + 1;
+            } else {
+                split_at = i;
+            }
+            break;
+        }
+    }
+    let rest = words[split_at..].join(" ");
+    let l2 = if rest.is_empty() {
+        String::new()
+    } else {
+        fonts.elide_text(&rest, max_w, size, false)
+    };
+    (l1, l2)
+}
+
+fn draw_launchpad_app_cell(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    tx: f32,
+    ty: f32,
+    cell_w: f32,
+    cell_h: f32,
+    base_icon: f32,
+    app: &DesktopEntry,
+    ui: &UiInteraction,
+) {
+    let white = Color::from_rgb_hex(0xFFFFFF);
+    let hovered = ui.pointer_x >= tx
+        && ui.pointer_x <= tx + cell_w
+        && ui.pointer_y >= ty
+        && ui.pointer_y <= ty + cell_h;
+    if hovered {
+        let plate = (base_icon * 1.44).min(cell_w - 6.0);
+        canvas.fill_continuous_rect(
+            tx + (cell_w - plate) * 0.5,
+            ty + 2.0,
+            plate,
+            cell_h - 4.0,
+            base_icon * 0.2,
+            white.with_alpha(0.20),
+        );
+    }
+    let icon_sz = if hovered { base_icon * 1.07 } else { base_icon };
+    let ix = tx + (cell_w - icon_sz) * 0.5;
+    let iy = ty + 8.0 - if hovered { 2.0 } else { 0.0 };
+    rage_ui::draw_squircle_icon(canvas, Rect::new(ix, iy, icon_sz, icon_sz), IconKind::from_app_id(&app.name));
+
+    let label = fonts.elide_text(&app.name, cell_w - 8.0, 12.5, false);
+    let lw = fonts.measure_width(&label, 12.5);
+    canvas.draw_text(fonts, &label, tx + (cell_w - lw) * 0.5, iy + icon_sz + 18.0, 12.5, white);
+}
+
+/// Rasterizes a crisp 24x24 white-outlined dark pointer arrow cursor for DRM/TTY outputs.
+pub fn render_cursor_buffer() -> MemoryRenderBuffer {
+    let w = 24_i32;
+    let h = 24_i32;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let mut canvas = Canvas::new(w, h, &mut pixels);
+    let white = Color::from_rgb_hex(0xFFFFFF);
+    let black = Color::from_rgb_hex(0x111114);
+    let shadow = Color::from_rgba8(0, 0, 0, 72);
+
+    canvas.fill_triangle((2.0, 3.0), (2.0, 21.0), (16.0, 14.5), shadow);
+    canvas.fill_triangle((1.0, 1.0), (1.0, 20.0), (15.5, 13.5), white);
+    canvas.fill_triangle((2.8, 3.8), (2.8, 17.0), (12.8, 12.6), black);
+    canvas.draw_line(7.5, 13.5, 11.5, 20.5, 3.4, white);
+    canvas.draw_line(7.5, 13.5, 11.5, 20.5, 1.8, black);
+
+    MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
+}
+
+/// Shared renderer for toast banners and Notification Center cards including close & action pills.
+#[allow(clippy::too_many_arguments)]
+fn draw_toast_card_contents(
+    canvas: &mut Canvas,
+    fonts: &mut FontCache,
+    theme: &RageTheme,
+    card: Rect,
+    close_btn: Rect,
+    action_btn: Option<Rect>,
+    app_name: &str,
+    summary: &str,
+    body: &str,
+    action_label: Option<&str>,
+    hovered_action: bool,
+    hovered_close: bool,
+    time_label: Option<&str>,
+) {
+    let palette = theme.palette();
+    let icon_r = Rect::new(card.x + 12.0, card.y + 18.0, 38.0, 38.0);
+    draw_squircle_icon(canvas, icon_r, IconKind::from_app_id(app_name));
+
+    let title_max = if time_label.is_some() { card.w - 134.0 } else { card.w - 94.0 };
+    let title_str = if summary.is_empty() { app_name } else { summary };
+    let title = fonts.elide_text(title_str, title_max, 13.0, true);
+    canvas.draw_text_bold(fonts, &title, card.x + 60.0, card.y + 29.0, 13.0, palette.text_primary);
+
+    if let Some(ts) = time_label {
+        let tw = fonts.measure_width(ts, 10.5);
+        canvas.draw_text(fonts, ts, close_btn.x - tw - 6.0, card.y + 21.0, 10.5, palette.text_secondary);
+    }
+
+    let close_bg = if hovered_close {
+        palette.separator
+    } else {
+        palette.alt_surface_bg
+    };
+    canvas.fill_circle(close_btn.x + close_btn.w * 0.5, close_btn.y + close_btn.h * 0.5, 9.0, close_bg);
+    draw_glyph_icon(
+        canvas,
+        close_btn.x + close_btn.w * 0.5,
+        close_btn.y + close_btn.h * 0.5,
+        9.0,
+        IconKind::Close,
+        palette.text_secondary,
+    );
+
+    let sub_max = if action_btn.is_some() { card.w - 156.0 } else { card.w - 78.0 };
+    let sub_str = if body.is_empty() { app_name } else { body };
+    let sub = fonts.elide_text(sub_str, sub_max, 12.0, false);
+    canvas.draw_text(fonts, &sub, card.x + 60.0, card.y + 50.0, 12.0, palette.text_secondary);
+
+    if let (Some(ab), Some(lbl)) = (action_btn, action_label) {
+        let bg = if hovered_action {
+            palette.accent.with_alpha(0.92)
+        } else {
+            palette.accent
+        };
+        canvas.fill_continuous_rect(ab.x, ab.y, ab.w, ab.h, 7.0, bg);
+        let elided = fonts.elide_text(lbl, ab.w - 12.0, 11.0, true);
+        let lw = fonts.measure_width_bold(&elided, 11.0);
+        canvas.draw_text_bold(
+            fonts,
+            &elided,
+            ab.x + (ab.w - lw) * 0.5,
+            ab.y + 14.5,
+            11.0,
+            Color::from_rgb_hex(0xFFFFFF),
+        );
+    }
+}
+
+/// Rasterizes foreground text/icon layer for a floating notification banner card (`330x76`) over Liquid Glass.
+pub fn render_notification_toast(
+    app_name: &str,
+    summary: &str,
+    body: &str,
+    actions: &[(String, String)],
+    hovered_action: bool,
+    hovered_close: bool,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+) -> MemoryRenderBuffer {
+    let w = 330_i32;
+    let h = 76_i32;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let mut canvas = Canvas::new(w, h, &mut pixels);
+    let local_card = Rect::new(0.0, 0.0, w as f32, h as f32);
+    let reg = ToastHitRegions::compute(local_card, !actions.is_empty());
+    draw_toast_card_contents(
+        &mut canvas,
+        fonts,
+        theme,
+        local_card,
+        reg.close_btn,
+        reg.action_btn,
+        app_name,
+        summary,
+        body,
+        actions.first().map(|(_, lbl)| lbl.as_str()),
+        hovered_action,
+        hovered_close,
+        None,
+    );
+
+    MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
+}
+
+/// Rasterizes foreground content for a centered floating OSD capsule (`224x54`) over Liquid Glass.
+pub fn render_osd_capsule(
+    icon: IconKind,
+    label: &str,
+    value: Option<f32>,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+) -> MemoryRenderBuffer {
+    let w = 224_i32;
+    let h = 54_i32;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let mut canvas = Canvas::new(w, h, &mut pixels);
+    let palette = theme.palette();
+
+    draw_glyph_icon(&mut canvas, 28.0, 27.0, 18.0, icon, palette.accent);
+
+    if let Some(val) = value {
+        let pct = (val.clamp(0.0, 1.0) * 100.0).round() as u32;
+        let title = format!("{label}  {pct}%");
+        canvas.draw_text_bold(fonts, &title, 48.0, 23.0, 12.5, palette.text_primary);
+
+        let bar_x = 48.0;
+        let bar_y = 33.0;
+        let bar_w = w as f32 - 64.0;
+        let bar_h = 6.0;
+        let track_col = if matches!(theme.mode, ThemeMode::Dark) {
+            Color::from_rgba8(255, 255, 255, 42)
+        } else {
+            Color::from_rgba8(0, 0, 0, 28)
+        };
+        canvas.fill_continuous_rect(bar_x, bar_y, bar_w, bar_h, 3.0, track_col);
+        let fill_w = (bar_w * val.clamp(0.0, 1.0)).max(if val > 0.0 { 6.0 } else { 0.0 });
+        if fill_w > 0.0 {
+            canvas.fill_continuous_rect(bar_x, bar_y, fill_w, bar_h, 3.0, palette.accent);
+        }
+    } else {
+        canvas.draw_text_bold(fonts, label, 50.0, 31.5, 14.0, palette.text_primary);
+    }
+
+    MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
+}

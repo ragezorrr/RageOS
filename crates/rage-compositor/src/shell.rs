@@ -1,0 +1,3780 @@
+use std::{
+    collections::HashMap,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+use rage_sys::{
+    audio::{get_sink_volume, set_sink_mute, set_sink_volume, set_source_mute},
+    dbus_clients::{send_mpris_command, set_bluetooth_powered_dbus, set_wifi_enabled_dbus},
+    desktop_apps::{scan_applications, search_applications, DesktopEntry},
+    system_info::{
+        current_clock_label, current_clock_label_fmt, current_date_and_time, current_username,
+        is_live_session, list_backlights, list_local_users, read_battery_status,
+        set_backlight_ratio, verify_user_password, BacklightDevice,
+    },
+    trash::empty_trash,
+};
+use rage_theme::{DockStyle, RageTheme, ThemeMode};
+use rage_ui::{
+    load_image_file, resolve_asset_path, AuthModel, FontCache, IconKind, PremulImage, Rect,
+    UiInteraction,
+};
+use smithay::{
+    backend::{
+        allocator::Fourcc,
+        renderer::{
+            element::{
+                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+                surface::WaylandSurfaceRenderElement,
+                Id, Kind,
+            },
+            gles::{element::PixelShaderElement, GlesRenderer, Uniform},
+            utils::CommitCounter,
+        },
+    },
+    desktop::space::SpaceRenderElements,
+    input::keyboard::{keysyms, Keysym},
+    render_elements,
+    utils::{Logical, Physical, Point, Rectangle, Size, Transform},
+};
+
+use crate::{
+    shaders::{BackdropTextures, BlurPipeline, BlurredGlassElement, ShellShaders},
+    shell_ui::{
+        compute_dock_mag_layout, render_cursor_buffer, render_dock_buffer,
+        render_notification_toast, render_osd_capsule, render_overlay_buffer,
+        render_popup_menu_buffer, render_topbar_buffer, render_topbar_scrim, ControlCenterRegions,
+        LaunchpadMetrics, NotificationCenterRegions, PolkitDialogRegions, ToastHitRegions,
+        TopBarRegions, DOCK_HORIZ_OVERHANG, DOCK_TOOLTIP_HEADROOM,
+    },
+};
+#[cfg(test)]
+use crate::shell_ui::dock_slot_magnification;
+
+render_elements! {
+    pub ShellRenderElement<=GlesRenderer>;
+    Frosted=BlurredGlassElement,
+    Glass=PixelShaderElement,
+    Ui=MemoryRenderBufferRenderElement<GlesRenderer>,
+}
+
+/// Interactive shell overlay currently open on top of the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ActiveOverlay {
+    #[default]
+    None,
+    Launcher,
+    ControlCenter,
+    NotificationCenter,
+    LockScreen,
+    PolkitAuth,
+}
+
+/// Interactive PolicyKit password prompt state rendered over Liquid Glass.
+#[derive(Debug, Clone)]
+pub struct PolkitPromptState {
+    pub cookie: String,
+    pub user: String,
+    pub action_id: String,
+    pub message: String,
+    pub password: String,
+    pub error: Option<String>,
+    pub submitting: bool,
+    pub shake_start: Option<Instant>,
+}
+
+/// Active view inside the Control Center panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ControlCenterSubpanel {
+    #[default]
+    Main,
+    Wifi,
+    Bluetooth,
+    Sound,
+}
+
+/// Launchpad grid entry: standalone application or grouped folder.
+#[derive(Debug, Clone)]
+pub enum LaunchpadItem {
+    App(DesktopEntry),
+    Folder {
+        title: String,
+        entries: Vec<DesktopEntry>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum DockAction {
+    ToggleLauncher,
+    LaunchOrFocus { app_id: String, exec: String },
+    OpenTrash,
+    Divider,
+}
+
+#[derive(Debug, Clone)]
+pub struct DockSlot {
+    pub rect: Rect,
+    pub icon: IconKind,
+    pub tooltip: String,
+    pub running: bool,
+    pub is_divider: bool,
+    pub action: DockAction,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PopupAction {
+    LaunchExec(String),
+    FocusApp(String),
+    QuitApp(String),
+    MinimizeFocused,
+    MaximizeFocused,
+    CloseFocused,
+    ToggleLauncher,
+    ToggleDockAutoHide,
+    ToggleDarkMode,
+    EmptyTrash,
+    LockScreen,
+    Sleep,
+    Restart,
+    PowerOff,
+    Logout,
+    Noop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    Sleep,
+    Restart,
+    PowerOff,
+}
+
+#[derive(Debug, Clone)]
+pub struct PopupMenuItem {
+    pub label: String,
+    pub action: PopupAction,
+    pub is_separator: bool,
+    pub destructive: bool,
+}
+
+impl PopupMenuItem {
+    pub fn item(label: impl Into<String>, action: PopupAction) -> Self {
+        Self {
+            label: label.into(),
+            action,
+            is_separator: false,
+            destructive: false,
+        }
+    }
+
+    pub fn destructive(label: impl Into<String>, action: PopupAction) -> Self {
+        Self {
+            label: label.into(),
+            action,
+            is_separator: false,
+            destructive: true,
+        }
+    }
+
+    pub fn separator() -> Self {
+        Self {
+            label: String::new(),
+            action: PopupAction::Noop,
+            is_separator: true,
+            destructive: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PopupMenu {
+    pub tag: String,
+    pub rect: Rect,
+    pub items: Vec<PopupMenuItem>,
+}
+
+impl PopupMenu {
+    pub fn new(
+        tag: impl Into<String>,
+        x: f32,
+        y: f32,
+        width: f32,
+        output_size: Size<i32, Logical>,
+        items: Vec<PopupMenuItem>,
+    ) -> Self {
+        let h: f32 = 12.0
+            + items
+                .iter()
+                .map(|i| if i.is_separator { 10.0 } else { 26.0 })
+                .sum::<f32>();
+        let max_x = (output_size.w as f32 - width - 8.0).max(8.0);
+        let max_y = (output_size.h as f32 - h - 8.0).max(8.0);
+        Self {
+            tag: tag.into(),
+            rect: Rect::new(x.clamp(8.0, max_x), y.clamp(8.0, max_y), width, h),
+            items,
+        }
+    }
+
+    pub fn item_at(&self, px: f32, py: f32) -> Option<&PopupMenuItem> {
+        if !self.rect.contains(px, py) {
+            return None;
+        }
+        let lx = px - self.rect.x;
+        let ly = py - self.rect.y;
+        let mut y = 6.0;
+        for item in &self.items {
+            if item.is_separator {
+                y += 10.0;
+                continue;
+            }
+            let row = Rect::new(5.0, y, self.rect.w - 10.0, 26.0);
+            if row.contains(lx, ly) {
+                return Some(item);
+            }
+            y += 26.0;
+        }
+        None
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct ShellModel {
+    pub clock_text: String,
+    pub focused_app_name: String,
+    pub focused_app_id: Option<String>,
+    pub username: String,
+    pub battery_pct: u8,
+    pub battery_charging: bool,
+    pub top_light_fg: bool,
+    pub top_gradient: bool,
+    pub wifi_enabled: bool,
+    pub bluetooth_enabled: bool,
+    pub dnd_enabled: bool,
+    pub show_battery: bool,
+    pub show_wifi: bool,
+    pub show_search: bool,
+    pub clock_24h: bool,
+    pub notif_banners: bool,
+    pub notif_lockscreen: bool,
+    pub night_color: bool,
+    pub camera_enabled: bool,
+    pub mic_enabled: bool,
+    pub brightness: f32,
+    pub volume: f32,
+    pub media_title: String,
+    pub media_playing: bool,
+    pub launcher_query: String,
+    pub keyboard_layout: String,
+    pub tray_items: Vec<String>,
+    pub notif_unread_count: usize,
+}
+
+impl Default for ShellModel {
+    fn default() -> Self {
+        let (battery_pct, battery_charging) = read_battery_status();
+        Self {
+            clock_text: current_clock_label(),
+            focused_app_name: "RageOS".into(),
+            focused_app_id: None,
+            username: current_username(),
+            battery_pct,
+            battery_charging,
+            top_light_fg: true,
+            top_gradient: true,
+            wifi_enabled: true,
+            bluetooth_enabled: true,
+            dnd_enabled: false,
+            show_battery: true,
+            show_wifi: true,
+            show_search: true,
+            clock_24h: true,
+            notif_banners: true,
+            notif_lockscreen: true,
+            night_color: false,
+            camera_enabled: true,
+            mic_enabled: true,
+            brightness: 0.80,
+            volume: 0.60,
+            media_title: "No media playing".into(),
+            media_playing: false,
+            launcher_query: String::new(),
+            keyboard_layout: "US".into(),
+            tray_items: Vec::new(),
+            notif_unread_count: 0,
+        }
+    }
+}
+
+/// Pure geometry layout computed from `RageTheme`, output dimensions, and dynamic Dock item count.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ShellLayout {
+    pub fullscreen: Rectangle<i32, Logical>,
+    pub topbar: Rectangle<i32, Logical>,
+    pub dock: Rectangle<i32, Logical>,
+    pub dock_radius: f32,
+    pub control_center: Rectangle<i32, Logical>,
+    pub notification_center: Rectangle<i32, Logical>,
+    pub launcher: Rectangle<i32, Logical>,
+    pub polkit_dialog: Rectangle<i32, Logical>,
+}
+
+impl ShellLayout {
+    pub fn compute(theme: &RageTheme, output_size: Size<i32, Logical>, dock_icon_count: usize) -> Self {
+        let w = output_size.w.max(1);
+        let h = output_size.h.max(1);
+
+        let fullscreen = Rectangle::from_size((w, h).into());
+        let topbar = Rectangle::from_size((w, theme.shell.topbar_height).into());
+
+        // Dynamic Dock width strictly sized to its icon slots + divider + padding (DockMetrics scale)
+        let icon_sz = theme.shell.dock_icon_size;
+        let gap = ((icon_sz as f32 * 16.0 / 54.0).round() as i32).max(8);
+        let divider_w = ((gap as f32 * 1.5).round() as i32).max(16);
+        let pad_x = theme.shell.dock_padding_x;
+        let icons = dock_icon_count.max(1) as i32;
+        let natural_dock_w = icons * icon_sz + (icons - 2).max(0) * gap + divider_w + pad_x * 2;
+
+        let (dock_w, dock_x, dock_margin, dock_radius) = match theme.shell.dock_style {
+            DockStyle::Floating => {
+                let dw = natural_dock_w.min((w - 24).max(120));
+                let dx = (w - dw) / 2;
+                (
+                    dw,
+                    dx,
+                    theme.shell.dock_bottom_margin,
+                    theme.geometry.dock_radius,
+                )
+            }
+            DockStyle::FullPanel => (w, 0, 0, 0.0),
+        };
+        let dock_y = (h - theme.shell.dock_height - dock_margin).max(0);
+        let dock = Rectangle::new((dock_x, dock_y).into(), (dock_w, theme.shell.dock_height).into());
+
+        let cc_w = 360.min(w - 24).max(220);
+        let cc_h = 392.min(h - theme.shell.topbar_height - 32).max(200);
+        let cc_x = (w - cc_w - 8).max(0);
+        let cc_y = theme.shell.topbar_height + 6;
+        let control_center = Rectangle::new((cc_x, cc_y).into(), (cc_w, cc_h).into());
+
+        let launcher = fullscreen;
+
+        let pw = 440.min(w - 32).max(260);
+        let ph = 248.min(h - 64).max(200);
+        let nc_w = 348.min(w - 24).max(240);
+        let nc_h = 408
+            .min(h - theme.shell.topbar_height - theme.shell.dock_height - 24)
+            .max(220);
+        let nc_x = (w - nc_w - 8).max(0);
+        let nc_y = theme.shell.topbar_height + 6;
+        let notification_center = Rectangle::new((nc_x, nc_y).into(), (nc_w, nc_h).into());
+
+        let px = (w - pw) / 2;
+        let py = ((h - ph) as f32 * 0.42).round() as i32;
+        let polkit_dialog = Rectangle::new((px, py).into(), (pw, ph).into());
+
+        Self {
+            fullscreen,
+            topbar,
+            dock,
+            dock_radius,
+            control_center,
+            notification_center,
+            launcher,
+            polkit_dialog,
+        }
+    }
+}
+
+/// Outcome of routing a pointer click through the Shell.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct ShellClickResult {
+    pub consumed: bool,
+    pub theme_changed: bool,
+    pub launch_exec: Option<String>,
+    pub focus_app_id: Option<String>,
+    pub quit_app_id: Option<String>,
+    pub close_focused_window: bool,
+    pub minimize_focused_window: bool,
+    pub maximize_focused_window: bool,
+    pub switch_keyboard_layout: bool,
+    pub power_action: Option<PowerAction>,
+    pub logout: bool,
+    pub lock_changed: Option<bool>,
+    pub dnd_changed: Option<bool>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BackdropTier {
+    Crisp,
+    Medium,
+    Deep,
+}
+
+/// Compositor-integrated desktop shell state.
+pub struct ShellState {
+    pub overlay: ActiveOverlay,
+    pub cc_subpanel: ControlCenterSubpanel,
+    pub output_size: Size<i32, Logical>,
+    pub layout: ShellLayout,
+    pub model: ShellModel,
+    pub apps: Vec<DesktopEntry>,
+    pub dock_slots: Vec<DockSlot>,
+    last_running_app_ids: Vec<String>,
+    pub ui: UiInteraction,
+    pub open_menu: Option<PopupMenu>,
+    pub auth_model: AuthModel,
+    pub polkit_prompt: Option<PolkitPromptState>,
+    pending_polkit_submit: Option<(String, String)>,
+    pending_polkit_cancel: Option<String>,
+    pub launchpad_page: usize,
+    pub launchpad_folder_open: Option<usize>,
+    pub dock_auto_hide: bool,
+    backlights: Vec<BacklightDevice>,
+    fonts: FontCache,
+    shaders: Option<ShellShaders>,
+    blur_pipeline: BlurPipeline,
+    blur_tex: Option<BackdropTextures>,
+    blur_commit: CommitCounter,
+    topbar_id: Id,
+    dock_id: Id,
+    cc_id: Id,
+    popup_menu_id: Id,
+    launcher_id: Id,
+    lock_id: Id,
+    polkit_id: Id,
+    nc_id: Id,
+    osd_id: Id,
+    folder_id: Id,
+    toast_ids: Vec<Id>,
+    wallpaper_elem: Option<PixelShaderElement>,
+    wallpaper_buf: Option<MemoryRenderBuffer>,
+    wallpaper_loaded_key: (String, Size<i32, Logical>, bool),
+    topbar_scrim_buf: Option<MemoryRenderBuffer>,
+    user_avatar: Option<PremulImage>,
+    dock_shadow_elem: Option<PixelShaderElement>,
+    cc_shadow_elem: Option<PixelShaderElement>,
+    nc_shadow_elem: Option<PixelShaderElement>,
+    polkit_shadow_elem: Option<PixelShaderElement>,
+    popup_shadow_elem: Option<PixelShaderElement>,
+    topbar_elem: Option<PixelShaderElement>,
+    dock_elem: Option<PixelShaderElement>,
+    control_center_elem: Option<PixelShaderElement>,
+    nc_elem: Option<PixelShaderElement>,
+    polkit_elem: Option<PixelShaderElement>,
+    popup_elem: Option<PixelShaderElement>,
+    launcher_elem: Option<PixelShaderElement>,
+    lock_elem: Option<PixelShaderElement>,
+    night_color_elem: Option<PixelShaderElement>,
+    topbar_ui_buf: Option<MemoryRenderBuffer>,
+    dock_ui_buf: Option<MemoryRenderBuffer>,
+    popup_ui_buf: Option<MemoryRenderBuffer>,
+    overlay_ui_buf: Option<(Rect, MemoryRenderBuffer)>,
+    cursor_buf: MemoryRenderBuffer,
+    toasts: Vec<ActiveToast>,
+    notif_history: Vec<NotificationHistoryItem>,
+    pending_notif_actions: Vec<(u32, Option<String>)>,
+    toast_bufs: Vec<(Rect, MemoryRenderBuffer)>,
+    osd: Option<ActiveOsd>,
+    osd_buf: Option<(Rect, MemoryRenderBuffer)>,
+    topbar_regions: Option<TopBarRegions>,
+    dock_mag_ramp: f32,
+    dock_mag_target: f32,
+    dock_mag_focus_x: f32,
+    dock_mag_target_x: f32,
+    dock_hide_offset: f32,
+    dock_last_tick: Instant,
+    dock_bounces: HashMap<String, Instant>,
+    ui_dirty: bool,
+    topbar_dirty: bool,
+    dock_dirty: bool,
+    popup_dirty: bool,
+    overlay_dirty: bool,
+    toasts_dirty: bool,
+    osd_dirty: bool,
+    backdrop_dirty: bool,
+    last_backdrop_update: Instant,
+    last_clock_tick: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveOsd {
+    pub icon: IconKind,
+    pub label: String,
+    pub value: Option<f32>,
+    pub expires_at: Instant,
+}
+
+#[derive(Debug, Clone)]
+pub struct ActiveToast {
+    pub id: u32,
+    pub app_name: String,
+    pub summary: String,
+    pub body: String,
+    pub actions: Vec<(String, String)>,
+    pub created_at: Instant,
+}
+
+/// Persistent notification entry displayed inside Notification Center.
+#[derive(Debug, Clone)]
+pub struct NotificationHistoryItem {
+    pub id: u32,
+    pub app_name: String,
+    pub summary: String,
+    pub body: String,
+    pub actions: Vec<(String, String)>,
+    pub time_label: String,
+}
+
+const DEFAULT_DOCK_ICON_COUNT: usize = 10; // Launcher + 8 pinned + Trash
+
+impl ShellState {
+    pub fn new(theme: &RageTheme) -> Self {
+        let output_size = Size::from((1280, 800));
+        let layout = ShellLayout::compute(theme, output_size, DEFAULT_DOCK_ICON_COUNT);
+        let apps = scan_applications();
+        let backlights = list_backlights();
+        let mut model = ShellModel::default();
+        apply_theme_prefs_to_model(&mut model, theme);
+        if let Some(bl) = backlights.first() {
+            model.brightness = bl.ratio();
+        }
+        if let Some(aud) = get_sink_volume() {
+            model.volume = if aud.muted { 0.0 } else { aud.volume.clamp(0.0, 1.0) };
+        }
+
+        let user_avatar = load_user_avatar_image();
+        let mut auth_model = AuthModel::new(model.username.clone(), list_local_users(), false);
+        let (date_text, time_text) = current_date_and_time();
+        auth_model.date_text = date_text;
+        auth_model.time_text = time_text;
+        auth_model.battery_pct = model.battery_pct;
+        if is_live_session() {
+            auth_model.hint_text = Some("Live Session: press Enter to unlock".into());
+        }
+
+        let now = Instant::now();
+        let mut state = Self {
+            overlay: ActiveOverlay::None,
+            cc_subpanel: ControlCenterSubpanel::Main,
+            output_size,
+            layout,
+            model,
+            apps,
+            dock_slots: Vec::new(),
+            last_running_app_ids: Vec::new(),
+            ui: UiInteraction::default(),
+            open_menu: None,
+            auth_model,
+            polkit_prompt: None,
+            pending_polkit_submit: None,
+            pending_polkit_cancel: None,
+            launchpad_page: 0,
+            launchpad_folder_open: None,
+            dock_auto_hide: false,
+            backlights,
+            fonts: FontCache::new(),
+            shaders: None,
+            blur_pipeline: BlurPipeline::default(),
+            blur_tex: None,
+            blur_commit: CommitCounter::default(),
+            topbar_id: Id::new(),
+            dock_id: Id::new(),
+            cc_id: Id::new(),
+            popup_menu_id: Id::new(),
+            launcher_id: Id::new(),
+            lock_id: Id::new(),
+            polkit_id: Id::new(),
+            nc_id: Id::new(),
+            osd_id: Id::new(),
+            folder_id: Id::new(),
+            toast_ids: (0..6).map(|_| Id::new()).collect(),
+            wallpaper_elem: None,
+            wallpaper_buf: None,
+            wallpaper_loaded_key: (String::new(), Size::from((0, 0)), false),
+            topbar_scrim_buf: None,
+            user_avatar,
+            dock_shadow_elem: None,
+            cc_shadow_elem: None,
+            nc_shadow_elem: None,
+            polkit_shadow_elem: None,
+            popup_shadow_elem: None,
+            topbar_elem: None,
+            dock_elem: None,
+            control_center_elem: None,
+            nc_elem: None,
+            polkit_elem: None,
+            popup_elem: None,
+            launcher_elem: None,
+            lock_elem: None,
+            night_color_elem: None,
+            topbar_ui_buf: None,
+            dock_ui_buf: None,
+            popup_ui_buf: None,
+            overlay_ui_buf: None,
+            cursor_buf: render_cursor_buffer(),
+            toasts: Vec::new(),
+            notif_history: Vec::new(),
+            pending_notif_actions: Vec::new(),
+            toast_bufs: Vec::new(),
+            osd: None,
+            osd_buf: None,
+            topbar_regions: None,
+            dock_mag_ramp: 0.0,
+            dock_mag_target: 0.0,
+            dock_mag_focus_x: layout.dock.size.w as f32 * 0.5,
+            dock_mag_target_x: layout.dock.size.w as f32 * 0.5,
+            dock_hide_offset: 0.0,
+            dock_last_tick: now,
+            dock_bounces: HashMap::new(),
+            ui_dirty: true,
+            topbar_dirty: true,
+            dock_dirty: true,
+            popup_dirty: true,
+            overlay_dirty: true,
+            toasts_dirty: true,
+            osd_dirty: false,
+            backdrop_dirty: true,
+            last_backdrop_update: now - Duration::from_secs(1),
+            last_clock_tick: now,
+        };
+        state.rebuild_dock_slots(theme, &[]);
+        state
+    }
+
+    pub fn init_shaders(&mut self, shaders: ShellShaders, theme: &RageTheme) {
+        self.wallpaper_elem = Some(PixelShaderElement::new(
+            shaders.wallpaper.clone(),
+            self.layout.fullscreen,
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.dock_shadow_elem = Some(PixelShaderElement::new(
+            shaders.drop_shadow.clone(),
+            expand_rect(self.layout.dock, 16, 6),
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.cc_shadow_elem = Some(PixelShaderElement::new(
+            shaders.drop_shadow.clone(),
+            expand_rect(self.layout.control_center, 18, 6),
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.nc_shadow_elem = Some(PixelShaderElement::new(
+            shaders.drop_shadow.clone(),
+            expand_rect(self.layout.notification_center, 18, 6),
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.polkit_shadow_elem = Some(PixelShaderElement::new(
+            shaders.drop_shadow.clone(),
+            expand_rect(self.layout.polkit_dialog, 22, 6),
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.popup_shadow_elem = Some(PixelShaderElement::new(
+            shaders.drop_shadow.clone(),
+            Rectangle::from_size((180, 120).into()),
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        let prog = &shaders.rounded_glass;
+        self.topbar_elem = Some(PixelShaderElement::new(
+            prog.clone(),
+            self.layout.topbar,
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.dock_elem = Some(PixelShaderElement::new(
+            prog.clone(),
+            self.layout.dock,
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.control_center_elem = Some(PixelShaderElement::new(
+            prog.clone(),
+            self.layout.control_center,
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.nc_elem = Some(PixelShaderElement::new(
+            prog.clone(),
+            self.layout.notification_center,
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.polkit_elem = Some(PixelShaderElement::new(
+            prog.clone(),
+            self.layout.polkit_dialog,
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.popup_elem = Some(PixelShaderElement::new(
+            prog.clone(),
+            Rectangle::from_size((180, 120).into()),
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.launcher_elem = Some(PixelShaderElement::new(
+            prog.clone(),
+            self.layout.launcher,
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.lock_elem = Some(PixelShaderElement::new(
+            prog.clone(),
+            self.layout.fullscreen,
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.night_color_elem = Some(PixelShaderElement::new(
+            shaders.night_color.clone(),
+            self.layout.fullscreen,
+            None,
+            1.0,
+            vec![Uniform::new(
+                "u_strength",
+                if self.model.night_color { 1.0_f32 } else { 0.0_f32 },
+            )],
+            Kind::Unspecified,
+        ));
+        self.shaders = Some(shaders);
+        self.sync_theme_and_size(theme, self.output_size);
+    }
+
+    pub fn toggle_overlay(&mut self, target: ActiveOverlay) {
+        self.open_menu = None;
+        let next = if self.overlay == target {
+            ActiveOverlay::None
+        } else {
+            target
+        };
+        if self.overlay == ActiveOverlay::PolkitAuth && next != ActiveOverlay::PolkitAuth {
+            if let Some(p) = self.polkit_prompt.take() {
+                self.pending_polkit_cancel = Some(p.cookie);
+            }
+        }
+        self.overlay = next;
+        if self.overlay != ActiveOverlay::Launcher {
+            self.model.launcher_query.clear();
+            self.launchpad_page = 0;
+            self.launchpad_folder_open = None;
+        }
+        if self.overlay != ActiveOverlay::ControlCenter {
+            self.cc_subpanel = ControlCenterSubpanel::Main;
+        }
+        if self.overlay == ActiveOverlay::LockScreen {
+            let (date_text, time_text) = current_date_and_time();
+            self.auth_model.date_text = date_text;
+            self.auth_model.time_text = time_text;
+            self.auth_model.battery_pct = self.model.battery_pct;
+            self.auth_model.wifi_on = self.model.wifi_enabled;
+            self.auth_model.clear_sensitive();
+        } else {
+            self.auth_model.clear_sensitive();
+        }
+        self.ui_dirty = true;
+    }
+
+    pub fn set_focused_app_info(&mut self, name: &str, app_id: Option<&str>) {
+        let friendly = app_id.and_then(|id| {
+            let norm = id
+                .trim_end_matches(".desktop")
+                .rsplit('.')
+                .next()
+                .unwrap_or(id)
+                .trim_start_matches("rage-");
+            match norm.to_ascii_lowercase().as_str() {
+                "settings" => Some("Settings"),
+                "files" => Some("Files"),
+                "terminal" => Some("Terminal"),
+                "editor" => Some("Text Editor"),
+                "calc" | "calculator" => Some("Calculator"),
+                "calendar" => Some("Calendar"),
+                "clock" => Some("Clock"),
+                "disks" => Some("Disks"),
+                "monitor" => Some("System Monitor"),
+                "preview" => Some("Preview"),
+                "screenshot" => Some("Screenshot"),
+                "player" => Some("Media Player"),
+                _ => None,
+            }
+        });
+        let clean = friendly.unwrap_or_else(|| if name.is_empty() { "RageOS" } else { name });
+        let next_id = app_id.map(str::to_string);
+        if self.model.focused_app_name != clean || self.model.focused_app_id != next_id {
+            self.model.focused_app_name = clean.to_string();
+            self.model.focused_app_id = next_id;
+            self.ui_dirty = true;
+        }
+    }
+
+    pub fn tick_clock(&mut self) {
+        if self.last_clock_tick.elapsed() >= Duration::from_secs(10) {
+            self.last_clock_tick = Instant::now();
+            let now_lbl = current_clock_label_fmt(self.model.clock_24h);
+            let (batt, charging) = read_battery_status();
+            if self.model.clock_text != now_lbl
+                || self.model.battery_pct != batt
+                || self.model.battery_charging != charging
+            {
+                self.model.clock_text = now_lbl;
+                self.model.battery_pct = batt;
+                self.model.battery_charging = charging;
+                let (date_text, time_text) = current_date_and_time();
+                self.auth_model.date_text = date_text;
+                self.auth_model.time_text = time_text;
+                self.auth_model.battery_pct = batt;
+                self.ui_dirty = true;
+            }
+        }
+    }
+
+    /// Advances smooth Dock magnification, launch bounce, auto-hide slide, and LockScreen shake.
+    pub fn tick_animations(&mut self) -> bool {
+        let now = Instant::now();
+        let dt = now.duration_since(self.dock_last_tick).as_secs_f32().min(0.05);
+        self.dock_last_tick = now;
+        let mut dock_changed = false;
+        let mut overlay_changed = false;
+        let mut toasts_changed = false;
+
+        let ramp_step = (dt / 0.14).max(0.01);
+        if (self.dock_mag_ramp - self.dock_mag_target).abs() > 0.005 {
+            if self.dock_mag_ramp < self.dock_mag_target {
+                self.dock_mag_ramp = (self.dock_mag_ramp + ramp_step).min(self.dock_mag_target);
+            } else {
+                self.dock_mag_ramp = (self.dock_mag_ramp - ramp_step).max(self.dock_mag_target);
+            }
+            dock_changed = true;
+        } else if (self.dock_mag_ramp - self.dock_mag_target).abs() > 0.0 {
+            self.dock_mag_ramp = self.dock_mag_target;
+            dock_changed = true;
+        }
+
+        let focus_diff = self.dock_mag_target_x - self.dock_mag_focus_x;
+        if focus_diff.abs() > 0.4 {
+            let alpha = 1.0 - (-dt / 0.032).exp();
+            self.dock_mag_focus_x += focus_diff * alpha.clamp(0.15, 1.0);
+            dock_changed = true;
+        } else if focus_diff.abs() > 0.0 {
+            self.dock_mag_focus_x = self.dock_mag_target_x;
+            dock_changed = true;
+        }
+
+        let dock_bottom_band = (self.output_size.h as f32 - 6.0).max(0.0);
+        let in_dock_zone = self.ui.pointer_y >= (self.layout.dock.loc.y as f32 - 14.0)
+            && self.ui.pointer_x >= self.layout.dock.loc.x as f32
+            && self.ui.pointer_x <= (self.layout.dock.loc.x + self.layout.dock.size.w) as f32;
+        let want_hidden = self.dock_auto_hide
+            && self.overlay == ActiveOverlay::None
+            && !in_dock_zone
+            && self.ui.pointer_y < dock_bottom_band
+            && !self
+                .open_menu
+                .as_ref()
+                .is_some_and(|m| m.tag.starts_with("dock:"));
+        let hide_target = if want_hidden {
+            (self.layout.dock.size.h + 10) as f32
+        } else {
+            0.0
+        };
+        let hide_step = (dt / 0.20) * (self.layout.dock.size.h + 10) as f32;
+        if (self.dock_hide_offset - hide_target).abs() > 0.5 {
+            if self.dock_hide_offset < hide_target {
+                self.dock_hide_offset = (self.dock_hide_offset + hide_step).min(hide_target);
+            } else {
+                self.dock_hide_offset = (self.dock_hide_offset - hide_step).max(hide_target);
+            }
+            dock_changed = true;
+        } else if (self.dock_hide_offset - hide_target).abs() > 0.0 {
+            self.dock_hide_offset = hide_target;
+            dock_changed = true;
+        }
+
+        let prev_bounces = self.dock_bounces.len();
+        self.dock_bounces
+            .retain(|_, started| now.duration_since(*started).as_secs_f32() < 0.72);
+        if !self.dock_bounces.is_empty() || self.dock_bounces.len() != prev_bounces {
+            dock_changed = true;
+        }
+
+        if self.overlay == ActiveOverlay::LockScreen
+            && self
+                .auth_model
+                .shake_start
+                .is_some_and(|s| now.duration_since(s).as_secs_f32() < 0.45)
+        {
+            overlay_changed = true;
+        }
+        if self.overlay == ActiveOverlay::PolkitAuth
+            && self
+                .polkit_prompt
+                .as_ref()
+                .and_then(|p| p.shake_start)
+                .is_some_and(|s| now.duration_since(s).as_secs_f32() < 0.45)
+        {
+            overlay_changed = true;
+        }
+
+        let prev_toasts = self.toasts.len();
+        self.toasts
+            .retain(|t| now.duration_since(t.created_at).as_secs_f32() < 5.0);
+        if self.toasts.len() != prev_toasts {
+            toasts_changed = true;
+        }
+        let mut osd_changed = false;
+        if let Some(osd) = &self.osd {
+            if now >= osd.expires_at {
+                self.osd = None;
+                osd_changed = true;
+            }
+        }
+
+        if dock_changed {
+            self.dock_dirty = true;
+        }
+        if overlay_changed {
+            self.overlay_dirty = true;
+        }
+        if toasts_changed {
+            self.toasts_dirty = true;
+        }
+        if osd_changed {
+            self.osd_dirty = true;
+        }
+        dock_changed || overlay_changed || toasts_changed || osd_changed
+    }
+
+    pub fn mark_backdrop_dirty(&mut self) {
+        self.backdrop_dirty = true;
+    }
+
+    pub fn needs_redraw(&self) -> bool {
+        self.ui_dirty
+            || self.topbar_dirty
+            || self.dock_dirty
+            || self.popup_dirty
+            || self.overlay_dirty
+            || self.toasts_dirty
+            || self.osd_dirty
+            || self.backdrop_dirty
+    }
+
+    pub fn set_keyboard_layout(&mut self, label: impl Into<String>) {
+        let lbl = label.into();
+        if self.model.keyboard_layout != lbl {
+            self.model.keyboard_layout = lbl.clone();
+            self.topbar_dirty = true;
+        }
+        self.show_osd(IconKind::Settings, format!("Layout: {lbl}"), None);
+    }
+
+    pub fn set_tray_items(&mut self, items: Vec<String>) {
+        if self.model.tray_items != items {
+            self.model.tray_items = items;
+            self.topbar_dirty = true;
+        }
+    }
+
+    pub fn show_osd(&mut self, icon: IconKind, label: impl Into<String>, value: Option<f32>) {
+        self.osd = Some(ActiveOsd {
+            icon,
+            label: label.into(),
+            value,
+            expires_at: Instant::now() + Duration::from_millis(1800),
+        });
+        self.osd_dirty = true;
+    }
+
+    pub fn adjust_volume(&mut self, delta: f32) {
+        let next = (self.model.volume + delta).clamp(0.0, 1.0);
+        self.model.volume = next;
+        std::thread::spawn(move || {
+            let _ = set_sink_mute(false);
+            let _ = set_sink_volume(next);
+        });
+        self.topbar_dirty = true;
+        if self.overlay == ActiveOverlay::ControlCenter {
+            self.overlay_dirty = true;
+        }
+        self.show_osd(IconKind::Volume, "Volume", Some(next));
+    }
+
+    pub fn toggle_volume_mute(&mut self) {
+        let muting = self.model.volume > 0.01;
+        if muting {
+            self.model.volume = 0.0;
+        } else {
+            self.model.volume = 0.5;
+        }
+        let next = self.model.volume;
+        std::thread::spawn(move || {
+            let _ = set_sink_mute(muting);
+            if !muting {
+                let _ = set_sink_volume(next);
+            }
+        });
+        self.topbar_dirty = true;
+        if self.overlay == ActiveOverlay::ControlCenter {
+            self.overlay_dirty = true;
+        }
+        let lbl = if muting { "Muted" } else { "Volume" };
+        self.show_osd(IconKind::Volume, lbl, Some(next));
+    }
+
+    pub fn adjust_brightness(&mut self, delta: f32) {
+        let next = (self.model.brightness + delta).clamp(0.05, 1.0);
+        self.model.brightness = next;
+        if let Some(bl) = self.backlights.first() {
+            let _ = set_backlight_ratio(bl, next);
+        }
+        if self.overlay == ActiveOverlay::ControlCenter {
+            self.overlay_dirty = true;
+        }
+        self.show_osd(IconKind::Brightness, "Brightness", Some(next));
+    }
+
+    /// Stores a desktop notification in Notification Center history and optionally displays a floating toast.
+    pub fn push_notification(
+        &mut self,
+        id: u32,
+        app_name: String,
+        summary: String,
+        body: String,
+        raw_actions: Vec<String>,
+    ) {
+        let actions = parse_notification_actions(&raw_actions);
+        let time_label = current_clock_label_fmt(self.model.clock_24h);
+        if let Some(existing) = self.notif_history.iter_mut().find(|n| n.id == id && id != 0) {
+            existing.app_name = app_name.clone();
+            existing.summary = summary.clone();
+            existing.body = body.clone();
+            existing.actions = actions.clone();
+            existing.time_label = time_label;
+        } else {
+            self.notif_history.insert(
+                0,
+                NotificationHistoryItem {
+                    id,
+                    app_name: app_name.clone(),
+                    summary: summary.clone(),
+                    body: body.clone(),
+                    actions: actions.clone(),
+                    time_label,
+                },
+            );
+            if self.notif_history.len() > 24 {
+                self.notif_history.truncate(24);
+            }
+        }
+        self.model.notif_unread_count = self.notif_history.len();
+        self.topbar_dirty = true;
+        if self.overlay == ActiveOverlay::NotificationCenter {
+            self.overlay_dirty = true;
+        }
+
+        if self.model.dnd_enabled || !self.model.notif_banners {
+            return;
+        }
+        if self.overlay == ActiveOverlay::LockScreen && !self.model.notif_lockscreen {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(existing) = self.toasts.iter_mut().find(|t| t.id == id && id != 0) {
+            existing.app_name = app_name;
+            existing.summary = summary;
+            existing.body = body;
+            existing.actions = actions;
+            existing.created_at = now;
+        } else {
+            self.toasts.push(ActiveToast {
+                id,
+                app_name,
+                summary,
+                body,
+                actions,
+                created_at: now,
+            });
+            if self.toasts.len() > 3 {
+                self.toasts.remove(0);
+            }
+        }
+        self.ui_dirty = true;
+    }
+
+    /// Removes a notification from active banners and history (used by `CloseNotification` & UI dismiss).
+    pub fn dismiss_notification(&mut self, id: u32) {
+        let prev_t = self.toasts.len();
+        let prev_h = self.notif_history.len();
+        self.toasts.retain(|t| t.id != id);
+        self.notif_history.retain(|n| n.id != id);
+        self.model.notif_unread_count = self.notif_history.len();
+        if self.toasts.len() != prev_t {
+            self.toasts_dirty = true;
+        }
+        if self.notif_history.len() != prev_h {
+            self.topbar_dirty = true;
+            if self.overlay == ActiveOverlay::NotificationCenter {
+                self.overlay_dirty = true;
+            }
+        }
+    }
+
+    /// Clears all notifications from banners and Notification Center, queuing D-Bus closes.
+    pub fn clear_notifications(&mut self) {
+        for item in self.notif_history.drain(..) {
+            if item.id != 0 {
+                self.pending_notif_actions.push((item.id, None));
+            }
+        }
+        self.toasts.clear();
+        self.model.notif_unread_count = 0;
+        self.topbar_dirty = true;
+        self.toasts_dirty = true;
+        self.overlay_dirty = true;
+    }
+
+    /// Drains queued user notification dismissals/action invocations for D-Bus dispatch.
+    pub fn take_notif_actions(&mut self) -> Vec<(u32, Option<String>)> {
+        std::mem::take(&mut self.pending_notif_actions)
+    }
+
+    pub fn open_polkit_prompt(
+        &mut self,
+        cookie: String,
+        user: String,
+        action_id: String,
+        message: String,
+    ) {
+        if self.overlay == ActiveOverlay::LockScreen {
+            return;
+        }
+        self.open_menu = None;
+        self.polkit_prompt = Some(PolkitPromptState {
+            cookie,
+            user,
+            action_id,
+            message,
+            password: String::new(),
+            error: None,
+            submitting: false,
+            shake_start: None,
+        });
+        self.overlay = ActiveOverlay::PolkitAuth;
+        self.ui_dirty = true;
+    }
+
+    pub fn dismiss_polkit_prompt(&mut self, cookie: &str) -> bool {
+        if self
+            .polkit_prompt
+            .as_ref()
+            .is_some_and(|p| p.cookie == cookie)
+        {
+            self.polkit_prompt = None;
+            if self.overlay == ActiveOverlay::PolkitAuth {
+                self.overlay = ActiveOverlay::None;
+                self.ui_dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn complete_polkit_auth(&mut self, cookie: &str, ok: bool) -> bool {
+        let Some(p) = &mut self.polkit_prompt else {
+            return false;
+        };
+        if p.cookie != cookie {
+            return false;
+        }
+        if ok {
+            self.polkit_prompt = None;
+            if self.overlay == ActiveOverlay::PolkitAuth {
+                self.overlay = ActiveOverlay::None;
+                self.ui_dirty = true;
+                return true;
+            }
+        } else {
+            p.submitting = false;
+            p.password.clear();
+            p.error = Some("Incorrect password. Try again.".into());
+            p.shake_start = Some(Instant::now());
+            self.overlay_dirty = true;
+        }
+        false
+    }
+
+    pub fn take_polkit_submit(&mut self) -> Option<(String, String)> {
+        self.pending_polkit_submit.take()
+    }
+
+    pub fn take_polkit_cancel(&mut self) -> Option<String> {
+        self.pending_polkit_cancel.take()
+    }
+
+    fn cancel_active_polkit(&mut self) {
+        if let Some(p) = self.polkit_prompt.take() {
+            self.pending_polkit_cancel = Some(p.cookie);
+        }
+        if self.overlay == ActiveOverlay::PolkitAuth {
+            self.overlay = ActiveOverlay::None;
+        }
+        self.ui_dirty = true;
+    }
+
+    fn submit_active_polkit(&mut self) {
+        if let Some(p) = &mut self.polkit_prompt {
+            if p.submitting || p.password.is_empty() {
+                return;
+            }
+            p.submitting = true;
+            p.error = None;
+            self.pending_polkit_submit = Some((p.cookie.clone(), p.password.clone()));
+            self.overlay_dirty = true;
+        }
+    }
+
+    pub fn cursor_element(
+        &self,
+        renderer: &mut GlesRenderer,
+        loc: Point<f64, Logical>,
+    ) -> Option<ShellRenderElement> {
+        MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            Point::from((loc.x, loc.y)),
+            &self.cursor_buf,
+            None,
+            None,
+            None,
+            Kind::Unspecified,
+        )
+        .ok()
+        .map(ShellRenderElement::Ui)
+    }
+
+    fn compute_bounce_lifts(&self) -> Vec<f32> {
+        let now = Instant::now();
+        self.dock_slots
+            .iter()
+            .map(|slot| {
+                let key = dock_slot_key(slot);
+                let Some(started) = key.and_then(|k| self.dock_bounces.get(&k)) else {
+                    return 0.0;
+                };
+                let t = now.duration_since(*started).as_secs_f32();
+                if t >= 0.67 {
+                    return 0.0;
+                }
+                if t < 0.30 {
+                    let u = 1.0 - (1.0 - (t / 0.30)).powi(3);
+                    20.0 * u
+                } else {
+                    let u = (t - 0.30) / 0.37;
+                    20.0 * (1.0 - u * u)
+                }
+            })
+            .collect()
+    }
+
+    pub fn rebuild_dock_slots(&mut self, theme: &RageTheme, running_app_ids: &[String]) {
+        self.last_running_app_ids = running_app_ids.to_vec();
+        let icon_sz = theme.shell.dock_icon_size as f32;
+        let gap = (icon_sz * 16.0 / 54.0).round().max(8.0);
+        let divider_w = (gap * 1.5).round().max(16.0);
+        let pinned = [
+            ("rage-files", "Files", IconKind::Files),
+            ("rage-terminal", "Terminal", IconKind::Terminal),
+            ("rage-settings", "Settings", IconKind::Settings),
+            ("rage-editor", "Text Editor", IconKind::Editor),
+            ("rage-preview", "Preview", IconKind::Preview),
+            ("rage-calc", "Calculator", IconKind::Calculator),
+            ("rage-monitor", "System Monitor", IconKind::Monitor),
+            ("rage-screenshot", "Screenshot", IconKind::Screenshot),
+        ];
+
+        let dock_matches = |running_id: &str, pinned_id: &str| -> bool {
+            let norm_r = running_id
+                .trim_end_matches(".desktop")
+                .rsplit('.')
+                .next()
+                .unwrap_or(running_id)
+                .trim_start_matches("rage-");
+            let norm_p = pinned_id
+                .trim_end_matches(".desktop")
+                .rsplit('.')
+                .next()
+                .unwrap_or(pinned_id)
+                .trim_start_matches("rage-");
+            running_id.eq_ignore_ascii_case(pinned_id) || norm_r.eq_ignore_ascii_case(norm_p)
+        };
+
+        // Collect dynamic unpinned running applications so any open app shows in the Dock
+        let mut unpinned: Vec<String> = Vec::new();
+        for rid in running_app_ids {
+            let is_pinned = pinned.iter().any(|(pid, _, _)| dock_matches(rid, pid));
+            if !is_pinned && !unpinned.iter().any(|u| u.eq_ignore_ascii_case(rid)) {
+                unpinned.push(rid.clone());
+            }
+        }
+
+        let icon_count = 1 + pinned.len() + unpinned.len() + 1;
+        self.layout = ShellLayout::compute(theme, self.output_size, icon_count);
+
+        let total_slots = icon_count + 1; // +1 divider
+        let content_w =
+            icon_count as f32 * icon_sz + (icon_count.saturating_sub(2) as f32) * gap + divider_w;
+        let mut x =
+            self.layout.dock.loc.x as f32 + (self.layout.dock.size.w as f32 - content_w) * 0.5;
+        let y = self.layout.dock.loc.y as f32
+            + 16.0_f32.min((self.layout.dock.size.h as f32 - icon_sz) * 0.5);
+
+        let mut slots = Vec::with_capacity(total_slots);
+        slots.push(DockSlot {
+            rect: Rect::new(x, y, icon_sz, icon_sz),
+            icon: IconKind::Launcher,
+            tooltip: "Launcher".into(),
+            running: self.overlay == ActiveOverlay::Launcher,
+            is_divider: false,
+            action: DockAction::ToggleLauncher,
+        });
+        x += icon_sz + gap;
+
+        let total_app_slots = pinned.len() + unpinned.len();
+        for (i, (id, tooltip, icon)) in pinned.into_iter().enumerate() {
+            let running = running_app_ids.iter().any(|r| dock_matches(r, id));
+            let exec = self
+                .apps
+                .iter()
+                .find(|a| a.id.eq_ignore_ascii_case(id))
+                .map(|a| a.clean_exec())
+                .unwrap_or_else(|| id.to_string());
+            slots.push(DockSlot {
+                rect: Rect::new(x, y, icon_sz, icon_sz),
+                icon,
+                tooltip: tooltip.into(),
+                running,
+                is_divider: false,
+                action: DockAction::LaunchOrFocus {
+                    app_id: id.into(),
+                    exec,
+                },
+            });
+            x += icon_sz;
+            if i + 1 < total_app_slots {
+                x += gap;
+            }
+        }
+
+        for (j, rid) in unpinned.into_iter().enumerate() {
+            let label = rid
+                .trim_end_matches(".desktop")
+                .rsplit('.')
+                .next()
+                .unwrap_or(&rid)
+                .to_string();
+            let icon = IconKind::from_app_id(&rid);
+            slots.push(DockSlot {
+                rect: Rect::new(x, y, icon_sz, icon_sz),
+                icon,
+                tooltip: label,
+                running: true,
+                is_divider: false,
+                action: DockAction::LaunchOrFocus {
+                    app_id: rid.clone(),
+                    exec: rid,
+                },
+            });
+            x += icon_sz;
+            if pinned.len() + j + 1 < total_app_slots {
+                x += gap;
+            }
+        }
+
+        slots.push(DockSlot {
+            rect: Rect::new(x, y, divider_w, icon_sz),
+            icon: IconKind::Trash,
+            tooltip: String::new(),
+            running: false,
+            is_divider: true,
+            action: DockAction::Divider,
+        });
+        x += divider_w;
+
+        slots.push(DockSlot {
+            rect: Rect::new(x, y, icon_sz, icon_sz),
+            icon: IconKind::Trash,
+            tooltip: "Trash".into(),
+            running: false,
+            is_divider: false,
+            action: DockAction::OpenTrash,
+        });
+
+        self.dock_slots = slots;
+        self.ui_dirty = true;
+    }
+
+    fn build_launchpad_items(&self) -> Vec<LaunchpadItem> {
+        let filtered = search_applications(&self.apps, &self.model.launcher_query);
+        if !self.model.launcher_query.trim().is_empty() {
+            return filtered
+                .into_iter()
+                .cloned()
+                .map(LaunchpadItem::App)
+                .collect();
+        }
+        let mut main_apps = Vec::new();
+        let mut utility_apps = Vec::new();
+        for app in filtered {
+            let lower_name = app.name.to_ascii_lowercase();
+            let is_utility = app.categories.iter().any(|c| {
+                c.eq_ignore_ascii_case("System") || c.eq_ignore_ascii_case("Utility")
+            }) || lower_name.contains("screenshot")
+                || lower_name.contains("calculator")
+                || lower_name.contains("monitor");
+            if is_utility {
+                utility_apps.push(app.clone());
+            } else {
+                main_apps.push(LaunchpadItem::App(app.clone()));
+            }
+        }
+        if utility_apps.len() >= 2 {
+            main_apps.push(LaunchpadItem::Folder {
+                title: "System Tools".into(),
+                entries: utility_apps,
+            });
+        } else {
+            main_apps.extend(utility_apps.into_iter().map(LaunchpadItem::App));
+        }
+        main_apps
+    }
+
+    fn ensure_wallpaper_loaded(&mut self, theme: &RageTheme) {
+        let is_dark = matches!(theme.mode, ThemeMode::Dark);
+        let key = (theme.wallpaper_path.clone(), self.output_size, is_dark);
+        if self.wallpaper_loaded_key == key {
+            return;
+        }
+        self.wallpaper_loaded_key = key;
+        self.wallpaper_buf = None;
+        self.topbar_scrim_buf = None;
+        if let Some(path) = resolve_asset_path("wallpapers", &theme.wallpaper_path) {
+            if let Some(img) = load_image_file(
+                &path,
+                self.output_size.w.max(1),
+                self.output_size.h.max(1),
+                true,
+            ) {
+                let (light_fg, gradient) = analyze_wallpaper_top_strip(&img, theme.shell.topbar_height);
+                self.model.top_gradient = gradient;
+                if gradient {
+                    self.model.top_light_fg = light_fg;
+                    self.topbar_scrim_buf = Some(render_topbar_scrim(self.output_size.w, light_fg));
+                } else {
+                    self.model.top_light_fg = is_dark;
+                }
+                self.wallpaper_buf = Some(MemoryRenderBuffer::from_slice(
+                    &img.data,
+                    Fourcc::Argb8888,
+                    (img.width, img.height),
+                    1,
+                    Transform::Normal,
+                    None,
+                ));
+            }
+        } else {
+            self.model.top_light_fg = is_dark;
+            self.model.top_gradient = false;
+        }
+    }
+
+    pub fn sync_theme_and_size(&mut self, theme: &RageTheme, output_size: Size<i32, Logical>) {
+        self.output_size = output_size;
+        apply_theme_prefs_to_model(&mut self.model, theme);
+        let running = self.last_running_app_ids.clone();
+        self.rebuild_dock_slots(theme, &running);
+        self.ensure_wallpaper_loaded(theme);
+
+        let palette = theme.palette();
+        let glass = palette.shell_glass_bg.to_array();
+        let border = palette.shell_border.to_array();
+        let elevated = palette.elevated_bg.to_array();
+        let bw = theme.geometry.border_width;
+        let is_dark = if matches!(theme.mode, ThemeMode::Dark) { 1.0_f32 } else { 0.0_f32 };
+
+        if let Some(wp) = &mut self.wallpaper_elem {
+            wp.resize(self.layout.fullscreen, None);
+            wp.update_uniforms(vec![
+                Uniform::new("u_dark", is_dark),
+                Uniform::new("u_preset", 0.0_f32),
+            ]);
+        }
+
+        if let Some(sh) = &mut self.dock_shadow_elem {
+            sh.resize(expand_rect(self.layout.dock, 16, 4), None);
+            sh.update_uniforms(vec![
+                Uniform::new("u_radius", self.layout.dock_radius),
+                Uniform::new("u_spread", 16.0_f32),
+                Uniform::new("u_opacity", 0.24_f32),
+                Uniform::new("u_contact", 0.0_f32),
+            ]);
+        }
+
+        if let Some(sh) = &mut self.cc_shadow_elem {
+            sh.resize(expand_rect(self.layout.control_center, 20, 4), None);
+            sh.update_uniforms(vec![
+                Uniform::new("u_radius", 16.0_f32),
+                Uniform::new("u_spread", 20.0_f32),
+                Uniform::new("u_opacity", 0.34_f32),
+                Uniform::new("u_contact", 0.75_f32),
+            ]);
+        }
+        if let Some(sh) = &mut self.nc_shadow_elem {
+            sh.resize(expand_rect(self.layout.notification_center, 20, 4), None);
+            sh.update_uniforms(vec![
+                Uniform::new("u_radius", 16.0_f32),
+                Uniform::new("u_spread", 20.0_f32),
+                Uniform::new("u_opacity", 0.34_f32),
+                Uniform::new("u_contact", 0.75_f32),
+            ]);
+        }
+
+        if let Some(sh) = &mut self.polkit_shadow_elem {
+            sh.resize(expand_rect(self.layout.polkit_dialog, 22, 6), None);
+            sh.update_uniforms(vec![
+                Uniform::new("u_radius", 16.0_f32),
+                Uniform::new("u_spread", 22.0_f32),
+                Uniform::new("u_opacity", 0.36_f32),
+                Uniform::new("u_contact", 0.75_f32),
+            ]);
+        }
+
+        if let Some(elem) = &mut self.topbar_elem {
+            elem.resize(self.layout.topbar, None);
+            elem.update_uniforms(vec![
+                Uniform::new("u_bg_color", glass),
+                Uniform::new("u_border_color", palette.header_separator.to_array()),
+                Uniform::new("u_radius", 0.0_f32),
+                Uniform::new("u_border_width", 0.5_f32),
+            ]);
+        }
+
+        if let Some(elem) = &mut self.dock_elem {
+            elem.resize(self.layout.dock, None);
+            elem.update_uniforms(vec![
+                Uniform::new("u_bg_color", glass),
+                Uniform::new("u_border_color", border),
+                Uniform::new("u_radius", self.layout.dock_radius),
+                Uniform::new("u_border_width", bw),
+            ]);
+        }
+
+        if let Some(elem) = &mut self.control_center_elem {
+            elem.resize(self.layout.control_center, None);
+            elem.update_uniforms(vec![
+                Uniform::new("u_bg_color", elevated),
+                Uniform::new("u_border_color", border),
+                Uniform::new("u_radius", 16.0_f32),
+                Uniform::new("u_border_width", bw),
+            ]);
+        }
+        if let Some(elem) = &mut self.nc_elem {
+            elem.resize(self.layout.notification_center, None);
+            elem.update_uniforms(vec![
+                Uniform::new("u_bg_color", elevated),
+                Uniform::new("u_border_color", border),
+                Uniform::new("u_radius", 16.0_f32),
+                Uniform::new("u_border_width", bw),
+            ]);
+        }
+
+        if let Some(elem) = &mut self.polkit_elem {
+            elem.resize(self.layout.polkit_dialog, None);
+            elem.update_uniforms(vec![
+                Uniform::new("u_bg_color", elevated),
+                Uniform::new("u_border_color", border),
+                Uniform::new("u_radius", 16.0_f32),
+                Uniform::new("u_border_width", bw),
+            ]);
+        }
+
+        if let Some(elem) = &mut self.launcher_elem {
+            let backdrop = palette.window_bg.with_alpha(0.72).to_array();
+            elem.resize(self.layout.launcher, None);
+            elem.update_uniforms(vec![
+                Uniform::new("u_bg_color", backdrop),
+                Uniform::new("u_border_color", [0.0, 0.0, 0.0, 0.0]),
+                Uniform::new("u_radius", 0.0_f32),
+                Uniform::new("u_border_width", 0.0_f32),
+            ]);
+        }
+
+        if let Some(elem) = &mut self.lock_elem {
+            let lock_bg = palette.window_bg.with_alpha(0.84).to_array();
+            elem.resize(self.layout.fullscreen, None);
+            elem.update_uniforms(vec![
+                Uniform::new("u_bg_color", lock_bg),
+                Uniform::new("u_border_color", [0.0, 0.0, 0.0, 0.0]),
+                Uniform::new("u_radius", 0.0_f32),
+                Uniform::new("u_border_width", 0.0_f32),
+            ]);
+        }
+        if let Some(elem) = &mut self.night_color_elem {
+            elem.resize(self.layout.fullscreen, None);
+            elem.update_uniforms(vec![Uniform::new(
+                "u_strength",
+                if self.model.night_color { 1.0_f32 } else { 0.0_f32 },
+            )]);
+        }
+        self.ui_dirty = true;
+        self.backdrop_dirty = true;
+    }
+
+    /// Runs the 2-pass offscreen Kawase Blur pipeline ONLY when backdrop content changed
+    /// (cached when idle, rate-limited to ~30Hz while dragging windows).
+    pub fn prepare_backdrop(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        output_phys: Size<i32, Physical>,
+        space_elems: &[SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>],
+    ) {
+        if self.blur_tex.is_some()
+            && (!self.backdrop_dirty
+                || self.last_backdrop_update.elapsed() < Duration::from_millis(16))
+        {
+            return;
+        }
+        let wp = self.wallpaper_element(renderer);
+        if let (Some(shaders), Some(wp_el)) = (&self.shaders, &wp) {
+            self.blur_tex = self.blur_pipeline.update_backdrop(
+                renderer,
+                shaders,
+                output_phys,
+                wp_el,
+                space_elems,
+            );
+            self.blur_commit.increment();
+            self.backdrop_dirty = false;
+            self.last_backdrop_update = Instant::now();
+        }
+    }
+
+    pub fn wallpaper_element(&self, renderer: &mut GlesRenderer) -> Option<ShellRenderElement> {
+        if let Some(buf) = &self.wallpaper_buf {
+            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                Point::from((0.0, 0.0)),
+                buf,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                return Some(ShellRenderElement::Ui(elem));
+            }
+        }
+        self.wallpaper_elem.clone().map(ShellRenderElement::Glass)
+    }
+
+    /// Returns a fullscreen warm amber Night Color veil element when enabled in preferences.
+    pub fn night_color_element(&self) -> Option<ShellRenderElement> {
+        if !self.model.night_color {
+            return None;
+        }
+        self.night_color_elem.clone().map(ShellRenderElement::Glass)
+    }
+
+    /// Generates 3-lobe Gaussian-style GPU drop-shadow elements behind each mapped Wayland window.
+    pub fn window_shadow_elements(
+        &self,
+        space: &smithay::desktop::Space<smithay::desktop::Window>,
+        theme: &RageTheme,
+    ) -> Vec<PixelShaderElement> {
+        let Some(shaders) = &self.shaders else {
+            return Vec::new();
+        };
+        let is_dark = matches!(theme.mode, ThemeMode::Dark);
+        let radius = theme.geometry.window_radius;
+        let count = space.elements().count();
+        let mut out = Vec::with_capacity(count);
+        for (idx, win) in space.elements().rev().enumerate() {
+            let Some(win_rect) = space.element_geometry(win) else {
+                continue;
+            };
+            let is_active = idx == 0;
+            let (spread, pad, opacity, contact, offset_y) = if is_active {
+                (26.0_f32, 26_i32, if is_dark { 0.42 } else { 0.24 }, 0.85_f32, 6)
+            } else {
+                (18.0_f32, 18_i32, if is_dark { 0.24 } else { 0.14 }, 0.40_f32, 3)
+            };
+            let elem = PixelShaderElement::new(
+                shaders.drop_shadow.clone(),
+                expand_rect(win_rect, pad, offset_y),
+                None,
+                1.0,
+                vec![
+                    Uniform::new("u_radius", radius),
+                    Uniform::new("u_spread", spread),
+                    Uniform::new("u_opacity", opacity),
+                    Uniform::new("u_contact", contact),
+                ],
+                Kind::Unspecified,
+            );
+            out.push(elem);
+        }
+        out
+    }
+
+    pub fn handle_pointer_motion(&mut self, px: f32, py: f32, theme: &RageTheme, panels_hidden: bool) -> bool {
+        let top_h = self.layout.topbar.size.h as f32;
+        let was_in_top = self.ui.pointer_y <= top_h;
+        let now_in_top = py <= top_h;
+
+        let mag_layout = compute_dock_mag_layout(
+            &self.layout,
+            theme,
+            &self.dock_slots,
+            self.dock_mag_ramp,
+            self.dock_mag_focus_x,
+            &[],
+            self.dock_hide_offset,
+        );
+        let top_pad = if self.dock_mag_ramp > 0.05 { 28.0 } else { 14.0 };
+        let dock_band = Rect::new(
+            self.layout.dock.loc.x as f32 - mag_layout.left_expand - 16.0,
+            self.layout.dock.loc.y as f32 - top_pad,
+            self.layout.dock.size.w as f32 + mag_layout.left_expand + mag_layout.right_expand + 32.0,
+            self.layout.dock.size.h as f32 + top_pad + 16.0,
+        );
+        let was_in_dock = dock_band.contains(self.ui.pointer_x, self.ui.pointer_y);
+        let now_in_dock = dock_band.contains(px, py);
+
+        self.ui.pointer_x = px;
+        self.ui.pointer_y = py;
+
+        if !panels_hidden && now_in_dock && self.overlay == ActiveOverlay::None {
+            self.dock_mag_target = 1.0;
+            self.dock_mag_target_x = px - self.layout.dock.loc.x as f32;
+        } else {
+            self.dock_mag_target = 0.0;
+        }
+
+        if !panels_hidden && (was_in_top || now_in_top) {
+            self.topbar_dirty = true;
+        }
+        if !panels_hidden && (was_in_dock || now_in_dock) {
+            self.dock_dirty = true;
+        }
+        if self.open_menu.is_some() {
+            self.popup_dirty = true;
+        }
+        if self.overlay != ActiveOverlay::None {
+            self.overlay_dirty = true;
+        }
+
+        if self.overlay == ActiveOverlay::ControlCenter && self.cc_subpanel == ControlCenterSubpanel::Main {
+            if let Some(active) = self.ui.active_slider_id.clone() {
+                let reg = ControlCenterRegions::compute(&self.layout);
+                let lx = px - self.layout.control_center.loc.x as f32;
+                if active == "cc_brightness" {
+                    let v = ((lx - reg.brightness_slider.x) / reg.brightness_slider.w.max(1.0))
+                        .clamp(0.0, 1.0);
+                    self.model.brightness = v;
+                    if let Some(bl) = self.backlights.first() {
+                        let _ = set_backlight_ratio(bl, v);
+                    }
+                    self.ui_dirty = true;
+                    return true;
+                } else if active == "cc_volume" {
+                    let v = ((lx - reg.volume_slider.x) / reg.volume_slider.w.max(1.0))
+                        .clamp(0.0, 1.0);
+                    self.model.volume = v;
+                    std::thread::spawn(move || {
+                        let _ = set_sink_volume(v);
+                    });
+                    self.ui_dirty = true;
+                    return true;
+                }
+            }
+        }
+        self.overlay != ActiveOverlay::None
+            || self.open_menu.is_some()
+            || (!panels_hidden && (now_in_top || (self.dock_hide_offset < 18.0 && now_in_dock)))
+    }
+
+    pub fn handle_pointer_release(&mut self) {
+        if self.ui.pressed_id.is_some() || self.ui.active_slider_id.is_some() {
+            self.ui.pressed_id = None;
+            self.ui.active_slider_id = None;
+            self.ui_dirty = true;
+        }
+    }
+
+    pub fn handle_pointer_axis(&mut self, delta_y: f64) -> bool {
+        if delta_y.abs() < 0.1 {
+            return false;
+        }
+        if self.overlay == ActiveOverlay::Launcher && self.launchpad_folder_open.is_none() {
+            let items = self.build_launchpad_items();
+            let m = LaunchpadMetrics::compute(
+                self.layout.launcher.size.w as f32,
+                self.layout.launcher.size.h as f32,
+            );
+            let total_pages = items.len().div_ceil(m.per_page).max(1);
+            if delta_y > 0.0 && self.launchpad_page + 1 < total_pages {
+                self.launchpad_page += 1;
+                self.ui_dirty = true;
+            } else if delta_y < 0.0 && self.launchpad_page > 0 {
+                self.launchpad_page -= 1;
+                self.ui_dirty = true;
+            }
+            return true;
+        }
+        if self.overlay == ActiveOverlay::ControlCenter && self.cc_subpanel == ControlCenterSubpanel::Main {
+            let reg = ControlCenterRegions::compute(&self.layout);
+            let lx = self.ui.pointer_x - self.layout.control_center.loc.x as f32;
+            let ly = self.ui.pointer_y - self.layout.control_center.loc.y as f32;
+            let step = if delta_y < 0.0 { 0.05 } else { -0.05 };
+            if reg.brightness_slider.contains(lx, ly) {
+                self.model.brightness = (self.model.brightness + step).clamp(0.0, 1.0);
+                if let Some(bl) = self.backlights.first() {
+                    let _ = set_backlight_ratio(bl, self.model.brightness);
+                }
+                self.ui_dirty = true;
+                return true;
+            }
+            if reg.volume_slider.contains(lx, ly) {
+                let next = (self.model.volume + step).clamp(0.0, 1.0);
+                self.model.volume = next;
+                std::thread::spawn(move || {
+                    let _ = set_sink_mute(false);
+                    let _ = set_sink_volume(next);
+                });
+                self.ui_dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    #[allow(dead_code)]
+    pub fn handle_pointer_press(
+        &mut self,
+        px: f32,
+        py: f32,
+        is_right_click: bool,
+        theme: &mut RageTheme,
+    ) -> ShellClickResult {
+        self.handle_pointer_press_masked(px, py, is_right_click, theme, false)
+    }
+
+    pub fn handle_pointer_press_masked(
+        &mut self,
+        px: f32,
+        py: f32,
+        is_right_click: bool,
+        theme: &mut RageTheme,
+        panels_hidden: bool,
+    ) -> ShellClickResult {
+        self.ui.pointer_x = px;
+        self.ui.pointer_y = py;
+
+        if self.overlay == ActiveOverlay::LockScreen {
+            let reg = rage_ui::AuthHitRegions::compute(
+                self.output_size.w as f32,
+                self.output_size.h as f32,
+                &self.auth_model,
+            );
+            let mut res = ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+            match reg.hit_test(px, py, &self.auth_model) {
+                rage_ui::AuthClickAction::Submit => {
+                    if verify_user_password(&self.auth_model.username, &self.auth_model.password) {
+                        self.overlay = ActiveOverlay::None;
+                        self.auth_model.clear_sensitive();
+                        res.lock_changed = Some(false);
+                    } else {
+                        self.auth_model.trigger_error_shake("Incorrect password");
+                    }
+                    self.overlay_dirty = true;
+                }
+                rage_ui::AuthClickAction::ToggleUserGrid => {
+                    self.auth_model.selecting_user = !self.auth_model.selecting_user;
+                    self.overlay_dirty = true;
+                }
+                rage_ui::AuthClickAction::SelectUser(u) => {
+                    self.auth_model.username = u;
+                    self.auth_model.password.clear();
+                    self.auth_model.selecting_user = false;
+                    self.overlay_dirty = true;
+                }
+                rage_ui::AuthClickAction::Restart => {
+                    res.power_action = Some(PowerAction::Restart);
+                }
+                rage_ui::AuthClickAction::PowerOff => {
+                    res.power_action = Some(PowerAction::PowerOff);
+                }
+                rage_ui::AuthClickAction::None => {}
+            }
+            return res;
+        }
+
+        if self.overlay == ActiveOverlay::PolkitAuth {
+            let r = self.layout.polkit_dialog;
+            let reg = PolkitDialogRegions::compute(r.size.w as f32, r.size.h as f32);
+            let lx = px - r.loc.x as f32;
+            let ly = py - r.loc.y as f32;
+            if reg.cancel_btn.contains(lx, ly) {
+                self.cancel_active_polkit();
+            } else if reg.auth_btn.contains(lx, ly) {
+                self.submit_active_polkit();
+            }
+            return ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+        }
+
+        // Open floating PopupMenu gets priority over panels underneath
+        if let Some(menu) = self.open_menu.clone() {
+            if let Some(item) = menu.item_at(px, py) {
+                let action = item.action.clone();
+                self.open_menu = None;
+                self.ui_dirty = true;
+                return self.execute_popup_action(action, theme);
+            }
+            self.open_menu = None;
+            self.ui_dirty = true;
+            if !menu.rect.contains(px, py) {
+                // Allow clicking directly onto another TopBar/Dock item seamlessly
+            } else {
+                return ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                };
+            }
+        }
+
+        // 0. Floating Notification Toasts (clickable action pill & dismiss)
+        if self.overlay != ActiveOverlay::ControlCenter
+            && self.overlay != ActiveOverlay::NotificationCenter
+            && (self.overlay != ActiveOverlay::LockScreen || self.model.notif_lockscreen)
+        {
+            let toast_x = (self.output_size.w as f32 - 344.0).max(12.0);
+            let toast_y0 = self.layout.topbar.size.h as f32 + 10.0;
+            let hit = self.toasts.iter().enumerate().find_map(|(idx, t)| {
+                let r = Rect::new(toast_x, toast_y0 + idx as f32 * 84.0, 330.0, 76.0);
+                let reg = ToastHitRegions::compute(r, !t.actions.is_empty());
+                if !reg.card.contains(px, py) {
+                    return None;
+                }
+                let action_key = reg
+                    .action_btn
+                    .filter(|ab| ab.contains(px, py))
+                    .and_then(|_| t.actions.first().map(|(k, _)| k.clone()));
+                Some((t.id, action_key))
+            });
+            if let Some((id, action_key)) = hit {
+                self.dismiss_notification(id);
+                if id != 0 {
+                    self.pending_notif_actions.push((id, action_key));
+                }
+                return ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                };
+            }
+        }
+
+        // 1. TopBar interaction (suppressed when hidden behind active fullscreen window)
+        let topbar_rect = Rect::new(
+            0.0,
+            0.0,
+            self.layout.topbar.size.w as f32,
+            self.layout.topbar.size.h as f32,
+        );
+        if !panels_hidden && topbar_rect.contains(px, py) {
+            let reg = self
+                .topbar_regions
+                .clone()
+                .unwrap_or_else(|| TopBarRegions::compute(&self.layout, &mut self.fonts, &self.model));
+            let top_y = (self.layout.topbar.size.h + 4) as f32;
+
+            if reg.user_btn.contains(px, py) {
+                self.overlay = ActiveOverlay::None;
+                let items = vec![
+                    PopupMenuItem::item("About RageOS", PopupAction::LaunchExec("rage-settings".into())),
+                    PopupMenuItem::item("System Settings...", PopupAction::LaunchExec("rage-settings".into())),
+                    PopupMenuItem::separator(),
+                    PopupMenuItem::item("Lock Screen", PopupAction::LockScreen),
+                    PopupMenuItem::item("Sleep", PopupAction::Sleep),
+                    PopupMenuItem::item("Restart...", PopupAction::Restart),
+                    PopupMenuItem::destructive("Shut Down...", PopupAction::PowerOff),
+                    PopupMenuItem::separator(),
+                    PopupMenuItem::destructive("Log Out", PopupAction::Logout),
+                ];
+                self.open_menu = Some(PopupMenu::new("user", reg.user_btn.x, top_y, 200.0, self.output_size, items));
+            } else if reg.kbd_btn.contains(px, py) {
+                self.open_menu = None;
+                self.topbar_dirty = true;
+                return ShellClickResult {
+                    consumed: true,
+                    switch_keyboard_layout: true,
+                    ..Default::default()
+                };
+            } else if reg.app_btn.contains(px, py) {
+                self.overlay = ActiveOverlay::None;
+                let quit_label = format!("Quit {}", self.model.focused_app_name);
+                let mut items = vec![
+                    PopupMenuItem::item("Minimize Window", PopupAction::MinimizeFocused),
+                    PopupMenuItem::item("Toggle Maximize", PopupAction::MaximizeFocused),
+                ];
+                if let Some(app_id) = self.model.focused_app_id.clone() {
+                    items.push(PopupMenuItem::separator());
+                    items.push(PopupMenuItem::destructive(quit_label, PopupAction::QuitApp(app_id)));
+                }
+                self.open_menu = Some(PopupMenu::new("app", reg.app_btn.x, top_y, 190.0, self.output_size, items));
+            } else if let Some((name, r)) = reg.menus.iter().find(|(_, r)| r.contains(px, py)) {
+                self.overlay = ActiveOverlay::None;
+                let items = match name.as_str() {
+                    "File" => vec![
+                        PopupMenuItem::item("New File / Window", PopupAction::ToggleLauncher),
+                        PopupMenuItem::separator(),
+                        PopupMenuItem::item("Close Window", PopupAction::CloseFocused),
+                    ],
+                    "Edit" => vec![
+                        PopupMenuItem::item("Preferences...", PopupAction::LaunchExec("rage-settings".into())),
+                    ],
+                    "View" => vec![
+                        PopupMenuItem::item("Toggle Dark Appearance", PopupAction::ToggleDarkMode),
+                        PopupMenuItem::item(
+                            if self.dock_auto_hide { "Show Dock Always" } else { "Auto-Hide Dock" },
+                            PopupAction::ToggleDockAutoHide,
+                        ),
+                    ],
+                    _ => vec![
+                        PopupMenuItem::item("Minimize", PopupAction::MinimizeFocused),
+                        PopupMenuItem::item("Zoom / Maximize", PopupAction::MaximizeFocused),
+                        PopupMenuItem::separator(),
+                        PopupMenuItem::item("Close", PopupAction::CloseFocused),
+                    ],
+                };
+                self.open_menu = Some(PopupMenu::new(
+                    format!("menu:{name}"),
+                    r.x,
+                    top_y,
+                    195.0,
+                    self.output_size,
+                    items,
+                ));
+            } else if reg.clock_btn.contains(px, py) {
+                if is_right_click {
+                    self.overlay = ActiveOverlay::None;
+                    let items = vec![
+                        PopupMenuItem::item("Open Calendar", PopupAction::LaunchExec("rage-calendar".into())),
+                        PopupMenuItem::item("Open Clock & Timers", PopupAction::LaunchExec("rage-clock".into())),
+                        PopupMenuItem::separator(),
+                        PopupMenuItem::item("Date & Time Settings...", PopupAction::LaunchExec("rage-settings".into())),
+                    ];
+                    self.open_menu = Some(PopupMenu::new(
+                        "clock",
+                        reg.clock_btn.x + reg.clock_btn.w - 200.0,
+                        top_y,
+                        200.0,
+                        self.output_size,
+                        items,
+                    ));
+                } else {
+                    self.toggle_overlay(ActiveOverlay::NotificationCenter);
+                }
+            } else if reg.tray_cluster.contains(px, py) {
+                if is_right_click {
+                    self.overlay = ActiveOverlay::None;
+                    let items = vec![
+                        PopupMenuItem::item("System Settings...", PopupAction::LaunchExec("rage-settings".into())),
+                        PopupMenuItem::item("Toggle Dark Appearance", PopupAction::ToggleDarkMode),
+                        PopupMenuItem::item(
+                            if self.dock_auto_hide { "Show Dock Always" } else { "Auto-Hide Dock" },
+                            PopupAction::ToggleDockAutoHide,
+                        ),
+                        PopupMenuItem::separator(),
+                        PopupMenuItem::item("Take Screenshot", PopupAction::LaunchExec("rage-screenshot".into())),
+                    ];
+                    self.open_menu = Some(PopupMenu::new("tray_ctx", px - 180.0, top_y, 200.0, self.output_size, items));
+                } else if self.model.show_search && reg.search_icon.contains(px, py) {
+                    self.open_menu = None;
+                    self.toggle_overlay(ActiveOverlay::Launcher);
+                } else {
+                    self.cc_subpanel = ControlCenterSubpanel::Main;
+                    self.toggle_overlay(ActiveOverlay::ControlCenter);
+                }
+            }
+            self.ui_dirty = true;
+            return ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+        }
+
+        // 2. Dock interaction (skip clicks if hidden behind fullscreen or auto-hidden)
+        let mag_layout = compute_dock_mag_layout(
+            &self.layout,
+            theme,
+            &self.dock_slots,
+            self.dock_mag_ramp,
+            self.dock_mag_focus_x,
+            &[],
+            self.dock_hide_offset,
+        );
+        let dock_y_eff = self.layout.dock.loc.y as f32 + self.dock_hide_offset;
+        let dock_hit_rect = Rect::new(
+            self.layout.dock.loc.x as f32 - mag_layout.left_expand,
+            dock_y_eff - 26.0,
+            self.layout.dock.size.w as f32 + mag_layout.left_expand + mag_layout.right_expand,
+            self.layout.dock.size.h as f32 + 26.0,
+        );
+        if !panels_hidden && self.dock_hide_offset < 18.0 && dock_hit_rect.contains(px, py) {
+            if let Some((_, slot)) = self.dock_slot_at(theme, px, py) {
+                let slot_clone = slot.clone();
+                if is_right_click {
+                    self.overlay = ActiveOverlay::None;
+                    let mut items = Vec::new();
+                    match &slot_clone.action {
+                        DockAction::ToggleLauncher => {
+                            items.push(PopupMenuItem::item("Open Launchpad", PopupAction::ToggleLauncher));
+                        }
+                        DockAction::LaunchOrFocus { app_id, exec } => {
+                            items.push(PopupMenuItem::item(
+                                format!("Open {}", slot_clone.tooltip),
+                                PopupAction::LaunchExec(exec.clone()),
+                            ));
+                            if slot_clone.running {
+                                items.push(PopupMenuItem::item("Focus Window", PopupAction::FocusApp(app_id.clone())));
+                                items.push(PopupMenuItem::destructive("Quit", PopupAction::QuitApp(app_id.clone())));
+                            }
+                        }
+                        DockAction::OpenTrash => {
+                            items.push(PopupMenuItem::item("Open Trash", PopupAction::LaunchExec("rage-files --trash".into())));
+                            items.push(PopupMenuItem::destructive("Empty Trash", PopupAction::EmptyTrash));
+                        }
+                        DockAction::Divider => {}
+                    }
+                    items.push(PopupMenuItem::separator());
+                    items.push(PopupMenuItem::item(
+                        if self.dock_auto_hide { "Disable Dock Auto-Hide" } else { "Enable Dock Auto-Hide" },
+                        PopupAction::ToggleDockAutoHide,
+                    ));
+                    let est_h: f32 = 12.0 + items.iter().map(|it| if it.is_separator { 10.0 } else { 26.0 }).sum::<f32>();
+                    let mx = slot_clone.rect.x + slot_clone.rect.w * 0.5 - 92.5;
+                    let my = dock_y_eff - 12.0 - est_h;
+                    self.open_menu = Some(PopupMenu::new(
+                        format!("dock:{}", slot_clone.tooltip),
+                        mx,
+                        my,
+                        185.0,
+                        self.output_size,
+                        items,
+                    ));
+                    self.ui_dirty = true;
+                    return ShellClickResult {
+                        consumed: true,
+                        ..Default::default()
+                    };
+                }
+
+                if let Some(key) = dock_slot_key(&slot_clone) {
+                    self.dock_bounces.insert(key, Instant::now());
+                }
+                match slot_clone.action {
+                    DockAction::ToggleLauncher => self.toggle_overlay(ActiveOverlay::Launcher),
+                    DockAction::LaunchOrFocus { app_id, exec } => {
+                        self.overlay = ActiveOverlay::None;
+                        self.ui_dirty = true;
+                        return ShellClickResult {
+                            consumed: true,
+                            focus_app_id: Some(app_id),
+                            launch_exec: Some(exec),
+                            ..Default::default()
+                        };
+                    }
+                    DockAction::OpenTrash => {
+                        self.overlay = ActiveOverlay::None;
+                        self.ui_dirty = true;
+                        return ShellClickResult {
+                            consumed: true,
+                            launch_exec: Some("rage-files --trash".into()),
+                            ..Default::default()
+                        };
+                    }
+                    DockAction::Divider => {}
+                }
+            }
+            return ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+        }
+
+        // 3. Control Center clicks (Main + Drill-down Subpanels)
+        if self.overlay == ActiveOverlay::ControlCenter {
+            let cc_rect = Rect::new(
+                self.layout.control_center.loc.x as f32,
+                self.layout.control_center.loc.y as f32,
+                self.layout.control_center.size.w as f32,
+                self.layout.control_center.size.h as f32,
+            );
+            if !cc_rect.contains(px, py) {
+                self.overlay = ActiveOverlay::None;
+                self.cc_subpanel = ControlCenterSubpanel::Main;
+                self.ui_dirty = true;
+                return ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                };
+            }
+
+            let reg = ControlCenterRegions::compute(&self.layout);
+            let lx = px - cc_rect.x;
+            let ly = py - cc_rect.y;
+            let mut res = ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+
+            if self.cc_subpanel != ControlCenterSubpanel::Main {
+                if reg.sub_back.contains(lx, ly) {
+                    self.cc_subpanel = ControlCenterSubpanel::Main;
+                } else if reg.sub_primary_toggle.contains(lx, ly) {
+                    match self.cc_subpanel {
+                        ControlCenterSubpanel::Wifi => self.model.wifi_enabled = !self.model.wifi_enabled,
+                        ControlCenterSubpanel::Bluetooth => {
+                            self.model.bluetooth_enabled = !self.model.bluetooth_enabled
+                        }
+                        ControlCenterSubpanel::Sound => {
+                            self.model.volume = if self.model.volume > 0.01 { 0.0 } else { 0.60 };
+                        }
+                        ControlCenterSubpanel::Main => {}
+                    }
+                } else if reg.sub_open_settings.contains(lx, ly) {
+                    self.overlay = ActiveOverlay::None;
+                    self.cc_subpanel = ControlCenterSubpanel::Main;
+                    res.launch_exec = Some("rage-settings".into());
+                }
+                self.ui_dirty = true;
+                return res;
+            }
+
+            if reg.wifi_detail.contains(lx, ly) {
+                self.cc_subpanel = ControlCenterSubpanel::Wifi;
+            } else if reg.wifi_toggle.contains(lx, ly) {
+                self.model.wifi_enabled = !self.model.wifi_enabled;
+                let en = self.model.wifi_enabled;
+                std::thread::spawn(move || {
+                    let _ = futures_lite::future::block_on(set_wifi_enabled_dbus(en));
+                });
+            } else if reg.bt_detail.contains(lx, ly) {
+                self.cc_subpanel = ControlCenterSubpanel::Bluetooth;
+            } else if reg.bt_toggle.contains(lx, ly) {
+                self.model.bluetooth_enabled = !self.model.bluetooth_enabled;
+                let en = self.model.bluetooth_enabled;
+                std::thread::spawn(move || {
+                    let _ = futures_lite::future::block_on(set_bluetooth_powered_dbus(en));
+                });
+            } else if reg.dark_mode.contains(lx, ly) {
+                theme.mode = theme.mode.toggled();
+                self.sync_theme_and_size(theme, self.output_size);
+                res.theme_changed = true;
+            } else if reg.dnd.contains(lx, ly) {
+                self.model.dnd_enabled = !self.model.dnd_enabled;
+                theme.prefs.dnd_enabled = self.model.dnd_enabled;
+                res.dnd_changed = Some(self.model.dnd_enabled);
+            } else if reg.camera.contains(lx, ly) {
+                self.model.camera_enabled = !self.model.camera_enabled;
+            } else if reg.mic.contains(lx, ly) {
+                self.model.mic_enabled = !self.model.mic_enabled;
+                let muted = !self.model.mic_enabled;
+                std::thread::spawn(move || {
+                    let _ = set_source_mute(muted);
+                });
+            } else if reg.brightness_slider.contains(lx, ly) {
+                self.ui.active_slider_id = Some("cc_brightness".into());
+                let v = ((lx - reg.brightness_slider.x) / reg.brightness_slider.w.max(1.0))
+                    .clamp(0.0, 1.0);
+                self.model.brightness = v;
+                if let Some(bl) = self.backlights.first() {
+                    let _ = set_backlight_ratio(bl, v);
+                }
+            } else if reg.volume_slider.contains(lx, ly) {
+                if lx >= reg.volume_slider.x + reg.volume_slider.w - 30.0 {
+                    self.cc_subpanel = ControlCenterSubpanel::Sound;
+                } else {
+                    self.ui.active_slider_id = Some("cc_volume".into());
+                    let v = ((lx - reg.volume_slider.x) / reg.volume_slider.w.max(1.0))
+                        .clamp(0.0, 1.0);
+                    self.model.volume = v;
+                    std::thread::spawn(move || {
+                        let _ = set_sink_volume(v);
+                        let _ = set_sink_mute(v <= 0.005);
+                    });
+                }
+            } else if reg.media_prev.contains(lx, ly) {
+                std::thread::spawn(|| {
+                    let _ = futures_lite::future::block_on(send_mpris_command("Previous"));
+                });
+            } else if reg.media_next.contains(lx, ly) {
+                std::thread::spawn(|| {
+                    let _ = futures_lite::future::block_on(send_mpris_command("Next"));
+                });
+            } else if reg.media_toggle.contains(lx, ly) {
+                self.model.media_playing = !self.model.media_playing;
+                std::thread::spawn(|| {
+                    let _ = futures_lite::future::block_on(send_mpris_command("PlayPause"));
+                });
+            } else if reg.screenshot.contains(lx, ly) {
+                self.overlay = ActiveOverlay::None;
+                res.launch_exec = Some("rage-screenshot".into());
+            } else if reg.settings.contains(lx, ly) {
+                self.overlay = ActiveOverlay::None;
+                res.launch_exec = Some("rage-settings".into());
+            } else if reg.lock.contains(lx, ly) {
+                self.toggle_overlay(ActiveOverlay::LockScreen);
+                res.lock_changed = Some(true);
+            } else if reg.power.contains(lx, ly) {
+                self.overlay = ActiveOverlay::None;
+                res.launch_exec = Some("systemctl poweroff".into());
+            }
+            self.ui_dirty = true;
+            return res;
+        }
+
+        // 3b. Notification Center clicks
+        if self.overlay == ActiveOverlay::NotificationCenter {
+            let r = self.layout.notification_center;
+            let nc_rect = Rect::new(r.loc.x as f32, r.loc.y as f32, r.size.w as f32, r.size.h as f32);
+            if !nc_rect.contains(px, py) {
+                self.overlay = ActiveOverlay::None;
+                self.ui_dirty = true;
+                return ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                };
+            }
+            let reg = NotificationCenterRegions::compute(&self.layout, self.model.dnd_enabled, &self.notif_history);
+            let lx = px - nc_rect.x;
+            let ly = py - nc_rect.y;
+            let mut res = ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+            if reg.calendar_btn.contains(lx, ly) {
+                self.overlay = ActiveOverlay::None;
+                res.launch_exec = Some("rage-calendar".into());
+            } else if reg.clock_btn.contains(lx, ly) {
+                self.overlay = ActiveOverlay::None;
+                res.launch_exec = Some("rage-clock".into());
+            } else if reg.clear_btn.contains(lx, ly) {
+                self.clear_notifications();
+            } else {
+                let clicked = self.notif_history.iter().zip(reg.items.iter()).find_map(
+                    |(item, (card, _close_btn, action_btn))| {
+                        if !card.contains(lx, ly) {
+                            return None;
+                        }
+                        let action_key = action_btn
+                            .filter(|ab| ab.contains(lx, ly))
+                            .and_then(|_| item.actions.first().map(|(k, _)| k.clone()));
+                        Some((item.id, action_key))
+                    },
+                );
+                if let Some((id, action_key)) = clicked {
+                    self.dismiss_notification(id);
+                    if id != 0 {
+                        self.pending_notif_actions.push((id, action_key));
+                    }
+                }
+            }
+            self.ui_dirty = true;
+            return res;
+        }
+
+        // 4. Adaptive Launchpad clicks (apps, System Tools folder, pagination dots)
+        if self.overlay == ActiveOverlay::Launcher {
+            let items = self.build_launchpad_items();
+            let w = self.layout.launcher.size.w as f32;
+            let h = self.layout.launcher.size.h as f32;
+            let m = LaunchpadMetrics::compute(w, h);
+
+            if let Some(folder_idx) = self.launchpad_folder_open {
+                if let Some(LaunchpadItem::Folder { entries, .. }) = items.get(folder_idx) {
+                    let fcols = m.cols.min(4).max(2);
+                    let frows = entries.len().div_ceil(fcols).max(1);
+                    let fw = (fcols as f32 * 112.0 + 48.0).min(w - 48.0);
+                    let fh = (frows as f32 * 104.0 + 92.0).min(h - 120.0);
+                    let fx = (w - fw) * 0.5;
+                    let fy = (h - fh) * 0.5;
+                    if !Rect::new(fx, fy, fw, fh).contains(px, py) {
+                        self.launchpad_folder_open = None;
+                        self.ui_dirty = true;
+                        return ShellClickResult {
+                            consumed: true,
+                            ..Default::default()
+                        };
+                    }
+                    for (idx, app) in entries.iter().enumerate() {
+                        let r = idx / fcols;
+                        let c = idx % fcols;
+                        let cell = Rect::new(
+                            fx + 24.0 + c as f32 * 112.0,
+                            fy + 64.0 + r as f32 * 104.0,
+                            108.0,
+                            98.0,
+                        );
+                        if cell.contains(px, py) {
+                            let exec = app.clean_exec();
+                            self.overlay = ActiveOverlay::None;
+                            self.launchpad_folder_open = None;
+                            self.model.launcher_query.clear();
+                            self.ui_dirty = true;
+                            return ShellClickResult {
+                                consumed: true,
+                                launch_exec: Some(exec),
+                                ..Default::default()
+                            };
+                        }
+                    }
+                } else {
+                    self.launchpad_folder_open = None;
+                }
+                self.ui_dirty = true;
+                return ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                };
+            }
+
+            let total_pages = items.len().div_ceil(m.per_page).max(1);
+            let cur_page = self.launchpad_page.min(total_pages - 1);
+            if total_pages > 1 {
+                let total_dots_w = total_pages as f32 * m.dot_size
+                    + (total_pages - 1) as f32 * (m.dot_step - m.dot_size);
+                let dx0 = (w - total_dots_w) * 0.5;
+                for p in 0..total_pages {
+                    let dot_hit = Rect::new(
+                        dx0 + p as f32 * m.dot_step - 6.0,
+                        m.dots_y - 12.0,
+                        m.dot_size + 12.0,
+                        24.0,
+                    );
+                    if dot_hit.contains(px, py) {
+                        self.launchpad_page = p;
+                        self.ui_dirty = true;
+                        return ShellClickResult {
+                            consumed: true,
+                            ..Default::default()
+                        };
+                    }
+                }
+            }
+
+            let start = cur_page * m.per_page;
+            for (i, item) in items.iter().skip(start).take(m.per_page).enumerate() {
+                let r = i / m.cols;
+                let c = i % m.cols;
+                let tile = Rect::new(
+                    m.start_x + c as f32 * (m.cell_w + m.gap),
+                    m.start_y + r as f32 * (m.cell_h + m.gap),
+                    m.cell_w,
+                    m.cell_h,
+                );
+                if tile.contains(px, py) {
+                    match item {
+                        LaunchpadItem::App(app) => {
+                            let exec = app.clean_exec();
+                            self.overlay = ActiveOverlay::None;
+                            self.model.launcher_query.clear();
+                            self.ui_dirty = true;
+                            return ShellClickResult {
+                                consumed: true,
+                                launch_exec: Some(exec),
+                                ..Default::default()
+                            };
+                        }
+                        LaunchpadItem::Folder { .. } => {
+                            self.launchpad_folder_open = Some(start + i);
+                            self.ui_dirty = true;
+                            return ShellClickResult {
+                                consumed: true,
+                                ..Default::default()
+                            };
+                        }
+                    }
+                }
+            }
+
+            if !m.search_rect.contains(px, py) {
+                self.overlay = ActiveOverlay::None;
+                self.model.launcher_query.clear();
+                self.ui_dirty = true;
+            }
+            return ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+        }
+
+        ShellClickResult::default()
+    }
+
+    /// Opens the desktop background right-click context menu at `(px, py)`.
+    pub fn open_desktop_context_menu(&mut self, px: f32, py: f32) {
+        if self.overlay != ActiveOverlay::None {
+            return;
+        }
+        let items = vec![
+            PopupMenuItem::item("Open Terminal", PopupAction::LaunchExec("rage-terminal".into())),
+            PopupMenuItem::item("Open Files", PopupAction::LaunchExec("rage-files".into())),
+            PopupMenuItem::item("Take Screenshot", PopupAction::LaunchExec("rage-screenshot".into())),
+            PopupMenuItem::separator(),
+            PopupMenuItem::item("Change Wallpaper...", PopupAction::LaunchExec("rage-settings".into())),
+            PopupMenuItem::item("Toggle Dark Appearance", PopupAction::ToggleDarkMode),
+            PopupMenuItem::item(
+                if self.dock_auto_hide { "Show Dock Always" } else { "Auto-Hide Dock" },
+                PopupAction::ToggleDockAutoHide,
+            ),
+            PopupMenuItem::separator(),
+            PopupMenuItem::item("Lock Screen", PopupAction::LockScreen),
+        ];
+        self.open_menu = Some(PopupMenu::new(
+            "desktop",
+            px,
+            py,
+            210.0,
+            self.output_size,
+            items,
+        ));
+        self.popup_dirty = true;
+    }
+
+    fn execute_popup_action(&mut self, action: PopupAction, theme: &mut RageTheme) -> ShellClickResult {
+        match action {
+            PopupAction::LaunchExec(exec) => ShellClickResult {
+                consumed: true,
+                launch_exec: Some(exec),
+                ..Default::default()
+            },
+            PopupAction::FocusApp(app_id) => ShellClickResult {
+                consumed: true,
+                focus_app_id: Some(app_id),
+                ..Default::default()
+            },
+            PopupAction::QuitApp(app_id) => ShellClickResult {
+                consumed: true,
+                quit_app_id: Some(app_id),
+                ..Default::default()
+            },
+            PopupAction::MinimizeFocused => ShellClickResult {
+                consumed: true,
+                minimize_focused_window: true,
+                ..Default::default()
+            },
+            PopupAction::MaximizeFocused => ShellClickResult {
+                consumed: true,
+                maximize_focused_window: true,
+                ..Default::default()
+            },
+            PopupAction::CloseFocused => ShellClickResult {
+                consumed: true,
+                close_focused_window: true,
+                ..Default::default()
+            },
+            PopupAction::ToggleLauncher => {
+                self.toggle_overlay(ActiveOverlay::Launcher);
+                ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
+            PopupAction::ToggleDockAutoHide => {
+                self.dock_auto_hide = !self.dock_auto_hide;
+                self.ui_dirty = true;
+                ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
+            PopupAction::ToggleDarkMode => {
+                theme.mode = theme.mode.toggled();
+                self.sync_theme_and_size(theme, self.output_size);
+                ShellClickResult {
+                    consumed: true,
+                    theme_changed: true,
+                    ..Default::default()
+                }
+            }
+            PopupAction::EmptyTrash => {
+                let _ = empty_trash();
+                ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
+            PopupAction::LockScreen => {
+                self.toggle_overlay(ActiveOverlay::LockScreen);
+                ShellClickResult {
+                    consumed: true,
+                    lock_changed: Some(true),
+                    ..Default::default()
+                }
+            }
+            PopupAction::Sleep => ShellClickResult {
+                consumed: true,
+                power_action: Some(PowerAction::Sleep),
+                ..Default::default()
+            },
+            PopupAction::Restart => ShellClickResult {
+                consumed: true,
+                power_action: Some(PowerAction::Restart),
+                ..Default::default()
+            },
+            PopupAction::PowerOff => ShellClickResult {
+                consumed: true,
+                power_action: Some(PowerAction::PowerOff),
+                ..Default::default()
+            },
+            PopupAction::Logout => ShellClickResult {
+                consumed: true,
+                logout: true,
+                ..Default::default()
+            },
+            PopupAction::Noop => ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            },
+        }
+    }
+
+    pub fn handle_overlay_key(&mut self, sym: Keysym, ch: Option<char>) -> bool {
+        if self.open_menu.is_some() && sym == keysyms::KEY_Escape.into() {
+            self.open_menu = None;
+            self.ui_dirty = true;
+            return true;
+        }
+        match self.overlay {
+            ActiveOverlay::None => false,
+            ActiveOverlay::ControlCenter => {
+                if sym == keysyms::KEY_Escape.into() {
+                    if self.cc_subpanel != ControlCenterSubpanel::Main {
+                        self.cc_subpanel = ControlCenterSubpanel::Main;
+                    } else {
+                        self.overlay = ActiveOverlay::None;
+                    }
+                    self.ui_dirty = true;
+                    return true;
+                }
+                false
+            }
+            ActiveOverlay::NotificationCenter => {
+                if sym == keysyms::KEY_Escape.into() {
+                    self.overlay = ActiveOverlay::None;
+                    self.ui_dirty = true;
+                    return true;
+                }
+                false
+            }
+            ActiveOverlay::Launcher => {
+                if sym == keysyms::KEY_Escape.into() {
+                    if self.launchpad_folder_open.is_some() {
+                        self.launchpad_folder_open = None;
+                    } else {
+                        self.overlay = ActiveOverlay::None;
+                        self.model.launcher_query.clear();
+                    }
+                } else if sym == keysyms::KEY_Left.into() && self.launchpad_page > 0 {
+                    self.launchpad_page -= 1;
+                } else if sym == keysyms::KEY_Right.into() {
+                    let items = self.build_launchpad_items();
+                    let m = LaunchpadMetrics::compute(
+                        self.layout.launcher.size.w as f32,
+                        self.layout.launcher.size.h as f32,
+                    );
+                    let total_pages = items.len().div_ceil(m.per_page).max(1);
+                    if self.launchpad_page + 1 < total_pages {
+                        self.launchpad_page += 1;
+                    }
+                } else if sym == keysyms::KEY_BackSpace.into() {
+                    self.model.launcher_query.pop();
+                    self.launchpad_folder_open = None;
+                    self.launchpad_page = 0;
+                } else if let Some(c) = ch.filter(|c| !c.is_control()) {
+                    self.model.launcher_query.push(c);
+                    self.launchpad_folder_open = None;
+                    self.launchpad_page = 0;
+                }
+                self.ui_dirty = true;
+                true
+            }
+            ActiveOverlay::LockScreen => {
+                if sym == keysyms::KEY_Return.into() || sym == keysyms::KEY_KP_Enter.into() {
+                    if verify_user_password(&self.auth_model.username, &self.auth_model.password) {
+                        self.overlay = ActiveOverlay::None;
+                        self.auth_model.clear_sensitive();
+                    } else {
+                        self.auth_model.trigger_error_shake("Incorrect password");
+                    }
+                } else if sym == keysyms::KEY_BackSpace.into() {
+                    self.auth_model.password.pop();
+                    self.auth_model.error_message = None;
+                } else if let Some(c) = ch.filter(|c| !c.is_control()) {
+                    self.auth_model.password.push(c);
+                    self.auth_model.error_message = None;
+                }
+                self.ui_dirty = true;
+                true
+            }
+            ActiveOverlay::PolkitAuth => {
+                if sym == keysyms::KEY_Escape.into() {
+                    self.cancel_active_polkit();
+                } else if sym == keysyms::KEY_Return.into() || sym == keysyms::KEY_KP_Enter.into() {
+                    self.submit_active_polkit();
+                } else if sym == keysyms::KEY_BackSpace.into() {
+                    if let Some(p) = &mut self.polkit_prompt {
+                        if !p.submitting {
+                            p.password.pop();
+                            p.error = None;
+                        }
+                    }
+                    self.overlay_dirty = true;
+                } else if let Some(c) = ch.filter(|c| !c.is_control()) {
+                    if let Some(p) = &mut self.polkit_prompt {
+                        if !p.submitting {
+                            p.password.push(c);
+                            p.error = None;
+                        }
+                    }
+                    self.overlay_dirty = true;
+                }
+                true
+            }
+        }
+    }
+
+    fn refresh_ui_buffers(&mut self, theme: &RageTheme) {
+        if self.ui_dirty {
+            self.topbar_dirty = true;
+            self.dock_dirty = true;
+            self.popup_dirty = true;
+            self.overlay_dirty = true;
+            self.toasts_dirty = true;
+            self.ui_dirty = false;
+        }
+        if self.topbar_dirty {
+            let (tb_buf, tb_reg) = render_topbar_buffer(
+                &self.layout,
+                theme,
+                &mut self.fonts,
+                &self.model,
+                self.overlay,
+                self.open_menu.as_ref(),
+                self.user_avatar.as_ref(),
+                self.ui.pointer_x,
+                self.ui.pointer_y,
+            );
+            self.topbar_ui_buf = Some(tb_buf);
+            self.topbar_regions = Some(tb_reg);
+            self.topbar_dirty = false;
+        }
+
+        if self.dock_dirty {
+            let hovered_dock_idx = if self.overlay == ActiveOverlay::None && self.open_menu.is_none() {
+                self.dock_slot_at(theme, self.ui.pointer_x, self.ui.pointer_y)
+                    .map(|(idx, _)| idx)
+            } else {
+                None
+            };
+            let bounce_lifts = self.compute_bounce_lifts();
+            self.dock_ui_buf = Some(render_dock_buffer(
+                &self.layout,
+                theme,
+                &mut self.fonts,
+                &self.dock_slots,
+                self.dock_mag_ramp,
+                self.dock_mag_focus_x,
+                hovered_dock_idx,
+                &bounce_lifts,
+                self.dock_hide_offset,
+            ));
+            self.dock_dirty = false;
+        }
+
+        if self.popup_dirty {
+            self.popup_ui_buf = self.open_menu.as_ref().map(|menu| {
+                let rect_i = Rectangle::new(
+                    (menu.rect.x.round() as i32, menu.rect.y.round() as i32).into(),
+                    (menu.rect.w.round() as i32, menu.rect.h.round() as i32).into(),
+                );
+                let palette = theme.palette();
+                if let Some(el) = &mut self.popup_elem {
+                    el.resize(rect_i, None);
+                    el.update_uniforms(vec![
+                        Uniform::new("u_bg_color", palette.elevated_bg.to_array()),
+                        Uniform::new("u_border_color", palette.shell_border.to_array()),
+                        Uniform::new("u_radius", 12.0_f32),
+                        Uniform::new("u_border_width", theme.geometry.border_width),
+                    ]);
+                }
+                if let Some(sh) = &mut self.popup_shadow_elem {
+                    sh.resize(expand_rect(rect_i, 16, 4), None);
+                    sh.update_uniforms(vec![
+                        Uniform::new("u_radius", 12.0_f32),
+                        Uniform::new("u_spread", 16.0_f32),
+                        Uniform::new("u_opacity", 0.30_f32),
+                        Uniform::new("u_contact", 0.70_f32),
+                    ]);
+                }
+                render_popup_menu_buffer(menu, theme, &mut self.fonts, self.ui.pointer_x, self.ui.pointer_y)
+            });
+            self.popup_dirty = false;
+        }
+
+        if self.overlay_dirty {
+            let launchpad_items = self.build_launchpad_items();
+            self.overlay_ui_buf = render_overlay_buffer(
+                self.overlay,
+                &self.layout,
+                theme,
+                &mut self.fonts,
+                &self.model,
+                self.cc_subpanel,
+                &launchpad_items,
+                self.launchpad_page,
+                self.launchpad_folder_open,
+                &mut self.auth_model,
+                self.polkit_prompt.as_ref(),
+                &self.notif_history,
+                &self.ui,
+                Instant::now(),
+            );
+            self.overlay_dirty = false;
+        }
+
+        if self.toasts_dirty {
+            self.toast_bufs.clear();
+            let toast_x = (self.output_size.w as f32 - 344.0).max(12.0);
+            let toast_y0 = self.layout.topbar.size.h as f32 + 10.0;
+            for (idx, t) in self.toasts.iter().enumerate() {
+                let r = Rect::new(toast_x, toast_y0 + idx as f32 * 84.0, 330.0, 76.0);
+                let reg = ToastHitRegions::compute(r, !t.actions.is_empty());
+                let hov_act = reg.action_btn.is_some_and(|ab| ab.contains(self.ui.pointer_x, self.ui.pointer_y));
+                let hov_cls = reg.close_btn.contains(self.ui.pointer_x, self.ui.pointer_y);
+                let buf = render_notification_toast(
+                    &t.app_name,
+                    &t.summary,
+                    &t.body,
+                    &t.actions,
+                    hov_act,
+                    hov_cls,
+                    theme,
+                    &mut self.fonts,
+                );
+                self.toast_bufs.push((r, buf));
+            }
+            self.toasts_dirty = false;
+        }
+
+        if self.osd_dirty {
+            self.osd_buf = self.osd.as_ref().map(|osd| {
+                let ow = 224.0;
+                let oh = 54.0;
+                let ox = ((self.output_size.w as f32 - ow) * 0.5).max(12.0);
+                let oy = (self.layout.dock.loc.y as f32 - oh - 46.0).max(self.layout.topbar.size.h as f32 + 16.0);
+                let buf = render_osd_capsule(osd.icon, &osd.label, osd.value, theme, &mut self.fonts);
+                (Rect::new(ox, oy, ow, oh), buf)
+            });
+            self.osd_dirty = false;
+        }
+    }
+
+    fn make_frosted_panel(
+        &self,
+        id: Id,
+        area: Rectangle<i32, Logical>,
+        bg_color: [f32; 4],
+        border_color: [f32; 4],
+        radius: f32,
+        border_width: f32,
+        glass_params: [f32; 4],
+        tier: BackdropTier,
+        fallback: Option<&PixelShaderElement>,
+    ) -> Option<ShellRenderElement> {
+        if let (Some(backdrops), Some(shaders)) = (&self.blur_tex, &self.shaders) {
+            let tex = match tier {
+                BackdropTier::Crisp => &backdrops.crisp,
+                BackdropTier::Medium => &backdrops.medium,
+                BackdropTier::Deep => &backdrops.deep,
+            };
+            return Some(ShellRenderElement::Frosted(BlurredGlassElement {
+                id,
+                commit: self.blur_commit,
+                area,
+                output_size: self.output_size,
+                tex: tex.clone(),
+                program: shaders.frosted_panel.clone(),
+                bg_color,
+                border_color,
+                radius,
+                border_width,
+                glass_params,
+            }));
+        }
+        fallback.cloned().map(ShellRenderElement::Glass)
+    }
+
+    pub fn render_elements(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        theme: &RageTheme,
+    ) -> Vec<ShellRenderElement> {
+        self.tick_clock();
+        self.refresh_ui_buffers(theme);
+
+        let palette = theme.palette();
+        let is_dark = matches!(theme.mode, ThemeMode::Dark);
+        let no_border = [0.0_f32, 0.0, 0.0, 0.0];
+
+        // Calibrated RageOS Liquid Glass tints and optics per surface
+        let dock_tint = if matches!(theme.shell.dock_style, DockStyle::Floating) {
+            if is_dark { [0.13, 0.15, 0.18, 0.25] } else { [0.54, 0.60, 0.66, 0.19] }
+        } else if is_dark {
+            [0.15, 0.16, 0.18, 0.44]
+        } else {
+            [0.76, 0.79, 0.84, 0.34]
+        };
+        let dock_optics = if matches!(theme.shell.dock_style, DockStyle::Floating) {
+            [16.0_f32, 36.0, 1.38, 1.0]
+        } else {
+            [4.0_f32, 6.0, 1.25, 0.5]
+        };
+        let cc_tint = if is_dark { [0.15, 0.16, 0.19, 0.54] } else { [0.97, 0.98, 1.0, 0.50] };
+        let cc_optics = [14.0_f32, 22.0, 1.24, 0.95];
+        let popup_tint = if is_dark { [0.16, 0.17, 0.20, 0.60] } else { [0.97, 0.98, 1.0, 0.58] };
+        let popup_optics = [12.0_f32, 18.0, 1.22, 0.95];
+        let osd_tint = if is_dark { [0.12, 0.13, 0.16, 0.64] } else { [0.93, 0.94, 0.97, 0.58] };
+        let toast_tint = if is_dark { [0.16, 0.17, 0.20, 0.58] } else { [0.98, 0.98, 1.0, 0.56] };
+        let panel_optics = [14.0_f32, 20.0, 1.25, 0.95];
+        let topbar_tint = if is_dark { [0.14, 0.16, 0.19, 0.32] } else { [0.74, 0.78, 0.82, 0.22] };
+        let flat_blur_optics = [0.0_f32, 0.0, 1.15, 0.0];
+
+        let mut out = Vec::with_capacity(20);
+
+        if self.overlay == ActiveOverlay::LockScreen {
+            if let Some((rect, buf)) = &self.overlay_ui_buf {
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::from((rect.x as f64, rect.y as f64)),
+                    buf,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(ShellRenderElement::Ui(elem));
+                }
+            }
+            if let Some(el) = self.make_frosted_panel(
+                self.lock_id.clone(),
+                self.layout.fullscreen,
+                [0.08, 0.09, 0.12, 0.58],
+                no_border,
+                0.0,
+                0.0,
+                [0.0, 0.0, 1.10, 0.0],
+                BackdropTier::Deep,
+                self.lock_elem.as_ref(),
+            ) {
+                out.push(el);
+            }
+            return out;
+        }
+
+        // Floating Context / TopBar PopupMenu on very top
+        if let (Some(menu), Some(buf)) = (&self.open_menu, &self.popup_ui_buf) {
+            let menu_rect_i = Rectangle::new(
+                (menu.rect.x.round() as i32, menu.rect.y.round() as i32).into(),
+                (menu.rect.w.round() as i32, menu.rect.h.round() as i32).into(),
+            );
+            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                Point::from((menu_rect_i.loc.x as f64, menu_rect_i.loc.y as f64)),
+                buf,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                out.push(ShellRenderElement::Ui(elem));
+            }
+            if let Some(el) = self.make_frosted_panel(
+                self.popup_menu_id.clone(),
+                menu_rect_i,
+                popup_tint,
+                no_border,
+                12.0,
+                0.0,
+                popup_optics,
+                BackdropTier::Medium,
+                self.popup_elem.as_ref(),
+            ) {
+                out.push(el);
+            }
+            if let Some(sh) = &self.popup_shadow_elem {
+                out.push(ShellRenderElement::Glass(sh.clone()));
+            }
+        }
+
+        // Floating OSD Capsule (foreground over Liquid Glass + Drop Shadow)
+        if let Some((rect, buf)) = &self.osd_buf {
+            let osd_rect_i = Rectangle::new(
+                (rect.x.round() as i32, rect.y.round() as i32).into(),
+                (rect.w.round() as i32, rect.h.round() as i32).into(),
+            );
+            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                Point::from((rect.x as f64, rect.y as f64)),
+                buf,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                out.push(ShellRenderElement::Ui(elem));
+            }
+            if let Some(el) = self.make_frosted_panel(
+                self.osd_id.clone(),
+                osd_rect_i,
+                osd_tint,
+                no_border,
+                16.0,
+                0.0,
+                panel_optics,
+                BackdropTier::Medium,
+                None,
+            ) {
+                out.push(el);
+            }
+            if let Some(shaders) = &self.shaders {
+                out.push(ShellRenderElement::Glass(PixelShaderElement::new(
+                    shaders.drop_shadow.clone(),
+                    expand_rect(osd_rect_i, 14, 4),
+                    None,
+                    1.0,
+                    vec![
+                        Uniform::new("u_radius", 16.0_f32),
+                        Uniform::new("u_spread", 14.0_f32),
+                        Uniform::new("u_opacity", if is_dark { 0.36_f32 } else { 0.24_f32 }),
+                        Uniform::new("u_contact", 0.65_f32),
+                    ],
+                    Kind::Unspecified,
+                )));
+            }
+        }
+
+        // Floating Notification Toasts (foreground over Liquid Glass + Drop Shadow)
+        if self.overlay != ActiveOverlay::ControlCenter
+            && self.overlay != ActiveOverlay::NotificationCenter
+            && (self.overlay != ActiveOverlay::LockScreen || self.model.notif_lockscreen)
+        {
+            for (idx, (rect, buf)) in self.toast_bufs.iter().enumerate() {
+                let toast_rect_i = Rectangle::new(
+                    (rect.x.round() as i32, rect.y.round() as i32).into(),
+                    (rect.w.round() as i32, rect.h.round() as i32).into(),
+                );
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::from((rect.x as f64, rect.y as f64)),
+                    buf,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(ShellRenderElement::Ui(elem));
+                }
+                let toast_id = self.toast_ids.get(idx).cloned().unwrap_or_else(Id::new);
+                if let Some(el) = self.make_frosted_panel(
+                    toast_id,
+                    toast_rect_i,
+                    toast_tint,
+                    no_border,
+                    14.0,
+                    0.0,
+                    panel_optics,
+                    BackdropTier::Medium,
+                    None,
+                ) {
+                    out.push(el);
+                }
+                if let Some(shaders) = &self.shaders {
+                    out.push(ShellRenderElement::Glass(PixelShaderElement::new(
+                        shaders.drop_shadow.clone(),
+                        expand_rect(toast_rect_i, 14, 4),
+                        None,
+                        1.0,
+                        vec![
+                            Uniform::new("u_radius", 14.0_f32),
+                            Uniform::new("u_spread", 14.0_f32),
+                            Uniform::new("u_opacity", if is_dark { 0.34_f32 } else { 0.22_f32 }),
+                            Uniform::new("u_contact", 0.65_f32),
+                        ],
+                        Kind::Unspecified,
+                    )));
+                }
+            }
+        }
+
+        // TopBar UI + Adaptive Scrim / Frosted Backdrop (consistent even when overlays are open)
+        if let Some(buf) = &self.topbar_ui_buf {
+            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                Point::from((0.0, 0.0)),
+                buf,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                out.push(ShellRenderElement::Ui(elem));
+            }
+        }
+        if self.overlay == ActiveOverlay::None && self.topbar_scrim_buf.is_some() {
+            if let Some(scrim) = &self.topbar_scrim_buf {
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::from((0.0, 0.0)),
+                    scrim,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(ShellRenderElement::Ui(elem));
+                }
+            }
+        } else if self.overlay != ActiveOverlay::Launcher {
+            if let Some(el) = self.make_frosted_panel(
+                self.topbar_id.clone(),
+                self.layout.topbar,
+                topbar_tint,
+                palette.separator.to_array(),
+                0.0,
+                0.5,
+                flat_blur_optics,
+                BackdropTier::Crisp,
+                self.topbar_elem.as_ref(),
+            ) {
+                out.push(el);
+            }
+        }
+
+        // Dock UI (with headroom/overhang + dynamic expanding Liquid Glass pill + Drop Shadow)
+        if self.overlay != ActiveOverlay::Launcher {
+            let hide_y = self.dock_hide_offset.round() as i32;
+            if let Some(buf) = &self.dock_ui_buf {
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::from((
+                        (self.layout.dock.loc.x - DOCK_HORIZ_OVERHANG) as f64,
+                        (self.layout.dock.loc.y - DOCK_TOOLTIP_HEADROOM) as f64,
+                    )),
+                    buf,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(ShellRenderElement::Ui(elem));
+                }
+            }
+            let eff_dock = if matches!(theme.shell.dock_style, DockStyle::Floating) {
+                let mag_layout = compute_dock_mag_layout(
+                    &self.layout,
+                    theme,
+                    &self.dock_slots,
+                    self.dock_mag_ramp,
+                    self.dock_mag_focus_x,
+                    &[],
+                    self.dock_hide_offset,
+                );
+                let lx = mag_layout.left_expand.round() as i32;
+                let rx = mag_layout.right_expand.round() as i32;
+                let nx = (self.layout.dock.loc.x - lx).max(6);
+                let nw = (self.layout.dock.size.w + lx + rx).min((self.output_size.w - nx - 6).max(120));
+                Rectangle::new((nx, self.layout.dock.loc.y + hide_y).into(), (nw, self.layout.dock.size.h).into())
+            } else {
+                Rectangle::new(
+                    (self.layout.dock.loc.x, self.layout.dock.loc.y + hide_y).into(),
+                    self.layout.dock.size,
+                )
+            };
+            let dock_corner_r = if matches!(theme.shell.dock_style, DockStyle::Floating) {
+                ((self.layout.dock_radius * 0.76).min(eff_dock.size.h as f32 * 0.42)).max(6.0)
+            } else {
+                0.0
+            };
+            if let Some(el) = self.make_frosted_panel(
+                self.dock_id.clone(),
+                eff_dock,
+                dock_tint,
+                no_border,
+                dock_corner_r,
+                0.0,
+                dock_optics,
+                BackdropTier::Crisp,
+                self.dock_elem.as_ref(),
+            ) {
+                out.push(el);
+            }
+            if matches!(theme.shell.dock_style, DockStyle::Floating) && hide_y < 16 {
+                if let Some(sh) = &self.dock_shadow_elem {
+                    let mut sh_el = sh.clone();
+                    sh_el.resize(expand_rect(eff_dock, 16, 4), None);
+                    out.push(ShellRenderElement::Glass(sh_el));
+                }
+            }
+        }
+
+        // Overlay (Control Center or Launchpad + Folder Glass) UI + Liquid Glass + Drop Shadow
+        if let Some((rect, buf)) = &self.overlay_ui_buf {
+            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                Point::from((rect.x as f64, rect.y as f64)),
+                buf,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                out.push(ShellRenderElement::Ui(elem));
+            }
+        }
+        match self.overlay {
+            ActiveOverlay::None | ActiveOverlay::LockScreen => {}
+            ActiveOverlay::ControlCenter => {
+                if let Some(el) = self.make_frosted_panel(
+                    self.cc_id.clone(),
+                    self.layout.control_center,
+                    cc_tint,
+                    no_border,
+                    16.0_f32,
+                    0.0,
+                    cc_optics,
+                    BackdropTier::Medium,
+                    self.control_center_elem.as_ref(),
+                ) {
+                    out.push(el);
+                }
+                if let Some(sh) = &self.cc_shadow_elem {
+                    out.push(ShellRenderElement::Glass(sh.clone()));
+                }
+            }
+            ActiveOverlay::PolkitAuth => {
+                if let Some(el) = self.make_frosted_panel(
+                    self.polkit_id.clone(),
+                    self.layout.polkit_dialog,
+                    popup_tint,
+                    no_border,
+                    16.0_f32,
+                    0.0,
+                    panel_optics,
+                    BackdropTier::Medium,
+                    self.polkit_elem.as_ref(),
+                ) {
+                    out.push(el);
+                }
+                if let Some(sh) = &self.polkit_shadow_elem {
+                    out.push(ShellRenderElement::Glass(sh.clone()));
+                }
+            }
+            ActiveOverlay::NotificationCenter => {
+                if let Some(el) = self.make_frosted_panel(
+                    self.nc_id.clone(),
+                    self.layout.notification_center,
+                    cc_tint,
+                    no_border,
+                    16.0_f32,
+                    0.0,
+                    cc_optics,
+                    BackdropTier::Medium,
+                    self.nc_elem.as_ref(),
+                ) {
+                    out.push(el);
+                }
+                if let Some(sh) = &self.nc_shadow_elem {
+                    out.push(ShellRenderElement::Glass(sh.clone()));
+                }
+            }
+            ActiveOverlay::Launcher => {
+                if let Some(folder_idx) = self.launchpad_folder_open {
+                    let items = self.build_launchpad_items();
+                    if let Some(LaunchpadItem::Folder { entries, .. }) = items.get(folder_idx) {
+                        let lw = self.layout.launcher.size.w as f32;
+                        let lh = self.layout.launcher.size.h as f32;
+                        let m = LaunchpadMetrics::compute(lw, lh);
+                        let fcols = m.cols.min(4).max(2);
+                        let frows = entries.len().div_ceil(fcols).max(1);
+                        let fw = ((fcols as f32 * 112.0 + 48.0).min(lw - 48.0)).round() as i32;
+                        let fh = ((frows as f32 * 104.0 + 92.0).min(lh - 120.0)).round() as i32;
+                        let fx = ((lw - fw as f32) * 0.5).round() as i32;
+                        let fy = ((lh - fh as f32) * 0.5).round() as i32;
+                        let folder_rect = Rectangle::new((fx, fy).into(), (fw, fh).into());
+                        if let Some(el) = self.make_frosted_panel(
+                            self.folder_id.clone(),
+                            folder_rect,
+                            [0.95, 0.97, 1.0, 0.22],
+                            no_border,
+                            22.0,
+                            0.0,
+                            [16.0, 28.0, 1.32, 1.0],
+                            BackdropTier::Medium,
+                            None,
+                        ) {
+                            out.push(el);
+                        }
+                        if let Some(shaders) = &self.shaders {
+                            out.push(ShellRenderElement::Glass(PixelShaderElement::new(
+                                shaders.drop_shadow.clone(),
+                                expand_rect(folder_rect, 22, 6),
+                                None,
+                                1.0,
+                                vec![
+                                    Uniform::new("u_radius", 22.0_f32),
+                                    Uniform::new("u_spread", 22.0_f32),
+                                    Uniform::new("u_opacity", 0.38_f32),
+                                    Uniform::new("u_contact", 0.65_f32),
+                                ],
+                                Kind::Unspecified,
+                            )));
+                        }
+                    }
+                }
+                if let Some(el) = self.make_frosted_panel(
+                    self.launcher_id.clone(),
+                    self.layout.launcher,
+                    [0.06, 0.08, 0.12, 0.44],
+                    no_border,
+                    0.0,
+                    0.0,
+                    flat_blur_optics,
+                    BackdropTier::Deep,
+                    self.launcher_elem.as_ref(),
+                ) {
+                    out.push(el);
+                }
+            }
+        }
+
+        out
+    }
+
+    fn dock_slot_at(&self, theme: &RageTheme, px: f32, py: f32) -> Option<(usize, &DockSlot)> {
+        if self.dock_hide_offset >= 18.0 {
+            return None;
+        }
+        let bounce_lifts = self.compute_bounce_lifts();
+        let mag_layout = compute_dock_mag_layout(
+            &self.layout,
+            theme,
+            &self.dock_slots,
+            self.dock_mag_ramp,
+            self.dock_mag_focus_x,
+            &bounce_lifts,
+            self.dock_hide_offset,
+        );
+        self.dock_slots.iter().enumerate().find(|(idx, s)| {
+            if s.is_divider {
+                return false;
+            }
+            let (cx, top_y, size) = mag_layout.slots[*idx];
+            Rect::new(cx - size * 0.5, top_y, size, size + 16.0).contains(px, py)
+        })
+    }
+}
+
+fn dock_slot_key(slot: &DockSlot) -> Option<String> {
+    match &slot.action {
+        DockAction::ToggleLauncher => Some("launcher".into()),
+        DockAction::LaunchOrFocus { app_id, .. } => Some(app_id.clone()),
+        DockAction::OpenTrash => Some("trash".into()),
+        DockAction::Divider => None,
+    }
+}
+
+fn analyze_wallpaper_top_strip(img: &PremulImage, strip_h: i32) -> (bool, bool) {
+    let w = img.width.max(1);
+    let h = strip_h.clamp(1, img.height.max(1));
+    let mut lum_sum = 0.0_f64;
+    let mut lum_count = 0_u64;
+    let mut detail_sum = 0.0_f64;
+    let mut detail_count = 0_u64;
+
+    let luma_at = |x: i32, y: i32| -> f64 {
+        let idx = ((y * img.width + x) * 4) as usize;
+        let Some(px) = img.data.get(idx..idx + 4) else {
+            return 0.0;
+        };
+        0.2126 * px[2] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[0] as f64
+    };
+
+    for y in (0..h).step_by(2) {
+        for x in (0..w).step_by(4) {
+            let l = luma_at(x, y);
+            lum_sum += l;
+            lum_count += 1;
+            if x + 4 < w && y + 2 < h {
+                let d = (l - luma_at(x + 4, y)).abs() + (l - luma_at(x, y + 2)).abs();
+                detail_sum += d * 0.5;
+                detail_count += 1;
+            }
+        }
+    }
+
+    let avg_lum = if lum_count > 0 { lum_sum / lum_count as f64 } else { 0.0 };
+    let avg_detail = if detail_count > 0 {
+        detail_sum / detail_count as f64
+    } else {
+        0.0
+    };
+    let light_fg = avg_lum < 165.0 || avg_detail > 14.0;
+    let gradient = avg_detail > 8.0 || (avg_lum > 110.0 && avg_lum < 195.0);
+    (light_fg, gradient)
+}
+
+fn resolve_user_avatar_path() -> Option<String> {
+    if let Ok(home) = std::env::var("HOME") {
+        for name in [".face", ".face.icon"] {
+            let p = std::path::PathBuf::from(&home).join(name);
+            if p.exists() {
+                return Some(p.to_string_lossy().into_owned());
+            }
+        }
+    }
+    resolve_asset_path("avatars", "1.jpg").map(|p| p.to_string_lossy().into_owned())
+}
+
+fn load_user_avatar_image() -> Option<PremulImage> {
+    let path = resolve_user_avatar_path()?;
+    load_image_file(std::path::Path::new(&path), 64, 64, true)
+}
+
+fn expand_rect(rect: Rectangle<i32, Logical>, pad: i32, offset_y: i32) -> Rectangle<i32, Logical> {
+    Rectangle::new(
+        (rect.loc.x - pad, rect.loc.y - pad + offset_y).into(),
+        (rect.size.w + pad * 2, rect.size.h + pad * 2).into(),
+    )
+}
+
+pub fn spawn_app_command(exec: &str, wayland_socket: &str) {
+    let mut parts = exec.split_whitespace();
+    let Some(cmd) = parts.next() else {
+        return;
+    };
+    let args: Vec<&str> = parts.collect();
+    if let Err(err) = Command::new(cmd)
+        .args(args)
+        .env("WAYLAND_DISPLAY", wayland_socket)
+        .spawn()
+    {
+        tracing::warn!(%exec, ?err, "Failed to launch application from shell");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn computes_topbar_and_dynamic_floating_dock_geometry() {
+        let mut theme = RageTheme::default();
+        let layout = ShellLayout::compute(&theme, Size::from((1280, 800)), 6);
+        assert_eq!(layout.topbar.size.h, theme.shell.topbar_height);
+        assert_eq!(layout.dock.size.h, theme.shell.dock_height);
+        // 6 icons (54px) + 4 gaps (16px) + divider (24px) + 2*padding (32px) = 444px
+        assert_eq!(layout.dock.size.w, 444);
+        assert_eq!(layout.dock.loc.x, (1280 - 444) / 2);
+        assert_eq!(layout.dock_radius, theme.geometry.dock_radius);
+
+        theme.shell.dock_style = DockStyle::FullPanel;
+        let full = ShellLayout::compute(&theme, Size::from((1280, 800)), 6);
+        assert_eq!(full.dock.size.w, 1280);
+        assert_eq!(full.dock.loc.x, 0);
+        assert_eq!(full.dock_radius, 0.0);
+    }
+
+    #[test]
+    fn toggles_control_center_and_dark_mode_on_clicks() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+
+        // Click Control Center icon in TopBar -> opens Control Center
+        let top_reg = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
+        let top_click = shell.handle_pointer_press(
+            top_reg.cc_icon.x + top_reg.cc_icon.w * 0.5,
+            14.0,
+            false,
+            &mut theme,
+        );
+        assert!(top_click.consumed);
+        assert_eq!(shell.overlay, ActiveOverlay::ControlCenter);
+
+        // Click Dark Mode tile inside Control Center 2x3 grid
+        let reg = ControlCenterRegions::compute(&shell.layout);
+        let tile_x = shell.layout.control_center.loc.x as f32 + reg.dark_mode.x + 20.0;
+        let tile_y = shell.layout.control_center.loc.y as f32 + reg.dark_mode.y + 20.0;
+        let cc_click = shell.handle_pointer_press(tile_x, tile_y, false, &mut theme);
+        assert!(cc_click.consumed);
+        assert!(cc_click.theme_changed);
+        assert_eq!(theme.mode, ThemeMode::Dark);
+    }
+
+    #[test]
+    fn dock_magnification_raises_cosine_bell_around_cursor() {
+        let theme = RageTheme::default();
+        let shell = ShellState::new(&theme);
+        let first_x = shell.dock_slots[0].rect.x + 27.0 - shell.layout.dock.loc.x as f32;
+        let mags = dock_slot_magnification(
+            &shell.dock_slots,
+            shell.layout.dock.loc.x as f32,
+            54.0,
+            16.0,
+            1.0,
+            first_x,
+        );
+        assert!(mags[0].1 > 1.20);
+        assert!(mags[0].1 > mags[1].1);
+        assert!(mags[1].1 > mags[2].1);
+    }
+
+    #[test]
+    fn dock_divider_stays_centered_between_neighbors_during_magnification() {
+        let theme = RageTheme::default();
+        let shell = ShellState::new(&theme);
+        let div_idx = shell
+            .dock_slots
+            .iter()
+            .position(|s| s.is_divider)
+            .expect("dock should contain a divider");
+        assert!(div_idx > 1 && div_idx + 1 < shell.dock_slots.len());
+
+        let dock_x = shell.layout.dock.loc.x as f32;
+        let test_cases = [
+            (0usize, 0.0f32),
+            (0usize, 1.0f32),
+            (div_idx - 2, 1.0f32),
+            (div_idx - 1, 1.0f32),
+            (div_idx + 1, 1.0f32),
+        ];
+
+        for (focus_idx, ramp) in test_cases {
+            let slot = &shell.dock_slots[focus_idx];
+            let focus_x = (slot.rect.x - dock_x) + slot.rect.w * 0.5;
+            let layout = compute_dock_mag_layout(
+                &shell.layout,
+                &theme,
+                &shell.dock_slots,
+                ramp,
+                focus_x,
+                &[],
+                0.0,
+            );
+            let (prev_cx, _, prev_sz) = layout.slots[div_idx - 1];
+            let (div_cx, _, _) = layout.slots[div_idx];
+            let (next_cx, _, next_sz) = layout.slots[div_idx + 1];
+
+            let left_gap = div_cx - (prev_cx + prev_sz * 0.5);
+            let right_gap = (next_cx - next_sz * 0.5) - div_cx;
+            assert!(
+                left_gap > 4.0 && right_gap > 4.0,
+                "divider collapsed toward neighbor (focus={focus_idx}, ramp={ramp}): left_gap={left_gap}, right_gap={right_gap}"
+            );
+            assert!(
+                (left_gap - right_gap).abs() < 0.01,
+                "divider off-center (focus={focus_idx}, ramp={ramp}): left_gap={left_gap}, right_gap={right_gap}"
+            );
+        }
+    }
+
+    #[test]
+    fn polkit_prompt_handles_password_typing_submit_and_escape_cancel() {
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.open_polkit_prompt(
+            "ck-1".into(),
+            "anc".into(),
+            "org.freedesktop.policykit.exec".into(),
+            "Authentication is needed to run a privileged command".into(),
+        );
+        assert_eq!(shell.overlay, ActiveOverlay::PolkitAuth);
+
+        assert!(shell.handle_overlay_key(keysyms::KEY_a.into(), Some('s')));
+        assert!(shell.handle_overlay_key(keysyms::KEY_b.into(), Some('e')));
+        assert!(shell.handle_overlay_key(keysyms::KEY_c.into(), Some('c')));
+        assert!(shell.handle_overlay_key(keysyms::KEY_Return.into(), None));
+        assert_eq!(
+            shell.take_polkit_submit(),
+            Some(("ck-1".into(), "sec".into()))
+        );
+
+        // Wrong password clears entry and exposes retry error without closing dialog
+        assert!(!shell.complete_polkit_auth("ck-1", false));
+        assert_eq!(shell.overlay, ActiveOverlay::PolkitAuth);
+        let p = shell.polkit_prompt.as_ref().unwrap();
+        assert!(p.password.is_empty());
+        assert!(p.error.is_some());
+
+        // Escape cancels prompt cleanly
+        assert!(shell.handle_overlay_key(keysyms::KEY_Escape.into(), None));
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+        assert_eq!(shell.take_polkit_cancel(), Some("ck-1".into()));
+    }
+
+    #[test]
+    fn topbar_respects_visibility_flags_and_12h_clock() {
+        let mut theme = RageTheme::default();
+        theme.prefs.show_battery = false;
+        theme.prefs.show_wifi = false;
+        theme.prefs.show_search = false;
+        theme.prefs.clock_24h = false;
+
+        let shell = ShellState::new(&theme);
+        assert!(!shell.model.show_battery);
+        assert!(!shell.model.show_wifi);
+        assert!(!shell.model.show_search);
+        assert!(!shell.model.clock_24h);
+        assert!(
+            shell.model.clock_text.ends_with(" AM") || shell.model.clock_text.ends_with(" PM"),
+            "expected 12h clock suffix, got {}",
+            shell.model.clock_text
+        );
+
+        let mut fonts = FontCache::new();
+        let reg = crate::shell_ui::TopBarRegions::compute(&shell.layout, &mut fonts, &shell.model);
+        assert_eq!(reg.batt_icon.w, 0.0);
+        assert_eq!(reg.wifi_icon.w, 0.0);
+        assert_eq!(reg.search_icon.w, 0.0);
+        assert!(reg.cc_icon.w > 0.0);
+    }
+
+    #[test]
+    fn notification_history_dnd_and_center_actions() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+
+        // Under DND, notification still enters history for Notification Center without popping a toast
+        shell.model.dnd_enabled = true;
+        shell.push_notification(
+            11,
+            "rage-files".into(),
+            "Copy Complete".into(),
+            "3 files copied".into(),
+            vec!["open".into(), "Open".into()],
+        );
+        assert!(shell.toasts.is_empty());
+        assert_eq!(shell.notif_history.len(), 1);
+        assert_eq!(shell.model.notif_unread_count, 1);
+
+        // Normal notification shows a toast with clickable action button
+        shell.model.dnd_enabled = false;
+        shell.push_notification(
+            12,
+            "rage-updater".into(),
+            "Updates Ready".into(),
+            "4 packages available".into(),
+            vec!["view".into(), "View".into()],
+        );
+        assert_eq!(shell.toasts.len(), 1);
+        assert_eq!(shell.notif_history.len(), 2);
+
+        let toast_x = (shell.output_size.w as f32 - 344.0).max(12.0);
+        let toast_y = shell.layout.topbar.size.h as f32 + 10.0;
+        let toast_reg = ToastHitRegions::compute(Rect::new(toast_x, toast_y, 330.0, 76.0), true);
+        let ab = toast_reg.action_btn.expect("toast action hitbox");
+        let click = shell.handle_pointer_press(ab.x + 8.0, ab.y + 8.0, false, &mut theme);
+        assert!(click.consumed);
+        assert!(shell.toasts.is_empty());
+        assert_eq!(shell.take_notif_actions(), vec![(12, Some("view".into()))]);
+
+        // Open Notification Center via TopBar Clock and clear remaining history
+        let mut fonts = FontCache::new();
+        let tb = TopBarRegions::compute(&shell.layout, &mut fonts, &shell.model);
+        shell.handle_pointer_press(tb.clock_btn.x + 6.0, tb.clock_btn.y + 8.0, false, &mut theme);
+        assert_eq!(shell.overlay, ActiveOverlay::NotificationCenter);
+
+        let nc = NotificationCenterRegions::compute(&shell.layout, shell.model.dnd_enabled, &shell.notif_history);
+        let cx = shell.layout.notification_center.loc.x as f32 + nc.clear_btn.x + 6.0;
+        let cy = shell.layout.notification_center.loc.y as f32 + nc.clear_btn.y + 6.0;
+        shell.handle_pointer_press(cx, cy, false, &mut theme);
+        assert!(shell.notif_history.is_empty());
+        assert_eq!(shell.take_notif_actions(), vec![(11, None)]);
+    }
+}
+
+/// Parses FreeDesktop `[key, label, ...]` action pairs, filtering blank labels.
+fn parse_notification_actions(raw: &[String]) -> Vec<(String, String)> {
+    raw.chunks_exact(2)
+        .filter_map(|pair| {
+            let key = pair[0].trim();
+            let label = pair[1].trim();
+            if key.is_empty() || label.is_empty() {
+                None
+            } else {
+                Some((key.to_string(), label.to_string()))
+            }
+        })
+        .collect()
+}
+
+/// Synchronizes shell model preferences and refreshes clock formatting when 24h mode changes.
+fn apply_theme_prefs_to_model(model: &mut ShellModel, theme: &RageTheme) {
+    let clock_changed = model.clock_24h != theme.prefs.clock_24h;
+    model.show_battery = theme.prefs.show_battery;
+    model.show_wifi = theme.prefs.show_wifi;
+    model.show_search = theme.prefs.show_search;
+    model.clock_24h = theme.prefs.clock_24h;
+    model.dnd_enabled = theme.prefs.dnd_enabled;
+    model.notif_banners = theme.prefs.notif_banners;
+    model.notif_lockscreen = theme.prefs.notif_lockscreen;
+    model.night_color = theme.prefs.night_color;
+    if clock_changed {
+        model.clock_text = current_clock_label_fmt(model.clock_24h);
+    }
+}

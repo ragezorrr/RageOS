@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  test:
+    name: Build & Test Workspace (Arch Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build and run workspace tests in Arch Linux container
+        run: |
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              pacman -Syu --noconfirm --needed \
+                rust pkgconf libdrm mesa libinput seatd systemd-libs \
+                libxkbcommon glib2 wayland noto-fonts
+              CARGO_TARGET_DIR=/tmp/target cargo test --workspace --locked
+            '

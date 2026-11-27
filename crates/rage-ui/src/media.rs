@@ -1,0 +1,403 @@
+//! Pure-Rust SVG (`resvg` / `usvg`) and raster image (`image`) decoder + XDG icon theme lookup.
+
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
+};
+
+use image::imageops::FilterType;
+use rage_theme::Color;
+use resvg::{tiny_skia, usvg};
+
+/// Premultiplied ARGB8888 (`[B, G, R, A]`) rasterized image buffer.
+#[derive(Debug, Clone)]
+pub struct PremulImage {
+    pub width: i32,
+    pub height: i32,
+    pub data: Vec<u8>,
+}
+
+/// Converts a `tiny_skia::Pixmap` (premultiplied RGBA) to premultiplied ARGB8888 (`[B, G, R, A]`).
+fn pixmap_to_premul_bgra(pixmap: &tiny_skia::Pixmap) -> PremulImage {
+    let src = pixmap.data();
+    let mut data = Vec::with_capacity(src.len());
+    for px in src.chunks_exact(4) {
+        data.push(px[2]); // B
+        data.push(px[1]); // G
+        data.push(px[0]); // R
+        data.push(px[3]); // A
+    }
+    PremulImage {
+        width: pixmap.width() as i32,
+        height: pixmap.height() as i32,
+        data,
+    }
+}
+
+/// Rasterizes raw SVG bytes in pure Rust using `usvg` + `resvg`,
+/// optionally overriding `.ColorScheme-Text` and `currentColor` for symbolic theme recoloring.
+pub fn render_svg_bytes(
+    svg_bytes: &[u8],
+    width: i32,
+    height: i32,
+    tint_color: Option<Color>,
+) -> Option<PremulImage> {
+    if svg_bytes.is_empty() || width <= 0 || height <= 0 {
+        return None;
+    }
+
+    let style_sheet = tint_color.map(|c| {
+        let hex = format!(
+            "#{:02x}{:02x}{:02x}",
+            (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        );
+        format!(".ColorScheme-Text {{ color: {hex} !important; }} svg {{ color: {hex} !important; }}")
+    });
+
+    let opt = usvg::Options {
+        style_sheet,
+        ..Default::default()
+    };
+
+    let tree = usvg::Tree::from_data(svg_bytes, &opt).ok()?;
+    let svg_sz = tree.size();
+    let sx = width as f32 / svg_sz.width().max(1.0);
+    let sy = height as f32 / svg_sz.height().max(1.0);
+
+    let mut pixmap = tiny_skia::Pixmap::new(width as u32, height as u32)?;
+    let transform = tiny_skia::Transform::from_scale(sx, sy);
+    resvg::render(&tree, transform, &mut pixmap.as_mut());
+
+    let mut out = pixmap_to_premul_bgra(&pixmap);
+    // Fallback for SVGs using hardcoded dark #363636 fills without CSS classes:
+    // if requested symbolic tint is bright, recolor monochrome strokes cleanly.
+    if let Some(tint) = tint_color {
+        recolor_monochrome_if_unclassed(svg_bytes, &mut out.data, tint);
+    }
+    Some(out)
+}
+
+fn recolor_monochrome_if_unclassed(svg_bytes: &[u8], bgra: &mut [u8], tint: Color) {
+    let text = String::from_utf8_lossy(svg_bytes);
+    if text.contains("currentColor") {
+        return;
+    }
+    let tr = tint.r.clamp(0.0, 1.0);
+    let tg = tint.g.clamp(0.0, 1.0);
+    let tb = tint.b.clamp(0.0, 1.0);
+    for px in bgra.chunks_exact_mut(4) {
+        let a = px[3];
+        if a == 0 {
+            continue;
+        }
+        let af = a as f32 / 255.0;
+        px[0] = (tb * af * 255.0).round() as u8;
+        px[1] = (tg * af * 255.0).round() as u8;
+        px[2] = (tr * af * 255.0).round() as u8;
+    }
+}
+
+/// Loads any image file (JPEG/PNG/WebP/SVG) into premultiplied ARGB8888 pixels in pure Rust.
+pub fn load_image_file(
+    path: &Path,
+    target_w: i32,
+    target_h: i32,
+    cover: bool,
+) -> Option<PremulImage> {
+    if !path.exists() {
+        return None;
+    }
+    if path.extension().and_then(|e| e.to_str()) == Some("svg") && target_w > 0 && target_h > 0 {
+        if let Ok(bytes) = fs::read(path) {
+            return render_svg_bytes(&bytes, target_w, target_h, None);
+        }
+    }
+
+    let dyn_img = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+
+    let src_w = dyn_img.width() as i32;
+    let src_h = dyn_img.height() as i32;
+    if src_w <= 0 || src_h <= 0 {
+        return None;
+    }
+
+    let rgba = if target_w > 0 && target_h > 0 && (src_w != target_w || src_h != target_h) {
+        let sx = target_w as f32 / src_w as f32;
+        let sy = target_h as f32 / src_h as f32;
+        let scale = if cover { sx.max(sy) } else { sx.min(sy) };
+        let mut sw = (src_w as f32 * scale).round().max(1.0) as u32;
+        let mut sh = (src_h as f32 * scale).round().max(1.0) as u32;
+        if cover {
+            sw = sw.max(target_w as u32);
+            sh = sh.max(target_h as u32);
+        }
+        let mut resized = image::imageops::resize(&dyn_img.to_rgba8(), sw, sh, FilterType::Triangle);
+        if cover {
+            let cw = (target_w as u32).min(sw);
+            let ch = (target_h as u32).min(sh);
+            let ox = (sw - cw) / 2;
+            let oy = (sh - ch) / 2;
+            image::imageops::crop(&mut resized, ox, oy, cw, ch).to_image()
+        } else {
+            resized
+        }
+    } else {
+        dyn_img.to_rgba8()
+    };
+
+    let w = rgba.width() as i32;
+    let h = rgba.height() as i32;
+    let raw = rgba.into_raw();
+    let mut data = Vec::with_capacity(raw.len());
+    for px in raw.chunks_exact(4) {
+        let a = px[3];
+        if a == 255 {
+            data.push(px[2]);
+            data.push(px[1]);
+            data.push(px[0]);
+            data.push(255);
+        } else {
+            let af = a as f32 / 255.0;
+            data.push((px[2] as f32 * af).round() as u8);
+            data.push((px[1] as f32 * af).round() as u8);
+            data.push((px[0] as f32 * af).round() as u8);
+            data.push(a);
+        }
+    }
+
+    Some(PremulImage {
+        width: w,
+        height: h,
+        data,
+    })
+}
+
+/// Resolves asset files (wallpapers, avatars, icon themes) across local dev workspace and `/usr/share`.
+pub fn resolve_asset_path(kind_dir: &str, name: &str) -> Option<PathBuf> {
+    let direct = Path::new(name);
+    if direct.is_absolute() && direct.exists() {
+        return Some(direct.to_path_buf());
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.join("assets").join(kind_dir));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            roots.push(p.join("assets").join(kind_dir));
+            roots.push(p.join("../share/rageos").join(kind_dir));
+            roots.push(p.join("../../assets").join(kind_dir));
+            roots.push(p.join("../../../assets").join(kind_dir));
+        }
+    }
+    roots.push(PathBuf::from(format!("/usr/share/rageos/{kind_dir}")));
+    roots.push(PathBuf::from("/usr/share/backgrounds/rageos"));
+
+    for root in roots {
+        let candidate = root.join(name);
+        if candidate.exists() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn icon_search_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        roots.push(PathBuf::from(&home).join(".local/share/icons/RageOS"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        roots.push(cwd.join("assets/icons"));
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(p) = exe.parent() {
+            roots.push(p.join("../../assets/icons"));
+            roots.push(p.join("../../../assets/icons"));
+        }
+    }
+    roots.push(PathBuf::from("/usr/share/icons/RageOS"));
+    roots.push(PathBuf::from("/usr/share/icons/hicolor"));
+    roots.push(PathBuf::from("/usr/share/icons/Adwaita"));
+    roots.push(PathBuf::from("/usr/share/pixmaps"));
+    roots
+}
+
+#[derive(Hash, PartialEq, Eq)]
+struct IconCacheKey {
+    name: String,
+    px: i32,
+    tint_rgb: Option<[u8; 3]>,
+}
+
+static ICON_CACHE: OnceLock<Mutex<HashMap<IconCacheKey, Option<PremulImage>>>> = OnceLock::new();
+
+fn find_icon_file(name: &str) -> Option<PathBuf> {
+    let clean = name.trim().trim_end_matches(".svg").trim_end_matches(".png");
+    if clean.is_empty() || clean.contains("..") || clean.contains('/') || clean.contains('\\') {
+        return None;
+    }
+    let svg_subdirs = [
+        "apps/scalable",
+        "scalable/apps",
+        "places/scalable",
+        "devices/scalable",
+        "actions/22",
+        "actions/24",
+        "actions/16",
+        "actions/symbolic",
+        "status/22",
+        "status/24",
+        "status/symbolic",
+        "places/22",
+        "places/24",
+        "places/symbolic",
+        "mimetypes/scalable",
+    ];
+    let png_subdirs = [
+        "128x128/apps",
+        "64x64/apps",
+        "48x48/apps",
+        "256x256/apps",
+    ];
+    for root in icon_search_roots() {
+        for sub in svg_subdirs {
+            let p = root.join(sub).join(format!("{clean}.svg"));
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        let direct_svg = root.join(format!("{clean}.svg"));
+        if direct_svg.exists() {
+            return Some(direct_svg);
+        }
+    }
+    for root in icon_search_roots() {
+        for sub in png_subdirs {
+            let p = root.join(sub).join(format!("{clean}.png"));
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        let direct_png = root.join(format!("{clean}.png"));
+        if direct_png.exists() {
+            return Some(direct_png);
+        }
+    }
+    None
+}
+
+/// Looks up and caches a rasterized XDG SVG icon at `size_px x size_px`.
+pub fn load_cached_icon(
+    icon_names: &[&str],
+    size_px: i32,
+    tint_color: Option<Color>,
+) -> Option<PremulImage> {
+    let px = size_px.max(8);
+    let tint_rgb = tint_color.map(|c| {
+        [
+            (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+            (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+        ]
+    });
+
+    let cache = ICON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_name = icon_names.join("|");
+    let key = IconCacheKey {
+        name: cache_name,
+        px,
+        tint_rgb,
+    };
+
+    if let Ok(guard) = cache.lock() {
+        if let Some(hit) = guard.get(&key) {
+            return hit.clone();
+        }
+    }
+
+    let mut rendered = None;
+    for candidate in icon_names {
+        if let Some(path) = find_icon_file(candidate) {
+            if path.extension().and_then(|e| e.to_str()) == Some("svg") {
+                if let Ok(bytes) = fs::read(&path) {
+                    if let Some(img) = render_svg_bytes(&bytes, px, px, tint_color) {
+                        rendered = Some(img);
+                        break;
+                    }
+                }
+            } else if let Some(img) = load_image_file(&path, px, px, false) {
+                rendered = Some(img);
+                break;
+            }
+        }
+    }
+
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(key, rendered.clone());
+    }
+    rendered
+}
+
+/// Saves raw RGBA8888 pixels to a PNG file in pure Rust (optionally flipping rows vertically for GL FBOs).
+pub fn save_rgba_png(
+    path: &Path,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    flip_y: bool,
+) -> Result<(), String> {
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return Err("invalid RGBA buffer dimensions".into());
+    }
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut out = vec![0u8; expected];
+    let row_bytes = (width as usize) * 4;
+    if flip_y {
+        for y in 0..(height as usize) {
+            let src_row = (height as usize - 1 - y) * row_bytes;
+            let dst_row = y * row_bytes;
+            out[dst_row..dst_row + row_bytes].copy_from_slice(&rgba[src_row..src_row + row_bytes]);
+        }
+    } else {
+        out.copy_from_slice(&rgba[..expected]);
+    }
+    let img = image::RgbaImage::from_raw(width, height, out)
+        .ok_or_else(|| "failed to construct RgbaImage".to_string())?;
+    img.save(path).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_symbolic_svg_with_css_colorscheme_tint() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+            <style>.ColorScheme-Text { color: #363636; }</style>
+            <rect width="16" height="16" fill="currentColor" class="ColorScheme-Text"/>
+        </svg>"#;
+        let blue = Color::from_rgb_hex(0x3385FF);
+        let img = render_svg_bytes(svg, 16, 16, Some(blue)).expect("render svg");
+        assert_eq!(img.width, 16);
+        assert_eq!(img.height, 16);
+        let idx = (8 * 16 + 8) * 4;
+        assert_eq!(img.data[idx], 255);
+        assert_eq!(img.data[idx + 1], 133);
+        assert_eq!(img.data[idx + 2], 51);
+        assert_eq!(img.data[idx + 3], 255);
+    }
+}

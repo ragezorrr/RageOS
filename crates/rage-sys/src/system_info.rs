@@ -1,0 +1,484 @@
+//! Hardware, OS metadata, memory/CPU telemetry, and sysfs backlight control.
+
+use std::{
+    fs, io,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryInfo {
+    pub total_kb: u64,
+    pub available_kb: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OsInfo {
+    pub pretty_name: String,
+    pub kernel_release: String,
+    pub cpu_model: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct BacklightDevice {
+    pub name: String,
+    pub path: PathBuf,
+    pub current: u32,
+    pub max: u32,
+}
+
+impl BacklightDevice {
+    pub fn ratio(&self) -> f32 {
+        if self.max == 0 {
+            1.0
+        } else {
+            (self.current as f32 / self.max as f32).clamp(0.0, 1.0)
+        }
+    }
+}
+
+pub fn parse_meminfo(content: &str) -> MemoryInfo {
+    let mut total_kb = 0;
+    let mut available_kb = 0;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("MemTotal:") {
+            total_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        } else if let Some(rest) = line.strip_prefix("MemAvailable:") {
+            available_kb = rest
+                .split_whitespace()
+                .next()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+        }
+    }
+    MemoryInfo {
+        total_kb,
+        available_kb,
+    }
+}
+
+pub fn read_memory_info() -> io::Result<MemoryInfo> {
+    let content = fs::read_to_string("/proc/meminfo")?;
+    Ok(parse_meminfo(&content))
+}
+
+pub fn read_os_info() -> OsInfo {
+    let os_release = fs::read_to_string("/etc/os-release").unwrap_or_default();
+    let pretty_name = os_release
+        .lines()
+        .find_map(|l| l.strip_prefix("PRETTY_NAME="))
+        .map(|s| s.trim_matches('"').to_string())
+        .unwrap_or_else(|| "RageOS (Arch Linux)".to_string());
+
+    let kernel_release = fs::read_to_string("/proc/sys/kernel/osrelease")
+        .map(|s| s.trim().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+
+    let cpuinfo = fs::read_to_string("/proc/cpuinfo").unwrap_or_default();
+    let cpu_model = cpuinfo
+        .lines()
+        .find_map(|l| l.split_once(':').filter(|(k, _)| k.trim() == "model name"))
+        .map(|(_, v)| v.trim().to_string())
+        .unwrap_or_else(|| "Unknown CPU".to_string());
+
+    OsInfo {
+        pretty_name,
+        kernel_release,
+        cpu_model,
+    }
+}
+
+pub fn list_backlights() -> Vec<BacklightDevice> {
+    let dir = Path::new("/sys/class/backlight");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut devices = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().to_string();
+        let current = fs::read_to_string(path.join("brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        let max = fs::read_to_string(path.join("max_brightness"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        devices.push(BacklightDevice {
+            name,
+            path,
+            current,
+            max,
+        });
+    }
+    devices
+}
+
+pub fn set_backlight_ratio(dev: &BacklightDevice, ratio: f32) -> io::Result<()> {
+    let val = ((dev.max as f32) * ratio.clamp(0.05, 1.0)).round() as u32;
+    if fs::write(dev.path.join("brightness"), val.to_string()).is_ok() {
+        return Ok(());
+    }
+    // Unprivileged fallback via systemd-logind (`org.freedesktop.login1.Session.SetBrightness`),
+    // which works for normal desktop users on Arch Linux without root/udev tweaks.
+    let name = dev.name.clone();
+    let ok = futures_lite::future::block_on(async move {
+        let conn = zbus::Connection::system().await.ok()?;
+        let res = conn
+            .call_method(
+                Some("org.freedesktop.login1"),
+                "/org/freedesktop/login1/session/auto",
+                Some("org.freedesktop.login1.Session"),
+                "SetBrightness",
+                &("backlight", name.as_str(), val),
+            )
+            .await;
+        Some(res.is_ok())
+    })
+    .unwrap_or(false);
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "Failed to set backlight via sysfs and logind",
+        ))
+    }
+}
+
+/// Formats `(date_str, time_str)` e.g. `("Thu Nov 26", "11:32")` from broken-down local time fields.
+pub fn format_clock_parts(wday: i32, mon: i32, mday: i32, hour: i32, min: i32) -> (String, String) {
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let d_str = DAYS.get(wday.rem_euclid(7) as usize).copied().unwrap_or("Mon");
+    let m_str = MONTHS.get(mon.rem_euclid(12) as usize).copied().unwrap_or("Jan");
+    (
+        format!("{d_str} {m_str} {mday}"),
+        format!("{hour:02}:{min:02}"),
+    )
+}
+
+/// Returns current local `(date_str, time_str)` e.g. `("Thu Nov 26", "11:32")`.
+pub fn current_date_and_time() -> (String, String) {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if res.is_null() {
+        return ("Thu Jan 1".to_string(), "12:00".to_string());
+    }
+    format_clock_parts(tm.tm_wday, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min)
+}
+
+/// Returns TopBar clock string matching `"ddd MMM d  HH:mm"` (or 12-hour with AM/PM when `hour24 == false`).
+pub fn current_clock_label_fmt(hour24: bool) -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as libc::time_t)
+        .unwrap_or(0);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let res = unsafe { libc::localtime_r(&secs, &mut tm) };
+    if res.is_null() {
+        return if hour24 {
+            "Thu Jan 1  12:00".to_string()
+        } else {
+            "Thu Jan 1  12:00 PM".to_string()
+        };
+    }
+    let (d, t) = format_clock_parts(tm.tm_wday, tm.tm_mon, tm.tm_mday, tm.tm_hour, tm.tm_min);
+    if hour24 {
+        format!("{d}  {t}")
+    } else {
+        let suffix = if tm.tm_hour >= 12 { "PM" } else { "AM" };
+        let h12 = match tm.tm_hour % 12 {
+            0 => 12,
+            other => other,
+        };
+        format!("{d}  {h12}:{:02} {suffix}", tm.tm_min)
+    }
+}
+
+/// Returns TopBar clock string matching `"ddd MMM d  HH:mm"`.
+pub fn current_clock_label() -> String {
+    current_clock_label_fmt(true)
+}
+
+/// Reads primary battery capacity percentage (`0..=100`) and charging/AC-connected status from `/sys/class/power_supply`.
+pub fn read_battery_status() -> (u8, bool) {
+    let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
+        return (100, false);
+    };
+    let mut mains_online = false;
+    let mut primary: Option<(u8, bool)> = None;
+    let mut fallback: Option<(u8, bool)> = None;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let kind = fs::read_to_string(p.join("type")).unwrap_or_default();
+        let kind = kind.trim();
+        if kind == "Mains" {
+            if fs::read_to_string(p.join("online")).unwrap_or_default().trim() == "1" {
+                mains_online = true;
+            }
+            continue;
+        }
+        if kind != "Battery" {
+            continue;
+        }
+        let pct = fs::read_to_string(p.join("capacity"))
+            .ok()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(100)
+            .min(100);
+        let status = fs::read_to_string(p.join("status")).unwrap_or_default();
+        let charging = matches!(status.trim(), "Charging" | "Full");
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("BAT") {
+            primary = Some((pct, charging));
+        } else if fallback.is_none() {
+            fallback = Some((pct, charging));
+        }
+    }
+    let (pct, batt_charging) = primary.or(fallback).unwrap_or((100, false));
+    (pct, batt_charging || mains_online)
+}
+
+/// Resolves current logged-in desktop username.
+pub fn current_username() -> String {
+    if let Ok(u) = std::env::var("USER") {
+        if !u.trim().is_empty() {
+            return u;
+        }
+    }
+    if let Ok(u) = std::env::var("LOGNAME") {
+        if !u.trim().is_empty() {
+            return u;
+        }
+    }
+    "user".to_string()
+}
+
+/// Parses regular human login users (`uid >= 1000`, valid interactive shell) from `/etc/passwd`.
+pub fn parse_passwd_users(content: &str) -> Vec<String> {
+    let mut users = Vec::new();
+    for line in content.lines() {
+        let cols: Vec<&str> = line.split(':').collect();
+        if cols.len() < 7 {
+            continue;
+        }
+        let Ok(uid) = cols[2].parse::<u32>() else {
+            continue;
+        };
+        let shell = cols[6].trim();
+        if (1000..65000).contains(&uid)
+            && !shell.ends_with("nologin")
+            && !shell.ends_with("false")
+        {
+            users.push(cols[0].to_string());
+        }
+    }
+    users
+}
+
+pub fn list_local_users() -> Vec<String> {
+    if let Ok(raw) = fs::read_to_string("/etc/passwd") {
+        let parsed = parse_passwd_users(&raw);
+        if !parsed.is_empty() {
+            return parsed;
+        }
+    }
+    vec![current_username()]
+}
+
+pub fn is_live_session() -> bool {
+    Path::new("/run/archiso").exists()
+        || Path::new("/run/live/medium").exists()
+        || std::env::var_os("RAGE_ALLOW_EMPTY_LOCK").is_some()
+}
+
+/// Verifies a local user password using Linux PAM helper `/sbin/unix_chkpwd`.
+pub fn verify_user_password(username: &str, password: &str) -> bool {
+    if is_live_session() && password.is_empty() {
+        return true;
+    }
+    if username.trim().is_empty() {
+        return false;
+    }
+    let chkpwd = if Path::new("/sbin/unix_chkpwd").exists() {
+        "/sbin/unix_chkpwd"
+    } else if Path::new("/usr/sbin/unix_chkpwd").exists() {
+        "/usr/sbin/unix_chkpwd"
+    } else {
+        return false;
+    };
+    let Ok(mut child) = Command::new(chkpwd)
+        .arg(username)
+        .arg("nullok")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return false;
+    };
+    if let Some(mut stdin) = child.stdin.take() {
+        let _ = stdin.write_all(password.as_bytes());
+        let _ = stdin.write_all(&[0u8]);
+    }
+    child.wait().is_ok_and(|st| st.success())
+}
+
+#[derive(Debug, Clone)]
+pub struct DiskMountInfo {
+    pub mount: String,
+    pub used_gb: f32,
+    pub total_gb: f32,
+}
+
+/// Samples used/total GiB for key mounted filesystems using `libc::statvfs`.
+pub fn sample_disk_mounts() -> Vec<DiskMountInfo> {
+    let mut disks = Vec::new();
+    for mount in ["/", "/home", "/boot"] {
+        let Ok(c_path) = std::ffi::CString::new(mount) else {
+            continue;
+        };
+        let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut st) };
+        if rc == 0 && st.f_blocks > 0 {
+            let total_b = st.f_blocks as f64 * st.f_frsize as f64;
+            let avail_b = st.f_bavail as f64 * st.f_frsize as f64;
+            disks.push(DiskMountInfo {
+                mount: mount.into(),
+                used_gb: ((total_b - avail_b) / 1_073_741_824.0).max(0.0) as f32,
+                total_gb: (total_b / 1_073_741_824.0) as f32,
+            });
+        }
+    }
+    disks
+}
+
+/// Returns the current local `(year, month, day, hour, minute, second)` via `localtime_r`.
+pub fn current_local_ymd_hms() -> (i32, u32, u32, u32, u32, u32) {
+    let mut now: libc::time_t = 0;
+    unsafe {
+        libc::time(&mut now);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&now, &mut tm).is_null() {
+            return (
+                tm.tm_year + 1900,
+                (tm.tm_mon + 1).clamp(1, 12) as u32,
+                tm.tm_mday.clamp(1, 31) as u32,
+                tm.tm_hour.clamp(0, 23) as u32,
+                tm.tm_min.clamp(0, 59) as u32,
+                tm.tm_sec.clamp(0, 59) as u32,
+            );
+        }
+    }
+    (2026, 11, 26, 12, 0, 0)
+}
+
+/// Sends SIGTERM to a local process by PID.
+pub fn terminate_process(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) == 0 }
+}
+
+/// Physical block device discovered in `/sys/block`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockDeviceInfo {
+    pub name: String,
+    pub model: String,
+    pub size_gb: f64,
+    pub is_ssd: bool,
+}
+
+/// Scans `/sys/block` for installable physical disks (excluding loop/ram/zram).
+pub fn scan_block_devices() -> Vec<BlockDeviceInfo> {
+    let mut out = Vec::new();
+    let Ok(entries) = fs::read_dir("/sys/block") else {
+        return out;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with("loop") || name.starts_with("ram") || name.starts_with("zram") {
+            continue;
+        }
+        let base = entry.path();
+        let sectors: u64 = fs::read_to_string(base.join("size"))
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0);
+        if sectors == 0 {
+            continue;
+        }
+        let size_gb = (sectors as f64 * 512.0) / 1_073_741_824.0;
+        let model = fs::read_to_string(base.join("device/model"))
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("/dev/{name}"));
+        let rotational = fs::read_to_string(base.join("queue/rotational"))
+            .ok()
+            .map(|s| s.trim() == "1")
+            .unwrap_or(false);
+        out.push(BlockDeviceInfo {
+            name,
+            model,
+            size_gb,
+            is_ssd: !rotational,
+        });
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+/// Requests an OS reboot via logind D-Bus, falling back to `systemctl reboot`.
+pub fn trigger_system_reboot() {
+    std::thread::spawn(|| {
+        let ok = futures_lite::future::block_on(async {
+            let conn = crate::dbus_clients::system_bus().await.ok()?;
+            let proxy = crate::dbus_clients::LogindManagerProxy::new(&conn).await.ok()?;
+            proxy.reboot(true).await.ok()?;
+            Some(())
+        })
+        .is_some();
+        if !ok {
+            let _ = Command::new("systemctl").arg("reboot").status();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proc_meminfo() {
+        let sample = "MemTotal:       16384000 kB\nMemFree:         2048000 kB\nMemAvailable:    8192000 kB\n";
+        let info = parse_meminfo(sample);
+        assert_eq!(info.total_kb, 16_384_000);
+        assert_eq!(info.available_kb, 8_192_000);
+    }
+
+    #[test]
+    fn formats_clock_and_parses_passwd_users() {
+        assert_eq!(
+            format_clock_parts(4, 10, 26, 9, 5),
+            ("Thu Nov 26".to_string(), "09:05".to_string())
+        );
+        let passwd = "root:x:0:0::/root:/bin/bash\nanc:x:1000:1000::/home/anc:/bin/zsh\nnobody:x:65534:65534::/:/usr/bin/nologin\n";
+        assert_eq!(parse_passwd_users(passwd), vec!["anc".to_string()]);
+    }
+}

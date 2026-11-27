@@ -1,0 +1,106 @@
+name: Publish Arch Repository
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      pkgver:
+        description: 'Optional PKGBUILD pkgver override (defaults to PKGBUILD value)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  publish-repo:
+    name: Build & Publish [rageos] Pacman Repo (x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Derive package version from tag or input
+        id: ver
+        run: |
+          PKGVER="${{ github.event.inputs.pkgver }}"
+          if [[ -z "$PKGVER" && "${{ github.ref_type }}" == "tag" ]]; then
+            PKGVER="${GITHUB_REF_NAME#v}"
+          fi
+          if [[ -n "$PKGVER" ]]; then
+            sed -i "s/^pkgver=.*/pkgver=${PKGVER}/" packaging/arch/PKGBUILD
+          fi
+          RESOLVED="$(grep '^pkgver=' packaging/arch/PKGBUILD | head -n1 | cut -d= -f2)"
+          PKGREL="$(grep '^pkgrel=' packaging/arch/PKGBUILD | head -n1 | cut -d= -f2)"
+          echo "pkgver=${RESOLVED}" >> "$GITHUB_OUTPUT"
+          echo "pkgrel=${PKGREL}" >> "$GITHUB_OUTPUT"
+          echo "Building RageOS ${RESOLVED}-${PKGREL}"
+
+      - name: Build split packages and pacman index in Arch Linux container
+        run: |
+          docker run --rm \
+            -v "$PWD:/work" \
+            -w /work \
+            archlinux:base-devel \
+            bash -euo pipefail -c '
+              pacman -Syu --noconfirm --needed \
+                rust pkgconf libdrm mesa libinput seatd systemd-libs \
+                libxkbcommon glib2 wayland noto-fonts
+              HOST_UID="$(stat -c %u /work)"
+              HOST_GID="$(stat -c %g /work)"
+              useradd -m builder
+              cp -a /work /tmp/rageos-src
+              chown -R builder:builder /tmp/rageos-src
+              su - builder -c "cd /tmp/rageos-src && ./packaging/arch/build-repo.sh"
+              mkdir -p /work/packaging/arch/repo/x86_64
+              cp -a /tmp/rageos-src/packaging/arch/repo/x86_64/. /work/packaging/arch/repo/x86_64/
+              # GitHub Releases does not preserve symlinks; pacman fetches rageos.db and rageos.files directly.
+              cd /work/packaging/arch/repo/x86_64
+              rm -f rageos.db rageos.files
+              cp rageos.db.tar.zst rageos.db
+              cp rageos.files.tar.zst rageos.files
+              chown -R "${HOST_UID}:${HOST_GID}" /work/packaging/arch/repo
+              ls -lh
+            '
+
+      - name: Publish [rageos] rolling pacman repository release (repo-x86_64)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOTES="Rolling Arch Linux \`[rageos]\` pacman repository (x86_64) — version **${{ steps.ver.outputs.pkgver }}-${{ steps.ver.outputs.pkgrel }}**.
+
+          Add to \`/etc/pacman.conf\`:
+          \`\`\`ini
+          [rageos]
+          SigLevel = Optional TrustAll
+          Server = https://github.com/${{ github.repository }}/releases/download/repo-\$arch
+          \`\`\`"
+
+          if gh release view repo-x86_64 >/dev/null 2>&1; then
+            # Remove outdated package versions before uploading the fresh index and packages
+            for asset in $(gh release view repo-x86_64 --json assets --jq '.assets[].name'); do
+              gh release delete-asset repo-x86_64 "$asset" --yes || true
+            done
+            gh release edit repo-x86_64 --title "RageOS Arch Repository (x86_64)" --notes "$NOTES"
+            gh release upload repo-x86_64 packaging/arch/repo/x86_64/* --clobber
+          else
+            gh release create repo-x86_64 packaging/arch/repo/x86_64/* \
+              --title "RageOS Arch Repository (x86_64)" \
+              --notes "$NOTES" \
+              --latest=false
+          fi
+
+      - name: Attach packages to versioned GitHub Release (on v* tag)
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" packaging/arch/repo/x86_64/*.pkg.tar.zst --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" packaging/arch/repo/x86_64/*.pkg.tar.zst \
+              --title "RageOS ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

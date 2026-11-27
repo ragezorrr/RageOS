@@ -1,0 +1,10 @@
+[package]
+name = "rage-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rage-theme.workspace = true
+serde.workspace = true
+zbus.workspace = true

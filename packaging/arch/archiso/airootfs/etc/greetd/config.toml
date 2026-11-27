@@ -1,0 +1,10 @@
+[terminal]
+vt = 1
+
+[initial_session]
+command = "rage-session"
+user = "live"
+
+[default_session]
+command = "rage-compositor --drm --greeter"
+user = "greeter"

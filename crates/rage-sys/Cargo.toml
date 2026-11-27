@@ -1,0 +1,12 @@
+[package]
+name = "rage-sys"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+libc.workspace = true
+futures-lite.workspace = true
+serde.workspace = true
+tracing.workspace = true
+zbus.workspace = true

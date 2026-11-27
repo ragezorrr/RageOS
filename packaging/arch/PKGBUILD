@@ -1,0 +1,204 @@
+# Maintainer: RageOS <https://github.com/ragezorrr/RageOS>
+pkgbase=rageos
+pkgname=(
+    'rage-compositor'
+    'rage-session'
+    'rage-apps'
+    'rage-assets'
+    'rage-installer'
+    'rage-desktop'
+)
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='Pure-Rust Wayland desktop environment and apps for Arch Linux'
+arch=('x86_64')
+url='https://github.com/ragezorrr/RageOS'
+license=('GPL-3.0-or-later')
+makedepends=('cargo' 'rust' 'libdrm' 'mesa' 'libinput' 'seatd' 'systemd-libs' 'libxkbcommon' 'glib2' 'wayland')
+options=('!lto' '!debug')
+
+_src_root() {
+    if [[ -n "${RAGEOS_SRC:-}" && -f "$RAGEOS_SRC/Cargo.toml" ]]; then
+        printf '%s' "$RAGEOS_SRC"
+    else
+        printf '%s' "$startdir/../.."
+    fi
+}
+
+prepare() {
+    local root
+    root="$(_src_root)"
+    cd "$root"
+    export RUSTUP_TOOLCHAIN=stable
+    cargo fetch --locked --target "${CARCH}-unknown-linux-gnu" || true
+}
+
+build() {
+    local root
+    root="$(_src_root)"
+    cd "$root"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+    cargo build --release --workspace --frozen || cargo build --release --workspace
+}
+
+check() {
+    local root
+    root="$(_src_root)"
+    cd "$root"
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
+    cargo test --workspace --frozen || cargo test --workspace
+}
+
+package_rage-compositor() {
+    pkgdesc='Pure-Rust Smithay Wayland + XWayland Liquid Glass compositor for RageOS'
+    depends=(
+        'libdrm'
+        'mesa'
+        'libinput'
+        'seatd'
+        'systemd-libs'
+        'libxkbcommon'
+        'glib2'
+        'wayland'
+        'xorg-xwayland'
+        'rage-assets'
+    )
+    backup=('etc/greetd/config.toml')
+
+    local root target_bin sess_dir
+    root="$(_src_root)"
+    target_bin="${CARGO_TARGET_DIR:-$srcdir/target}/release"
+    sess_dir="$root/packaging/arch/session"
+
+    install -Dm755 "$target_bin/rage-compositor" "$pkgdir/usr/bin/rage-compositor"
+    install -Dm644 "$sess_dir/rageos.desktop" "$pkgdir/usr/share/wayland-sessions/rageos.desktop"
+    install -Dm644 "$sess_dir/rageos-session.target" "$pkgdir/usr/lib/systemd/user/rageos-session.target"
+    install -Dm644 "$sess_dir/greetd-config.toml" "$pkgdir/etc/greetd/config.toml"
+}
+
+package_rage-session() {
+    pkgdesc='RageOS session manager, greeter, D-Bus daemons, and Polkit authentication agent'
+    depends=(
+        'systemd'
+        'dbus'
+        'polkit'
+        'greetd'
+        'xdg-desktop-portal'
+        'xdg-desktop-portal-wlr'
+        'rage-assets'
+    )
+
+    local root target_bin
+    root="$(_src_root)"
+    target_bin="${CARGO_TARGET_DIR:-$srcdir/target}/release"
+
+    for bin in rage-session rage-daemons rage-greeter; do
+        install -Dm755 "$target_bin/$bin" "$pkgdir/usr/bin/$bin"
+    done
+    install -Dm644 "$root/packaging/arch/session/rageos-portals.conf" \
+        "$pkgdir/usr/share/xdg-desktop-portal/rageos-portals.conf"
+    install -Dm644 "$root/packaging/arch/polkit/org.rageos.pkexec.policy" \
+        "$pkgdir/usr/share/polkit-1/actions/org.rageos.pkexec.policy"
+}
+
+package_rage-apps() {
+    pkgdesc='Native Wayland desktop application suite for RageOS'
+    depends=('wayland' 'rage-assets' 'pipewire' 'wireplumber' 'networkmanager' 'bluez' 'upower')
+
+    local target_bin app_dir
+    target_bin="${CARGO_TARGET_DIR:-$srcdir/target}/release"
+    app_dir="$pkgdir/usr/share/applications"
+    install -dm755 "$app_dir"
+
+    local entries=(
+        "rage-files|Files|File Manager|rage-files|System;FileManager;"
+        "rage-terminal|Terminal|Terminal Emulator|rage-terminal|System;TerminalEmulator;"
+        "rage-settings|Settings|System Settings|rage-settings|Settings;System;"
+        "rage-editor|Editor|Text Editor|rage-editor|Utility;TextEditor;"
+        "rage-calc|Calculator|Calculator|rage-calc|Utility;Calculator;"
+        "rage-calendar|Calendar|Calendar|rage-calendar|Office;Calendar;"
+        "rage-monitor|System Monitor|Process and Resource Monitor|rage-monitor|System;Monitor;"
+        "rage-preview|Preview|Image and Document Viewer|rage-preview|Graphics;Viewer;"
+        "rage-screenshot|Screenshot|Screen Capture Utility|rage-screenshot|Utility;Graphics;"
+        "rage-player|Media Player|Audio and Video Player|rage-player|AudioVideo;Player;"
+        "rage-clock|Clock|World Clock, Stopwatch and Timer|rage-clock|Utility;Clock;"
+        "rage-disks|Disks|Disk and Partition Utility|rage-disks|System;HardwareSettings;"
+    )
+
+    local entry bin name comment icon cats
+    for entry in "${entries[@]}"; do
+        IFS='|' read -r bin name comment icon cats <<< "$entry"
+        install -Dm755 "$target_bin/$bin" "$pkgdir/usr/bin/$bin"
+        cat > "$app_dir/${bin}.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+Comment=$comment
+Exec=$bin
+Icon=$icon
+Categories=$cats
+Terminal=false
+EOF
+        chmod 644 "$app_dir/${bin}.desktop"
+    done
+}
+
+package_rage-assets() {
+    pkgdesc='RageOS icons, wallpapers, and user avatars'
+    arch=('any')
+
+    local root
+    root="$(_src_root)"
+    install -dm755 "$pkgdir/usr/share/rageos" "$pkgdir/usr/share/icons"
+    cp -a "$root/assets/icons" "$pkgdir/usr/share/rageos/icons"
+    cp -a "$root/assets/wallpapers" "$pkgdir/usr/share/rageos/wallpapers"
+    cp -a "$root/assets/avatars" "$pkgdir/usr/share/rageos/avatars"
+    ln -s /usr/share/rageos/icons "$pkgdir/usr/share/icons/RageOS"
+}
+
+package_rage-installer() {
+    pkgdesc='Native graphical Arch Linux / RageOS installer'
+    depends=('wayland' 'rage-assets' 'arch-install-scripts' 'dosfstools' 'e2fsprogs' 'parted' 'polkit')
+
+    local target_bin
+    target_bin="${CARGO_TARGET_DIR:-$srcdir/target}/release"
+    install -Dm755 "$target_bin/rage-installer" "$pkgdir/usr/bin/rage-installer"
+    install -dm755 "$pkgdir/usr/share/applications"
+    cat > "$pkgdir/usr/share/applications/rage-installer.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=Install RageOS
+Comment=Install RageOS to Disk
+Exec=rage-installer
+Icon=rage-installer
+Categories=System;
+Terminal=false
+EOF
+    chmod 644 "$pkgdir/usr/share/applications/rage-installer.desktop"
+}
+
+package_rage-desktop() {
+    pkgdesc='Complete RageOS desktop environment meta-package'
+    arch=('any')
+    depends=(
+        'rage-compositor'
+        'rage-session'
+        'rage-apps'
+        'rage-assets'
+        'greetd'
+        'polkit'
+        'networkmanager'
+        'bluez'
+        'upower'
+        'pipewire'
+        'wireplumber'
+        'pacman-contrib'
+        'xdg-desktop-portal-wlr'
+        'inter-font'
+        'ttf-dejavu'
+        'ttf-jetbrains-mono'
+        'noto-fonts'
+    )
+}

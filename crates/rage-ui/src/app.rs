@@ -1,0 +1,1189 @@
+//! Wayland client event loop and CSD window host for `rage-ui` applications.
+
+use std::{
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use rage_proto::{
+    dbus::{THEME_PATH, THEME_SERVICE},
+    ThemeSnapshot,
+};
+use rage_theme::{AccentPreset, DockStyle, RageTheme, ThemeMode, WindowButtonsSide};
+use smithay_client_toolkit::{
+    compositor::{CompositorHandler, CompositorState},
+    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer,
+    delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    output::{OutputHandler, OutputState},
+    reexports::{
+        calloop::{EventLoop, LoopHandle},
+        calloop_wayland_source::WaylandSource,
+        protocols::xdg::shell::client::xdg_toplevel::ResizeEdge,
+    },
+    registry::{ProvidesRegistryState, RegistryState},
+    registry_handlers,
+    seat::{
+        keyboard::{KeyEvent, KeyboardHandler, Keysym, Modifiers},
+        pointer::{PointerEvent, PointerEventKind, PointerHandler},
+        Capability, SeatHandler, SeatState,
+    },
+    shell::{
+        xdg::{
+            window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
+            XdgShell,
+        },
+        WaylandSurface,
+    },
+    shm::{
+        slot::{Buffer, SlotPool},
+        Shm, ShmHandler,
+    },
+};
+use wayland_client::{
+    globals::registry_queue_init,
+    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
+    Connection, QueueHandle,
+};
+
+use crate::{
+    canvas::{Canvas, FontCache},
+    widgets::{
+        collect_focusable_ids, handle_pointer_motion, handle_pointer_press, Rect, UiInteraction,
+        Widget, WidgetAction, WindowOp,
+    },
+};
+
+/// Context passed to `RageApp::view` each frame.
+#[derive(Debug, Clone, Copy)]
+pub struct UiContext {
+    pub width: f32,
+    pub height: f32,
+    pub titlebar_height: f32,
+    pub titlebar_left_inset: f32,
+    pub titlebar_right_inset: f32,
+}
+
+/// High-level text editing events forwarded to the focused `TextInput`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyInput {
+    Char(char),
+    Backspace,
+    Enter,
+}
+
+/// Trait implemented by RageOS native Wayland applications.
+pub trait RageApp {
+    fn title(&self) -> &str;
+    fn app_id(&self) -> &str;
+    fn theme(&self) -> &RageTheme;
+    fn view(&mut self, ctx: &UiContext) -> Vec<Widget>;
+    fn on_action(&mut self, action: WidgetAction);
+    fn on_text_input(&mut self, _input_id: &str, _key: KeyInput) {}
+    fn on_scroll(&mut self, _delta_y: f64) {}
+    /// Pointer-location-aware scroll hook; defaults to [`RageApp::on_scroll`].
+    fn on_scroll_at(&mut self, delta_y: f64, _px: f32, _py: f32) {
+        self.on_scroll(delta_y);
+    }
+    fn on_theme_sync(&mut self, _snap: ThemeSnapshot) {}
+    /// Optional full-height split-view sidebar width extending behind the titlebar.
+    fn split_sidebar_width(&self) -> Option<f32> {
+        None
+    }
+    /// Enables borderless fullscreen presentation (used by `rage-greeter`).
+    fn frameless_fullscreen(&self) -> bool {
+        false
+    }
+    /// Locks the window to a fixed non-resizable logical size (e.g. `Some((880, 560))`).
+    fn fixed_size(&self) -> Option<(u32, u32)> {
+        None
+    }
+    /// Controls whether compositor or app close requests are allowed (e.g. false during install).
+    fn allow_close(&self) -> bool {
+        true
+    }
+    /// Optional custom frame canvas draw (returns `true` to bypass default widget tree drawing).
+    fn custom_draw(
+        &mut self,
+        _canvas: &mut Canvas<'_>,
+        _fonts: &mut FontCache,
+        _ui: &UiInteraction,
+        _width: f32,
+        _height: f32,
+    ) -> bool {
+        false
+    }
+    /// Direct pointer press hook for frameless custom-drawn apps; returns true if handled.
+    fn custom_pointer_press(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        false
+    }
+    /// Direct pointer release hook for frameless custom-drawn apps; returns true if handled.
+    fn custom_pointer_release(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        false
+    }
+    /// Optional window operation requested by a custom-drawn app (e.g. `WindowOp::Move` or `WindowOp::Close`).
+    fn take_window_op(&mut self) -> Option<WindowOp> {
+        None
+    }
+    /// Returns true if an ongoing custom animation needs continuous 60fps redraws.
+    fn custom_animating(&self) -> bool {
+        false
+    }
+    /// Optional overlay paint invoked AFTER the CSD window background and `view()` widgets render.
+    fn paint_overlay(
+        &mut self,
+        _canvas: &mut Canvas<'_>,
+        _fonts: &mut FontCache,
+        _ui: &UiInteraction,
+        _width: f32,
+        _height: f32,
+    ) {
+    }
+    /// Optional viewport click hook invoked when clicking below TitleBar and not handled by widgets.
+    fn on_viewport_press(&mut self, _px: f32, _py: f32, _button: u32, _w: f32, _h: f32) -> bool {
+        false
+    }
+    /// Optional raw key/shortcut hook (`Ctrl+S`, arrows, `Escape`); returns `true` if handled.
+    fn on_shortcut_key(&mut self, _sym: Keysym, _ctrl: bool) -> bool {
+        false
+    }
+    /// Extended shortcut hook providing `shift` and currently focused input ID.
+    fn on_shortcut_key_ex(
+        &mut self,
+        sym: Keysym,
+        ctrl: bool,
+        _shift: bool,
+        _focused_input: Option<&str>,
+    ) -> bool {
+        self.on_shortcut_key(sym, ctrl)
+    }
+    /// Allows apps to programmatically focus a `TextInput` by ID after an action or shortcut.
+    fn take_focus_request(&mut self) -> Option<String> {
+        None
+    }
+}
+
+/// Applies a D-Bus `ThemeSnapshot` onto a `RageTheme`.
+pub fn apply_theme_snapshot(theme: &mut RageTheme, snap: &ThemeSnapshot) {
+    theme.mode = if snap.dark_mode {
+        ThemeMode::Dark
+    } else {
+        ThemeMode::Light
+    };
+    theme.accent = AccentPreset::from_index(snap.accent_id);
+    theme.shell.dock_style = if snap.dock_floating {
+        DockStyle::Floating
+    } else {
+        DockStyle::FullPanel
+    };
+    theme.shell.dock_auto_hide = snap.dock_auto_hide;
+    if snap.dock_icon_size >= 36 {
+        theme.shell.dock_icon_size = (snap.dock_icon_size as i32).clamp(36, 72);
+        theme.shell.dock_height = theme.shell.dock_icon_size + 32;
+    }
+    theme.shell.buttons_side = if snap.buttons_left {
+        WindowButtonsSide::Left
+    } else {
+        WindowButtonsSide::Right
+    };
+    theme.geometry.colored_window_controls = snap.colored_window_controls;
+    if !snap.wallpaper_path.is_empty() {
+        theme.wallpaper_path = snap.wallpaper_path.clone();
+    }
+    theme.prefs.show_battery = snap.show_battery;
+    theme.prefs.show_wifi = snap.show_wifi;
+    theme.prefs.show_search = snap.show_search;
+    theme.prefs.clock_24h = snap.clock_24h;
+    theme.prefs.dnd_enabled = snap.dnd_enabled;
+    theme.prefs.notif_banners = snap.notif_banners;
+    theme.prefs.notif_lockscreen = snap.notif_lockscreen;
+    theme.prefs.night_color = snap.night_color;
+    theme.prefs.natural_scroll = snap.natural_scroll;
+    theme.prefs.tap_to_click = snap.tap_to_click;
+    theme.prefs.pointer_speed = snap.pointer_speed.clamp(0, 100);
+    theme.prefs.display_scale_pct = snap.display_scale_pct.clamp(100, 200);
+}
+
+fn spawn_theme_listener() -> mpsc::Receiver<ThemeSnapshot> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = futures_lite::future::block_on(async move {
+            let conn = zbus::Connection::session().await?;
+            if let Ok(reply) = conn
+                .call_method(
+                    Some(THEME_SERVICE),
+                    THEME_PATH,
+                    Some("org.rageos.Theme"),
+                    "GetTheme",
+                    &(),
+                )
+                .await
+            {
+                if let Ok(snap) = reply.body().deserialize::<ThemeSnapshot>() {
+                    let _ = tx.send(snap);
+                }
+            }
+            let proxy = zbus::Proxy::new(&conn, THEME_SERVICE, THEME_PATH, "org.rageos.Theme").await?;
+            let mut stream = proxy.receive_signal("ThemeChanged").await?;
+            use futures_lite::StreamExt;
+            while let Some(msg) = stream.next().await {
+                if let Ok(snap) = msg.body().deserialize::<ThemeSnapshot>() {
+                    if tx.send(snap).is_err() {
+                        break;
+                    }
+                }
+            }
+            Ok::<(), zbus::Error>(())
+        });
+    });
+    rx
+}
+
+static FALLBACK_CLIPBOARD: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+
+/// Copies UTF-8 text to the Wayland clipboard (`wl-copy`), keeping an in-process fallback.
+pub fn clipboard_set(text: &str) {
+    if let Ok(mut guard) = FALLBACK_CLIPBOARD
+        .get_or_init(|| std::sync::Mutex::new(String::new()))
+        .lock()
+    {
+        *guard = text.to_string();
+    }
+    let payload = text.to_string();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        if let Ok(mut child) = Command::new("wl-copy")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(payload.as_bytes());
+            }
+            let _ = child.wait();
+        }
+    });
+}
+
+/// Reads UTF-8 text from the Wayland clipboard (`wl-paste --no-newline`) with a non-hanging timeout,
+/// falling back to the in-process buffer if `wl-paste` is unavailable or stalls.
+pub fn clipboard_get() -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    if let Ok(mut child) = Command::new("wl-paste")
+        .arg("--no-newline")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let deadline = Instant::now() + Duration::from_millis(120);
+        let mut exited = false;
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                exited = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        if !exited {
+            let _ = child.kill();
+            let _ = child.wait();
+        } else if let Some(mut out) = child.stdout.take() {
+            let mut buf = String::new();
+            if out.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
+                return Some(buf);
+            }
+        }
+    }
+    FALLBACK_CLIPBOARD
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| g.clone()))
+        .filter(|s| !s.is_empty())
+}
+
+/// Maps Cyrillic keysyms to their QWERTY Latin equivalents when `Ctrl` is held so shortcuts
+/// (`Ctrl+C`, `Ctrl+V`, `Ctrl+S`, `Ctrl+Z`, `Ctrl+F`, `Ctrl+D`, etc.) work under Russian layout.
+fn normalize_ctrl_keysym(sym: Keysym) -> Keysym {
+    match sym {
+        Keysym::Cyrillic_es => Keysym::c,
+        Keysym::Cyrillic_ES => Keysym::C,
+        Keysym::Cyrillic_em => Keysym::v,
+        Keysym::Cyrillic_EM => Keysym::V,
+        Keysym::Cyrillic_che => Keysym::x,
+        Keysym::Cyrillic_CHE => Keysym::X,
+        Keysym::Cyrillic_yeru => Keysym::s,
+        Keysym::Cyrillic_YERU => Keysym::S,
+        Keysym::Cyrillic_ya => Keysym::z,
+        Keysym::Cyrillic_YA => Keysym::Z,
+        Keysym::Cyrillic_en => Keysym::y,
+        Keysym::Cyrillic_EN => Keysym::Y,
+        Keysym::Cyrillic_a => Keysym::f,
+        Keysym::Cyrillic_A => Keysym::F,
+        Keysym::Cyrillic_ve => Keysym::d,
+        Keysym::Cyrillic_VE => Keysym::D,
+        Keysym::Cyrillic_ef => Keysym::a,
+        Keysym::Cyrillic_EF => Keysym::A,
+        Keysym::Cyrillic_te => Keysym::n,
+        Keysym::Cyrillic_TE => Keysym::N,
+        Keysym::Cyrillic_shcha => Keysym::o,
+        Keysym::Cyrillic_SHCHA => Keysym::O,
+        Keysym::Cyrillic_ie => Keysym::t,
+        Keysym::Cyrillic_IE => Keysym::T,
+        Keysym::Cyrillic_tse => Keysym::w,
+        Keysym::Cyrillic_TSE => Keysym::W,
+        Keysym::Cyrillic_shorti => Keysym::q,
+        Keysym::Cyrillic_SHORTI => Keysym::Q,
+        Keysym::Cyrillic_el => Keysym::k,
+        Keysym::Cyrillic_EL => Keysym::K,
+        Keysym::Cyrillic_de => Keysym::l,
+        Keysym::Cyrillic_DE => Keysym::L,
+        Keysym::Cyrillic_er => Keysym::h,
+        Keysym::Cyrillic_ER => Keysym::H,
+        Keysym::Cyrillic_ka => Keysym::r,
+        Keysym::Cyrillic_KA => Keysym::R,
+        _ => sym,
+    }
+}
+
+struct AppHost<A: RageApp> {
+    app: A,
+    registry_state: RegistryState,
+    seat_state: SeatState,
+    output_state: OutputState,
+    shm: Shm,
+    pool: SlotPool,
+    buffer: Option<Buffer>,
+    window: Window,
+    width: u32,
+    height: u32,
+    maximized: bool,
+    exit: bool,
+    first_configure: bool,
+    dirty: bool,
+    seat: Option<wl_seat::WlSeat>,
+    keyboard: Option<wl_keyboard::WlKeyboard>,
+    pointer: Option<wl_pointer::WlPointer>,
+    fonts: FontCache,
+    ui: UiInteraction,
+    cached_widgets: Vec<Widget>,
+    theme_rx: mpsc::Receiver<ThemeSnapshot>,
+    synced_theme: Option<ThemeSnapshot>,
+    loop_handle: LoopHandle<'static, AppHost<A>>,
+    last_title: String,
+    last_titlebar_click: Option<Instant>,
+    last_draw: Instant,
+    ctrl_down: bool,
+    shift_down: bool,
+}
+
+/// Launches a RageOS Wayland application window and runs its event loop.
+pub fn run_app<A: RageApp + 'static>(
+    app: A,
+    initial_width: u32,
+    initial_height: u32,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let conn = Connection::connect_to_env()?;
+    let (globals, event_queue) = registry_queue_init(&conn)?;
+    let qh = event_queue.handle();
+
+    let mut event_loop: EventLoop<AppHost<A>> = EventLoop::try_new()?;
+    let loop_handle = event_loop.handle();
+    WaylandSource::new(conn.clone(), event_queue).insert(loop_handle.clone())?;
+
+    let compositor = CompositorState::bind(&globals, &qh)?;
+    let xdg_shell = XdgShell::bind(&globals, &qh)?;
+    let shm = Shm::bind(&globals, &qh)?;
+
+    let surface = compositor.create_surface(&qh);
+    let window = xdg_shell.create_window(surface, WindowDecorations::None, &qh);
+    window.set_title(app.title());
+    window.set_app_id(app.app_id());
+    if let Some((fw, fh)) = app.fixed_size() {
+        window.set_min_size(Some((fw, fh)));
+        window.set_max_size(Some((fw, fh)));
+    } else {
+        window.set_min_size(Some((360, 260)));
+    }
+    if app.frameless_fullscreen() {
+        window.set_fullscreen(None);
+    }
+    window.commit();
+
+    let pool = SlotPool::new((initial_width * initial_height * 4) as usize, &shm)?;
+
+    let initial_title = app.title().to_string();
+    let mut host = AppHost {
+        app,
+        registry_state: RegistryState::new(&globals),
+        seat_state: SeatState::new(&globals, &qh),
+        output_state: OutputState::new(&globals, &qh),
+        shm,
+        pool,
+        buffer: None,
+        window,
+        width: initial_width,
+        height: initial_height,
+        maximized: false,
+        exit: false,
+        first_configure: true,
+        dirty: true,
+        seat: None,
+        keyboard: None,
+        pointer: None,
+        fonts: FontCache::new(),
+        ui: UiInteraction::default(),
+        cached_widgets: Vec::new(),
+        theme_rx: spawn_theme_listener(),
+        synced_theme: None,
+        loop_handle,
+        last_title: initial_title,
+        last_titlebar_click: None,
+        last_draw: Instant::now() - Duration::from_secs(1),
+        ctrl_down: false,
+        shift_down: false,
+    };
+
+    loop {
+        event_loop.dispatch(Duration::from_millis(16), &mut host)?;
+        while let Ok(snap) = host.theme_rx.try_recv() {
+            host.synced_theme = Some(snap.clone());
+            host.app.on_theme_sync(snap);
+            host.dirty = true;
+        }
+        host.ui.now = Instant::now();
+        let animating = host.ui.any_animations_active() || host.app.custom_animating();
+        if (host.dirty || animating)
+            && !host.first_configure
+            && host.last_draw.elapsed() >= Duration::from_millis(15)
+        {
+            host.draw(&qh);
+            host.last_draw = Instant::now();
+            host.dirty = false;
+        }
+        if let Some(op) = host.app.take_window_op() {
+            host.apply_window_op(op, None);
+        }
+        let cur_title = host.app.title();
+        if cur_title != host.last_title {
+            host.last_title = cur_title.to_string();
+            host.window.set_title(cur_title);
+        }
+        if host.exit {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
+impl<A: RageApp + 'static> AppHost<A> {
+    fn effective_theme(&self) -> RageTheme {
+        self.app.theme().clone()
+    }
+
+    fn apply_window_op(&mut self, op: WindowOp, serial: Option<u32>) {
+        match op {
+            WindowOp::Move => {
+                if let (Some(seat), Some(ser)) = (&self.seat, serial) {
+                    self.window.move_(seat, ser);
+                }
+            }
+            WindowOp::Minimize => self.window.set_minimized(),
+            WindowOp::ToggleMaximize => {
+                if self.app.fixed_size().is_none() {
+                    if self.maximized {
+                        self.window.unset_maximized();
+                    } else {
+                        self.window.set_maximized();
+                    }
+                    self.maximized = !self.maximized;
+                }
+            }
+            WindowOp::Close => {
+                if self.app.allow_close() {
+                    self.exit = true;
+                }
+            }
+        }
+    }
+
+    fn rebuild_widgets(&mut self) {
+        let theme = self.effective_theme();
+        let right_btns = matches!(theme.shell.buttons_side, rage_theme::WindowButtonsSide::Right);
+        self.ui.viewport_height = self.height as f32;
+        let ctx = UiContext {
+            width: self.width as f32,
+            height: self.height as f32,
+            titlebar_height: theme.geometry.titlebar_height,
+            titlebar_left_inset: if right_btns { 14.0 } else { 92.0 },
+            titlebar_right_inset: if right_btns { 92.0 } else { 14.0 },
+        };
+        let mut widgets = Vec::with_capacity(16);
+        widgets.push(Widget::TitleBar {
+            rect: Rect::new(0.0, 0.0, ctx.width, ctx.titlebar_height),
+            title: self.app.title().to_string(),
+            split_sidebar: self.app.split_sidebar_width(),
+        });
+        widgets.extend(self.app.view(&ctx));
+        self.cached_widgets = widgets;
+        if let Some(ref fid) = self.ui.focused_input_id {
+            if !is_text_input_id(&self.cached_widgets, fid) {
+                self.ui.focused_input_id = None;
+            }
+        }
+    }
+
+    fn draw(&mut self, qh: &QueueHandle<Self>) {
+        self.rebuild_widgets();
+        let width = self.width.max(1);
+        let height = self.height.max(1);
+        let stride = width as i32 * 4;
+        let needed = (stride * height as i32) as usize;
+        if self.pool.len() < needed {
+            let _ = self.pool.resize(needed);
+        }
+
+        let buffer = self.buffer.get_or_insert_with(|| {
+            self.pool
+                .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+                .expect("create shm buffer")
+                .0
+        });
+
+        let pixels = match self.pool.canvas(buffer) {
+            Some(buf) => buf,
+            None => {
+                let (second, buf) = self
+                    .pool
+                    .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+                    .expect("create double shm buffer");
+                *buffer = second;
+                buf
+            }
+        };
+
+        let theme = self.app.theme().clone();
+        let palette = theme.palette();
+        let mut canvas = Canvas::new(width as i32, height as i32, pixels);
+        canvas.clear(rage_theme::Color::from_rgba8(0, 0, 0, 0));
+        self.ui.now = Instant::now();
+
+        if self
+            .app
+            .custom_draw(&mut canvas, &mut self.fonts, &self.ui, width as f32, height as f32)
+        {
+            let surface = self.window.wl_surface();
+            surface.damage_buffer(0, 0, width as i32, height as i32);
+            surface.frame(qh, surface.clone());
+            buffer.attach_to(surface).expect("attach buffer");
+            self.window.commit();
+            return;
+        }
+
+        let win_radius = if self.maximized {
+            0.0
+        } else {
+            theme.geometry.window_radius
+        };
+
+        if theme.geometry.continuous_corners {
+            canvas.fill_continuous_rect(
+                0.0,
+                0.0,
+                width as f32,
+                height as f32,
+                win_radius,
+                palette.window_bg,
+            );
+        } else {
+            canvas.fill_rounded_rect(
+                0.0,
+                0.0,
+                width as f32,
+                height as f32,
+                win_radius,
+                palette.window_bg,
+            );
+        }
+
+        if let Some(sb_w) = self.app.split_sidebar_width() {
+            let sb_w = sb_w.clamp(120.0, (width as f32 - 120.0).max(120.0));
+            let sb_bg = match theme.mode {
+                ThemeMode::Light => rage_theme::Color::from_rgb_hex(0xEDEEF3),
+                ThemeMode::Dark => rage_theme::Color::from_rgb_hex(0x18181A),
+            };
+            if theme.geometry.continuous_corners {
+                canvas.fill_continuous_rect(0.0, 0.0, sb_w, height as f32, win_radius, sb_bg);
+            } else {
+                canvas.fill_rounded_rect(0.0, 0.0, sb_w, height as f32, win_radius, sb_bg);
+            }
+            let sq_w = (win_radius * 1.5).min(sb_w * 0.5);
+            if sq_w > 0.0 {
+                canvas.fill_rounded_rect(sb_w - sq_w, 0.0, sq_w, height as f32, 0.0, sb_bg);
+            }
+            canvas.fill_rounded_rect(sb_w, 0.0, 1.0, height as f32, 0.0, palette.separator);
+        }
+
+        for w in &self.cached_widgets {
+            w.draw(&mut canvas, &mut self.fonts, &theme, &self.ui);
+        }
+
+        self.app
+            .paint_overlay(&mut canvas, &mut self.fonts, &self.ui, width as f32, height as f32);
+
+        for w in &self.cached_widgets {
+            w.draw_popups(&mut canvas, &mut self.fonts, &theme, &self.ui);
+        }
+
+        if win_radius > 0.0 {
+            let is_dark = matches!(theme.mode, ThemeMode::Dark);
+            let outer_col = if is_dark {
+                rage_theme::Color::from_rgba8(0, 0, 0, 178)
+            } else {
+                rage_theme::Color::from_rgba8(0, 0, 0, 28)
+            };
+            let inner_highlight = rage_theme::Color::from_rgba8(255, 255, 255, if is_dark { 51 } else { 38 });
+            if theme.geometry.continuous_corners {
+                canvas.stroke_continuous_rect(
+                    1.0,
+                    1.0,
+                    (width as f32 - 2.0).max(1.0),
+                    (height as f32 - 2.0).max(1.0),
+                    (win_radius - 1.0).max(0.0),
+                    1.0,
+                    inner_highlight,
+                );
+                canvas.stroke_continuous_rect(
+                    0.0,
+                    0.0,
+                    width as f32,
+                    height as f32,
+                    win_radius,
+                    theme.geometry.border_width,
+                    outer_col,
+                );
+            } else {
+                canvas.stroke_rounded_rect(
+                    0.0,
+                    0.0,
+                    width as f32,
+                    height as f32,
+                    win_radius,
+                    theme.geometry.border_width,
+                    outer_col,
+                );
+            }
+        }
+
+        let surface = self.window.wl_surface();
+        surface.damage_buffer(0, 0, width as i32, height as i32);
+        surface.frame(qh, surface.clone());
+        buffer.attach_to(surface).expect("attach buffer");
+        self.window.commit();
+    }
+}
+
+impl<A: RageApp + 'static> CompositorHandler for AppHost<A> {
+    fn scale_factor_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: i32,
+    ) {
+    }
+
+    fn transform_changed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: wl_output::Transform,
+    ) {
+    }
+
+    fn frame(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        if self.dirty {
+            self.draw(qh);
+            self.dirty = false;
+        }
+    }
+
+    fn surface_enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+
+    fn surface_leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_surface::WlSurface,
+        _: &wl_output::WlOutput,
+    ) {
+    }
+}
+
+impl<A: RageApp + 'static> OutputHandler for AppHost<A> {
+    fn output_state(&mut self) -> &mut OutputState {
+        &mut self.output_state
+    }
+    fn new_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn update_output(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+    fn output_destroyed(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_output::WlOutput) {}
+}
+
+impl<A: RageApp + 'static> WindowHandler for AppHost<A> {
+    fn request_close(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &Window) {
+        if self.app.allow_close() {
+            self.exit = true;
+        }
+    }
+
+    fn configure(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        _: &Window,
+        configure: WindowConfigure,
+        _: u32,
+    ) {
+        self.buffer = None;
+        if let (Some(w), Some(h)) = configure.new_size {
+            self.width = w.get();
+            self.height = h.get();
+        }
+        self.maximized = configure.is_maximized();
+        self.ui.active_window = configure.is_activated();
+        self.dirty = true;
+        if self.first_configure {
+            self.first_configure = false;
+            self.draw(qh);
+            self.dirty = false;
+        }
+    }
+}
+
+impl<A: RageApp + 'static> SeatHandler for AppHost<A> {
+    fn seat_state(&mut self) -> &mut SeatState {
+        &mut self.seat_state
+    }
+
+    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+        if self.seat.is_none() {
+            self.seat = Some(seat);
+        }
+    }
+
+    fn new_capability(
+        &mut self,
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+        seat: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        self.seat = Some(seat.clone());
+        if capability == Capability::Keyboard && self.keyboard.is_none() {
+            self.keyboard = self
+                .seat_state
+                .get_keyboard_with_repeat(
+                    qh,
+                    &seat,
+                    None,
+                    self.loop_handle.clone(),
+                    Box::new(|host, _, ev| {
+                        host.handle_key_press_event(ev);
+                    }),
+                )
+                .ok();
+        }
+        if capability == Capability::Pointer && self.pointer.is_none() {
+            self.pointer = self.seat_state.get_pointer(qh, &seat).ok();
+        }
+    }
+
+    fn remove_capability(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: wl_seat::WlSeat,
+        capability: Capability,
+    ) {
+        if capability == Capability::Keyboard {
+            if let Some(kb) = self.keyboard.take() {
+                kb.release();
+            }
+        }
+        if capability == Capability::Pointer {
+            if let Some(ptr) = self.pointer.take() {
+                ptr.release();
+            }
+        }
+    }
+
+    fn remove_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, _: wl_seat::WlSeat) {}
+}
+
+impl<A: RageApp + 'static> AppHost<A> {
+    fn handle_key_press_event(&mut self, event: KeyEvent) {
+        let sym = if self.ctrl_down {
+            normalize_ctrl_keysym(event.keysym)
+        } else {
+            event.keysym
+        };
+        if self.app.on_shortcut_key_ex(
+            sym,
+            self.ctrl_down,
+            self.shift_down,
+            self.ui.focused_input_id.as_deref(),
+        ) {
+            if let Some(req) = self.app.take_focus_request() {
+                self.ui.focused_input_id = Some(req.clone());
+                self.ui.focused_widget_id = Some(req);
+            }
+            self.dirty = true;
+            return;
+        }
+        if self.ctrl_down {
+            if (sym == Keysym::v || sym == Keysym::V) && self.ui.focused_input_id.is_some() {
+                let input_id = self.ui.focused_input_id.clone().unwrap_or_default();
+                if let Some(clip) = clipboard_get() {
+                    for ch in clip.chars().filter(|c| !c.is_control()) {
+                        self.app.on_text_input(&input_id, KeyInput::Char(ch));
+                    }
+                    self.dirty = true;
+                }
+            }
+            return;
+        }
+        let input_id = self.ui.focused_input_id.clone().unwrap_or_default();
+        if sym == Keysym::BackSpace {
+            self.app.on_text_input(&input_id, KeyInput::Backspace);
+            self.dirty = true;
+        } else if sym == Keysym::Return {
+            self.app.on_text_input(&input_id, KeyInput::Enter);
+            self.dirty = true;
+        } else if sym == Keysym::Tab {
+            let mut ids = Vec::new();
+            collect_focusable_ids(&self.cached_widgets, &mut ids);
+            if !ids.is_empty() {
+                let next_idx = self
+                    .ui
+                    .focused_widget_id
+                    .as_deref()
+                    .and_then(|cur| ids.iter().position(|id| id == cur))
+                    .map(|i| (i + 1) % ids.len())
+                    .unwrap_or(0);
+                let next = ids[next_idx].clone();
+                self.ui.focused_widget_id = Some(next.clone());
+                if is_text_input_id(&self.cached_widgets, &next) {
+                    self.ui.focused_input_id = Some(next);
+                } else {
+                    self.ui.focused_input_id = None;
+                }
+                self.dirty = true;
+            }
+        } else if let Some(txt) = event.utf8 {
+            for ch in txt.chars().filter(|c| !c.is_control()) {
+                self.app.on_text_input(&input_id, KeyInput::Char(ch));
+                self.dirty = true;
+            }
+        }
+    }
+}
+
+impl<A: RageApp + 'static> KeyboardHandler for AppHost<A> {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+        _: &[u32],
+        _: &[Keysym],
+    ) {
+    }
+
+    fn leave(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: &wl_surface::WlSurface,
+        _: u32,
+    ) {
+        self.ctrl_down = false;
+        self.shift_down = false;
+    }
+
+    fn press_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        event: KeyEvent,
+    ) {
+        self.handle_key_press_event(event);
+    }
+
+    fn release_key(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        _: KeyEvent,
+    ) {
+    }
+
+    fn update_modifiers(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_keyboard::WlKeyboard,
+        _: u32,
+        modifiers: Modifiers,
+        _: u32,
+    ) {
+        self.ctrl_down = modifiers.ctrl;
+        self.shift_down = modifiers.shift;
+    }
+}
+
+impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
+    fn pointer_frame(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_pointer::WlPointer,
+        events: &[PointerEvent],
+    ) {
+        for event in events {
+            if &event.surface != self.window.wl_surface() {
+                continue;
+            }
+            let (px, py) = (event.position.0 as f32, event.position.1 as f32);
+            match event.kind {
+                PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    if let Some(act) = handle_pointer_motion(&self.cached_widgets, &mut self.ui, px, py) {
+                        self.app.on_action(act);
+                    }
+                    self.dirty = true;
+                }
+                PointerEventKind::Leave { .. } => {
+                    self.ui.pressed_id = None;
+                    self.ui.active_slider_id = None;
+                    self.ui.pointer_x = -1.0;
+                    self.ui.pointer_y = -1.0;
+                    self.dirty = true;
+                }
+                PointerEventKind::Press { serial, button, .. } => {
+                    const BTN_LEFT: u32 = 0x110;
+                    if button != BTN_LEFT {
+                        let theme = self.app.theme().clone();
+                        if py > theme.geometry.titlebar_height
+                            && self.app.on_viewport_press(
+                                px,
+                                py,
+                                button,
+                                self.width as f32,
+                                self.height as f32,
+                            )
+                        {
+                            self.dirty = true;
+                        }
+                        continue;
+                    }
+                    if !self.app.frameless_fullscreen()
+                        && self.app.fixed_size().is_none()
+                        && !self.maximized
+                    {
+                        if let Some(edge) =
+                            detect_resize_edge(px, py, self.width as f32, self.height as f32)
+                        {
+                            if let Some(seat) = &self.seat {
+                                self.window.resize(seat, serial, edge);
+                                continue;
+                            }
+                        }
+                    }
+                    if self
+                        .app
+                        .custom_pointer_press(px, py, self.width as f32, self.height as f32)
+                    {
+                        if let Some(op) = self.app.take_window_op() {
+                            self.apply_window_op(op, Some(serial));
+                        }
+                        self.dirty = true;
+                        continue;
+                    }
+                    let theme = self.effective_theme();
+                    let hit = handle_pointer_press(&self.cached_widgets, &theme, &mut self.ui, px, py);
+                    if hit.window_op.is_none()
+                        && hit.action.is_none()
+                        && py > theme.geometry.titlebar_height
+                        && self.app.on_viewport_press(
+                            px,
+                            py,
+                            button,
+                            self.width as f32,
+                            self.height as f32,
+                        )
+                    {
+                        self.dirty = true;
+                        continue;
+                    }
+                    if let Some(op) = hit.window_op {
+                        match op {
+                            WindowOp::Move => {
+                                let now = Instant::now();
+                                let is_double = self
+                                    .last_titlebar_click
+                                    .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(400));
+                                if is_double {
+                                    self.last_titlebar_click = None;
+                                    if self.maximized {
+                                        self.window.unset_maximized();
+                                    } else {
+                                        self.window.set_maximized();
+                                    }
+                                    self.maximized = !self.maximized;
+                                } else {
+                                    self.last_titlebar_click = Some(now);
+                                    if let Some(seat) = &self.seat {
+                                        self.window.move_(seat, serial);
+                                    }
+                                }
+                            }
+                            WindowOp::Minimize => self.window.set_minimized(),
+                            WindowOp::ToggleMaximize => {
+                                if self.maximized {
+                                    self.window.unset_maximized();
+                                } else {
+                                    self.window.set_maximized();
+                                }
+                                self.maximized = !self.maximized;
+                            }
+                            WindowOp::Close => {
+                                if self.app.allow_close() {
+                                    self.exit = true;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(act) = hit.action {
+                        self.app.on_action(act);
+                    }
+                    if let Some(req) = self.app.take_focus_request() {
+                        self.ui.focused_input_id = Some(req.clone());
+                        self.ui.focused_widget_id = Some(req);
+                    }
+                    if hit.needs_redraw {
+                        self.dirty = true;
+                    }
+                }
+                PointerEventKind::Release { .. } => {
+                    self.ui.pressed_id = None;
+                    self.ui.active_slider_id = None;
+                    if self
+                        .app
+                        .custom_pointer_release(px, py, self.width as f32, self.height as f32)
+                    {
+                        if let Some(op) = self.app.take_window_op() {
+                            self.apply_window_op(op, None);
+                        }
+                    }
+                    self.dirty = true;
+                }
+                PointerEventKind::Axis { vertical, .. } => {
+                    self.ui.pointer_x = px;
+                    self.ui.pointer_y = py;
+                    let delta = if vertical.absolute.abs() > 0.01 {
+                        vertical.absolute
+                    } else if vertical.discrete != 0 {
+                        vertical.discrete as f64 * 18.0
+                    } else {
+                        0.0
+                    };
+                    if delta.abs() > 0.01 {
+                        self.app.on_scroll_at(delta, px, py);
+                        self.dirty = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl<A: RageApp + 'static> ShmHandler for AppHost<A> {
+    fn shm_state(&mut self) -> &mut Shm {
+        &mut self.shm
+    }
+}
+
+impl<A: RageApp + 'static> ProvidesRegistryState for AppHost<A> {
+    fn registry(&mut self) -> &mut RegistryState {
+        &mut self.registry_state
+    }
+    registry_handlers![OutputState, SeatState];
+}
+
+delegate_compositor!(@<A: RageApp + 'static> AppHost<A>);
+delegate_output!(@<A: RageApp + 'static> AppHost<A>);
+delegate_shm!(@<A: RageApp + 'static> AppHost<A>);
+delegate_seat!(@<A: RageApp + 'static> AppHost<A>);
+delegate_keyboard!(@<A: RageApp + 'static> AppHost<A>);
+delegate_pointer!(@<A: RageApp + 'static> AppHost<A>);
+delegate_xdg_shell!(@<A: RageApp + 'static> AppHost<A>);
+delegate_xdg_window!(@<A: RageApp + 'static> AppHost<A>);
+delegate_registry!(@<A: RageApp + 'static> AppHost<A>);
+
+fn detect_resize_edge(px: f32, py: f32, w: f32, h: f32) -> Option<ResizeEdge> {
+    const M: f32 = 6.0;
+    let left = px <= M;
+    let right = px >= (w - M);
+    let top = py <= M;
+    let bottom = py >= (h - M);
+    match (left, right, top, bottom) {
+        (true, _, true, _) => Some(ResizeEdge::TopLeft),
+        (_, true, true, _) => Some(ResizeEdge::TopRight),
+        (true, _, _, true) => Some(ResizeEdge::BottomLeft),
+        (_, true, _, true) => Some(ResizeEdge::BottomRight),
+        (true, _, _, _) => Some(ResizeEdge::Left),
+        (_, true, _, _) => Some(ResizeEdge::Right),
+        (_, _, true, _) => Some(ResizeEdge::Top),
+        (_, _, _, true) => Some(ResizeEdge::Bottom),
+        _ => None,
+    }
+}
+
+fn is_text_input_id(widgets: &[Widget], target: &str) -> bool {
+    for w in widgets {
+        match w {
+            Widget::TextInput { id, .. } if id == target => return true,
+            Widget::Card { children, .. }
+            | Widget::Grid { children, .. }
+            | Widget::Popover { children, .. } => {
+                if is_text_input_id(children, target) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}

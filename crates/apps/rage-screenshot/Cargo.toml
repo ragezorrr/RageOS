@@ -1,0 +1,12 @@
+[package]
+name = "rage-screenshot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rage-proto.workspace = true
+rage-theme.workspace = true
+rage-ui.workspace = true
+zbus.workspace = true
+futures-lite.workspace = true

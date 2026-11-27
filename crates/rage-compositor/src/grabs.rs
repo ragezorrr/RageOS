@@ -1,0 +1,277 @@
+//! Interactive window move and resize pointer grabs for XDG toplevels.
+
+use smithay::{
+    backend::input::ButtonState,
+    desktop::Window,
+    input::pointer::{
+        AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent,
+        GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
+        GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, GrabStartData,
+        MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
+    },
+    utils::{Logical, Point, Size},
+    wayland::{compositor::with_states, shell::xdg::SurfaceCachedState},
+};
+use wayland_protocols::xdg::shell::server::xdg_toplevel;
+
+use crate::state::RageState;
+
+pub struct MoveSurfaceGrab {
+    pub start_data: GrabStartData<RageState>,
+    pub window: Window,
+    pub initial_window_loc: Point<i32, Logical>,
+}
+
+impl PointerGrab<RageState> for MoveSurfaceGrab {
+    fn motion(
+        &mut self,
+        data: &mut RageState,
+        handle: &mut PointerInnerHandle<'_, RageState>,
+        _focus: Option<(<RageState as smithay::input::SeatHandler>::PointerFocus, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+        let delta = event.location - self.start_data.location;
+        let new_loc = (
+            self.initial_window_loc.x + delta.x.round() as i32,
+            (self.initial_window_loc.y + delta.y.round() as i32)
+                .max(data.theme.shell.topbar_height),
+        );
+        data.space.map_element(self.window.clone(), new_loc, false);
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut RageState,
+        handle: &mut PointerInnerHandle<'_, RageState>,
+        focus: Option<(<RageState as smithay::input::SeatHandler>::PointerFocus, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut RageState,
+        handle: &mut PointerInnerHandle<'_, RageState>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if handle.current_pressed().is_empty() && event.state == ButtonState::Released {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+        }
+    }
+
+    fn axis(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, details: AxisFrame) {
+        handle.axis(data, details);
+    }
+
+    fn frame(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GestureSwipeBeginEvent) {
+        handle.gesture_swipe_begin(data, event);
+    }
+    fn gesture_swipe_update(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GestureSwipeUpdateEvent) {
+        handle.gesture_swipe_update(data, event);
+    }
+    fn gesture_swipe_end(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GestureSwipeEndEvent) {
+        handle.gesture_swipe_end(data, event);
+    }
+    fn gesture_pinch_begin(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GesturePinchBeginEvent) {
+        handle.gesture_pinch_begin(data, event);
+    }
+    fn gesture_pinch_update(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GesturePinchUpdateEvent) {
+        handle.gesture_pinch_update(data, event);
+    }
+    fn gesture_pinch_end(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GesturePinchEndEvent) {
+        handle.gesture_pinch_end(data, event);
+    }
+    fn gesture_hold_begin(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GestureHoldBeginEvent) {
+        handle.gesture_hold_begin(data, event);
+    }
+    fn gesture_hold_end(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GestureHoldEndEvent) {
+        handle.gesture_hold_end(data, event);
+    }
+
+    fn start_data(&self) -> &GrabStartData<RageState> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut RageState) {}
+}
+
+pub struct ResizeSurfaceGrab {
+    pub start_data: GrabStartData<RageState>,
+    pub window: Window,
+    pub edges: xdg_toplevel::ResizeEdge,
+    pub initial_window_loc: Point<i32, Logical>,
+    pub initial_window_size: Size<i32, Logical>,
+}
+
+impl PointerGrab<RageState> for ResizeSurfaceGrab {
+    fn motion(
+        &mut self,
+        data: &mut RageState,
+        handle: &mut PointerInnerHandle<'_, RageState>,
+        _focus: Option<(<RageState as smithay::input::SeatHandler>::PointerFocus, Point<f64, Logical>)>,
+        event: &MotionEvent,
+    ) {
+        handle.motion(data, None, event);
+        let delta = event.location - self.start_data.location;
+        let dx = delta.x.round() as i32;
+        let dy = delta.y.round() as i32;
+
+        let mut new_w = self.initial_window_size.w;
+        let mut new_h = self.initial_window_size.h;
+        let mut anchor_left = false;
+        let mut anchor_top = false;
+
+        match self.edges {
+            xdg_toplevel::ResizeEdge::Right
+            | xdg_toplevel::ResizeEdge::TopRight
+            | xdg_toplevel::ResizeEdge::BottomRight => new_w += dx,
+            xdg_toplevel::ResizeEdge::Left
+            | xdg_toplevel::ResizeEdge::TopLeft
+            | xdg_toplevel::ResizeEdge::BottomLeft => {
+                new_w -= dx;
+                anchor_left = true;
+            }
+            _ => {}
+        }
+        match self.edges {
+            xdg_toplevel::ResizeEdge::Bottom
+            | xdg_toplevel::ResizeEdge::BottomLeft
+            | xdg_toplevel::ResizeEdge::BottomRight => new_h += dy,
+            xdg_toplevel::ResizeEdge::Top
+            | xdg_toplevel::ResizeEdge::TopLeft
+            | xdg_toplevel::ResizeEdge::TopRight => {
+                new_h -= dy;
+                anchor_top = true;
+            }
+            _ => {}
+        }
+
+        let (client_min_w, client_min_h) = if let Some(tl) = self.window.toplevel() {
+            with_states(tl.wl_surface(), |states| {
+                let mut cached = states.cached_state.get::<SurfaceCachedState>();
+                let cur = cached.current();
+                (cur.min_size.w, cur.min_size.h)
+            })
+        } else if let Some(x11) = self.window.x11_surface() {
+            x11.min_size().map(|s| (s.w, s.h)).unwrap_or((0, 0))
+        } else {
+            (0, 0)
+        };
+        let min_w = client_min_w.max(360);
+        let min_h = client_min_h.max(260);
+        let top_min = data.theme.shell.topbar_height;
+        let initial_bottom = self.initial_window_loc.y + self.initial_window_size.h;
+
+        let new_w = new_w.max(min_w);
+        let mut new_h = new_h.max(min_h);
+        if anchor_top {
+            let max_h = (initial_bottom - top_min).max(min_h);
+            new_h = new_h.min(max_h);
+        }
+
+        if anchor_left || anchor_top {
+            let new_x = if anchor_left {
+                self.initial_window_loc.x + (self.initial_window_size.w - new_w)
+            } else {
+                self.initial_window_loc.x
+            };
+            let new_y = if anchor_top {
+                initial_bottom - new_h
+            } else {
+                self.initial_window_loc.y
+            };
+            data.space
+                .map_element(self.window.clone(), (new_x, new_y), false);
+        }
+
+        if let Some(tl) = self.window.toplevel() {
+            tl.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Resizing);
+                state.size = Some((new_w, new_h).into());
+            });
+            tl.send_configure();
+        } else if let Some(x11) = self.window.x11_surface() {
+            let loc = data
+                .space
+                .element_location(&self.window)
+                .unwrap_or(self.initial_window_loc);
+            let _ = x11.configure(Some(smithay::utils::Rectangle::new(loc, (new_w, new_h).into())));
+        }
+        data.shell.mark_backdrop_dirty();
+    }
+
+    fn relative_motion(
+        &mut self,
+        data: &mut RageState,
+        handle: &mut PointerInnerHandle<'_, RageState>,
+        focus: Option<(<RageState as smithay::input::SeatHandler>::PointerFocus, Point<f64, Logical>)>,
+        event: &RelativeMotionEvent,
+    ) {
+        handle.relative_motion(data, focus, event);
+    }
+
+    fn button(
+        &mut self,
+        data: &mut RageState,
+        handle: &mut PointerInnerHandle<'_, RageState>,
+        event: &ButtonEvent,
+    ) {
+        handle.button(data, event);
+        if handle.current_pressed().is_empty() && event.state == ButtonState::Released {
+            handle.unset_grab(self, data, event.serial, event.time, true);
+        }
+    }
+
+    fn axis(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, details: AxisFrame) {
+        handle.axis(data, details);
+    }
+
+    fn frame(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>) {
+        handle.frame(data);
+    }
+
+    fn gesture_swipe_begin(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GestureSwipeBeginEvent) {
+        handle.gesture_swipe_begin(data, event);
+    }
+    fn gesture_swipe_update(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GestureSwipeUpdateEvent) {
+        handle.gesture_swipe_update(data, event);
+    }
+    fn gesture_swipe_end(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GestureSwipeEndEvent) {
+        handle.gesture_swipe_end(data, event);
+    }
+    fn gesture_pinch_begin(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GesturePinchBeginEvent) {
+        handle.gesture_pinch_begin(data, event);
+    }
+    fn gesture_pinch_update(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GesturePinchUpdateEvent) {
+        handle.gesture_pinch_update(data, event);
+    }
+    fn gesture_pinch_end(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GesturePinchEndEvent) {
+        handle.gesture_pinch_end(data, event);
+    }
+    fn gesture_hold_begin(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GestureHoldBeginEvent) {
+        handle.gesture_hold_begin(data, event);
+    }
+    fn gesture_hold_end(&mut self, data: &mut RageState, handle: &mut PointerInnerHandle<'_, RageState>, event: &GestureHoldEndEvent) {
+        handle.gesture_hold_end(data, event);
+    }
+
+    fn start_data(&self) -> &GrabStartData<RageState> {
+        &self.start_data
+    }
+
+    fn unset(&mut self, _data: &mut RageState) {
+        if let Some(tl) = self.window.toplevel() {
+            tl.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Resizing);
+            });
+            tl.send_configure();
+        }
+    }
+}

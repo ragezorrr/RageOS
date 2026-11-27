@@ -1,0 +1,351 @@
+//! Central visual design tokens for RageOS.
+//!
+//! All compositor shell elements (top bar, dock, control center, launcher, lock screen)
+//! and native `rage-ui` applications read from these tokens to guarantee 1:1 visual parity.
+
+use serde::{Deserialize, Serialize};
+
+/// Active system color scheme.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ThemeMode {
+    #[default]
+    Light,
+    Dark,
+}
+
+impl ThemeMode {
+    pub fn toggled(self) -> Self {
+        match self {
+            Self::Light => Self::Dark,
+            Self::Dark => Self::Light,
+        }
+    }
+}
+
+/// RGBA color normalized to `[0.0, 1.0]` for GPU shaders and UI toolkits.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Color {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+    pub a: f32,
+}
+
+impl Color {
+    pub const fn from_rgba8(r: u8, g: u8, b: u8, a: u8) -> Self {
+        Self {
+            r: r as f32 / 255.0,
+            g: g as f32 / 255.0,
+            b: b as f32 / 255.0,
+            a: a as f32 / 255.0,
+        }
+    }
+
+    pub const fn from_rgb_hex(hex: u32) -> Self {
+        Self::from_rgba8(
+            ((hex >> 16) & 0xFF) as u8,
+            ((hex >> 8) & 0xFF) as u8,
+            (hex & 0xFF) as u8,
+            255,
+        )
+    }
+
+    pub const fn with_alpha(self, alpha: f32) -> Self {
+        Self { a: alpha, ..self }
+    }
+
+    pub const fn to_array(self) -> [f32; 4] {
+        [self.r, self.g, self.b, self.a]
+    }
+}
+
+/// System accent presets aligned with the core 7-color palette.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AccentPreset {
+    #[default]
+    Blue = 0,
+    Red = 1,
+    Green = 2,
+    Purple = 3,
+    Pink = 4,
+    Orange = 5,
+    Grey = 6,
+}
+
+impl AccentPreset {
+    pub const ALL: [Self; 7] = [
+        Self::Blue,
+        Self::Red,
+        Self::Green,
+        Self::Purple,
+        Self::Pink,
+        Self::Orange,
+        Self::Grey,
+    ];
+
+    pub const fn from_index(idx: u8) -> Self {
+        match idx {
+            1 => Self::Red,
+            2 => Self::Green,
+            3 => Self::Purple,
+            4 => Self::Pink,
+            5 => Self::Orange,
+            6 => Self::Grey,
+            _ => Self::Blue,
+        }
+    }
+
+    pub const fn color(self) -> Color {
+        match self {
+            Self::Blue => Color::from_rgb_hex(0x3385FF),
+            Self::Red => Color::from_rgb_hex(0xFF5C6D),
+            Self::Green => Color::from_rgb_hex(0x35BF56),
+            Self::Purple => Color::from_rgb_hex(0x8266FF),
+            Self::Pink => Color::from_rgb_hex(0xCA64AC),
+            Self::Orange => Color::from_rgb_hex(0xFEA042),
+            Self::Grey => Color::from_rgb_hex(0x4F596B),
+        }
+    }
+}
+
+/// Resolved semantic color palette for a theme mode and accent.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Palette {
+    pub window_bg: Color,
+    pub window_translucent_bg: Color,
+    pub window_inactive_bg: Color,
+    pub surface_bg: Color,
+    pub alt_surface_bg: Color,
+    pub elevated_bg: Color,
+    pub shell_glass_bg: Color,
+    pub shell_border: Color,
+    pub text_primary: Color,
+    pub text_secondary: Color,
+    pub placeholder_text: Color,
+    pub separator: Color,
+    pub header_separator: Color,
+    pub accent: Color,
+    pub destructive: Color,
+    pub control_border: Color,
+    pub desktop_fallback_bg: Color,
+}
+
+impl Palette {
+    pub const fn resolve(mode: ThemeMode, accent: AccentPreset) -> Self {
+        let accent_color = accent.color();
+        match mode {
+            ThemeMode::Light => Self {
+                window_bg: Color::from_rgb_hex(0xF5F6FA),
+                window_translucent_bg: Color::from_rgba8(245, 246, 250, 204),
+                window_inactive_bg: Color::from_rgba8(245, 246, 250, 230),
+                surface_bg: Color::from_rgb_hex(0xFFFFFF),
+                alt_surface_bg: Color::from_rgb_hex(0xF2F4F5),
+                elevated_bg: Color::from_rgba8(255, 255, 255, 242),
+                shell_glass_bg: Color::from_rgba8(255, 255, 255, 153),
+                shell_border: Color::from_rgba8(0, 0, 0, 36),
+                text_primary: Color::from_rgb_hex(0x323238),
+                text_secondary: Color::from_rgb_hex(0x64646E),
+                placeholder_text: Color::from_rgba8(50, 50, 56, 102),
+                separator: Color::from_rgba8(90, 94, 108, 48),
+                header_separator: Color::from_rgba8(50, 50, 56, 36),
+                accent: accent_color,
+                destructive: Color::from_rgb_hex(0xD92D20),
+                control_border: Color::from_rgba8(50, 50, 56, 51),
+                desktop_fallback_bg: Color::from_rgb_hex(0x2B8ADA),
+            },
+            ThemeMode::Dark => Self {
+                window_bg: Color::from_rgb_hex(0x1C1C1D),
+                window_translucent_bg: Color::from_rgba8(28, 28, 29, 217),
+                window_inactive_bg: Color::from_rgba8(28, 28, 29, 235),
+                surface_bg: Color::from_rgb_hex(0x2C2C2D),
+                alt_surface_bg: Color::from_rgb_hex(0x3C3C3D),
+                elevated_bg: Color::from_rgba8(43, 43, 48, 242),
+                shell_glass_bg: Color::from_rgba8(43, 43, 48, 153),
+                shell_border: Color::from_rgba8(255, 255, 255, 36),
+                text_primary: Color::from_rgb_hex(0xFFFFFF),
+                text_secondary: Color::from_rgb_hex(0xA6ABB6),
+                placeholder_text: Color::from_rgba8(255, 255, 255, 102),
+                separator: Color::from_rgba8(136, 136, 136, 77),
+                header_separator: Color::from_rgba8(255, 255, 255, 31),
+                accent: accent_color,
+                destructive: Color::from_rgb_hex(0xFF453A),
+                control_border: Color::from_rgba8(255, 255, 255, 71),
+                desktop_fallback_bg: Color::from_rgb_hex(0x162238),
+            },
+        }
+    }
+}
+
+/// Shared corner radii, border widths, continuous-corner flags, and blur intensities.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Geometry {
+    pub window_radius: f32,
+    pub huge_radius: f32,
+    pub card_radius: f32,
+    pub medium_radius: f32,
+    pub control_radius: f32,
+    pub dock_radius: f32,
+    pub titlebar_height: f32,
+    pub window_button_size: f32,
+    pub blur_radius: f32,
+    pub border_width: f32,
+    pub continuous_corners: bool,
+    pub colored_window_controls: bool,
+}
+
+impl Default for Geometry {
+    fn default() -> Self {
+        Self {
+            window_radius: 14.0,
+            huge_radius: 14.0,
+            card_radius: 12.0,
+            medium_radius: 10.0,
+            control_radius: 8.0,
+            dock_radius: 28.0,
+            titlebar_height: 40.0,
+            window_button_size: 22.0,
+            blur_radius: 30.0,
+            border_width: 1.0,
+            continuous_corners: true,
+            colored_window_controls: false,
+        }
+    }
+}
+
+/// Dock layout mode matching Settings -> Dock options.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DockStyle {
+    #[default]
+    Floating,
+    FullPanel,
+}
+
+/// Window control button alignment.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WindowButtonsSide {
+    #[default]
+    Left,
+    Right,
+}
+
+/// Shell panel dimensions (logical pixels).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ShellMetrics {
+    pub topbar_height: i32,
+    pub dock_height: i32,
+    pub dock_bottom_margin: i32,
+    pub dock_icon_size: i32,
+    pub dock_padding_x: i32,
+    pub dock_style: DockStyle,
+    pub dock_auto_hide: bool,
+    pub buttons_side: WindowButtonsSide,
+}
+
+impl Default for ShellMetrics {
+    fn default() -> Self {
+        Self {
+            topbar_height: 32,
+            dock_height: 86,
+            dock_bottom_margin: 5,
+            dock_icon_size: 54,
+            dock_padding_x: 16,
+            dock_style: DockStyle::Floating,
+            dock_auto_hide: false,
+            buttons_side: WindowButtonsSide::Left,
+        }
+    }
+}
+
+/// Desktop behavior preferences synchronized between Settings, Daemons, and Compositor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DesktopPrefs {
+    pub show_battery: bool,
+    pub show_wifi: bool,
+    pub show_search: bool,
+    pub clock_24h: bool,
+    pub dnd_enabled: bool,
+    pub notif_banners: bool,
+    pub notif_lockscreen: bool,
+    pub night_color: bool,
+    pub natural_scroll: bool,
+    pub tap_to_click: bool,
+    pub pointer_speed: u8,
+    pub display_scale_pct: u16,
+}
+
+impl Default for DesktopPrefs {
+    fn default() -> Self {
+        Self {
+            show_battery: true,
+            show_wifi: true,
+            show_search: true,
+            clock_24h: true,
+            dnd_enabled: false,
+            notif_banners: true,
+            notif_lockscreen: true,
+            night_color: false,
+            natural_scroll: true,
+            tap_to_click: true,
+            pointer_speed: 50,
+            display_scale_pct: 100,
+        }
+    }
+}
+
+/// Complete active theme configuration distributed across the OS.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RageTheme {
+    pub mode: ThemeMode,
+    pub accent: AccentPreset,
+    pub geometry: Geometry,
+    pub shell: ShellMetrics,
+    pub prefs: DesktopPrefs,
+    pub font_family: String,
+    pub font_size_pt: f32,
+    pub icon_theme: String,
+    pub wallpaper_path: String,
+}
+
+impl Default for RageTheme {
+    fn default() -> Self {
+        Self {
+            mode: ThemeMode::Light,
+            accent: AccentPreset::Blue,
+            geometry: Geometry::default(),
+            shell: ShellMetrics::default(),
+            prefs: DesktopPrefs::default(),
+            font_family: "Inter".to_string(),
+            font_size_pt: 9.0,
+            icon_theme: "RageOS".to_string(),
+            wallpaper_path: "default.jpg".to_string(),
+        }
+    }
+}
+
+impl RageTheme {
+    pub fn palette(&self) -> Palette {
+        Palette::resolve(self.mode, self.accent)
+    }
+
+    pub fn base_font_px(&self) -> f32 {
+        self.font_size_pt * 4.0 / 3.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_light_and_dark_palettes() {
+        let mut theme = RageTheme::default();
+        assert_eq!(theme.mode, ThemeMode::Light);
+        assert_eq!(theme.palette().window_bg, Color::from_rgb_hex(0xF5F6FA));
+        assert_eq!(theme.palette().accent, Color::from_rgb_hex(0x3385FF));
+
+        theme.mode = theme.mode.toggled();
+        assert_eq!(theme.mode, ThemeMode::Dark);
+        assert_eq!(theme.palette().window_bg, Color::from_rgb_hex(0x1C1C1D));
+        assert_eq!(AccentPreset::from_index(3), AccentPreset::Purple);
+    }
+}

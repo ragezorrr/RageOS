@@ -1,0 +1,25 @@
+//! Native Wayland UI toolkit for RageOS with continuous superellipse geometry,
+//! pure-Rust SVG/image rendering, animation curves, and 1:1 visual parity with `rage-theme`.
+
+pub mod animation;
+pub mod app;
+pub mod auth_ui;
+pub mod canvas;
+pub mod icons;
+pub mod media;
+pub mod widgets;
+
+pub use animation::{AnimatedValue, AnimationState, Easing};
+pub use app::{
+    apply_theme_snapshot, clipboard_get, clipboard_set, run_app, KeyInput, RageApp, UiContext,
+};
+pub use auth_ui::{render_auth_screen, AuthClickAction, AuthHitRegions, AuthModel};
+pub use canvas::{Canvas, FontCache};
+pub use icons::{draw_glyph_icon, draw_squircle_icon, IconKind};
+pub use media::{
+    load_cached_icon, load_image_file, render_svg_bytes, resolve_asset_path, save_rgba_png,
+    PremulImage,
+};
+pub use rage_proto::ThemeSnapshot;
+pub use smithay_client_toolkit::seat::keyboard::Keysym;
+pub use widgets::{ActionValue, Rect, UiInteraction, Widget, WidgetAction, WindowOp};

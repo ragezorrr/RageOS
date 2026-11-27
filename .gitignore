@@ -1,0 +1,26 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Local reference checkout (never committed)
+/reference/
+
+# Arch Linux packaging, local repo, and ISO build artifacts
+/packaging/arch/.makepkg-work/
+/packaging/arch/src/
+/packaging/arch/pkg/
+/packaging/arch/repo/
+/packaging/arch/work/
+/packaging/arch/out/
+/packaging/arch/*.pkg.tar.*
+/packaging/arch/*.log
+*.iso
+*.qcow2
+
+# Editor & OS files
+.DS_Store
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
