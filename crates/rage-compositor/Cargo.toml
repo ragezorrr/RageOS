@@ -18,6 +18,7 @@ calloop.workspace = true
 drm.workspace = true
 drm-fourcc.workspace = true
 input.workspace = true
+libc.workspace = true
 rustix.workspace = true
 winit.workspace = true
 tracing.workspace = true

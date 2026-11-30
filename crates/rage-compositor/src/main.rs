@@ -7,6 +7,7 @@ mod shaders;
 mod shell;
 mod shell_ui;
 mod state;
+mod wm_ui;
 mod xwayland;
 
 use tracing::info;

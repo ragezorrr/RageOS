@@ -22,6 +22,22 @@ pub struct MoveSurfaceGrab {
     pub start_data: GrabStartData<RageState>,
     pub window: Window,
     pub initial_window_loc: Point<i32, Logical>,
+    snap_zone: Option<crate::handlers::WindowSnap>,
+}
+
+impl MoveSurfaceGrab {
+    pub fn new(
+        start_data: GrabStartData<RageState>,
+        window: Window,
+        initial_window_loc: Point<i32, Logical>,
+    ) -> Self {
+        Self {
+            start_data,
+            window,
+            initial_window_loc,
+            snap_zone: None,
+        }
+    }
 }
 
 impl PointerGrab<RageState> for MoveSurfaceGrab {
@@ -41,6 +57,41 @@ impl PointerGrab<RageState> for MoveSurfaceGrab {
         );
         data.space.map_element(self.window.clone(), new_loc, false);
         data.shell.mark_backdrop_dirty();
+
+        let work = data.work_area();
+        let px = event.location.x as f32;
+        let py = event.location.y as f32;
+        let out_w = data.shell.output_size.w.max(1) as f32;
+        let top = work.loc.y as f32;
+        let work_h = work.size.h.max(1) as f32;
+        let half_w = (work.size.w / 2).max(320) as f32;
+        let margin = 8.0_f32;
+
+        let preview = if px <= 14.0 {
+            Some((
+                crate::handlers::WindowSnap::Left,
+                rage_ui::Rect::new(margin, top + margin, half_w - margin * 1.5, work_h - margin * 2.0),
+            ))
+        } else if px >= out_w - 14.0 {
+            Some((
+                crate::handlers::WindowSnap::Right,
+                rage_ui::Rect::new(
+                    half_w + margin * 0.5,
+                    top + margin,
+                    (work.size.w as f32 - half_w) - margin * 1.5,
+                    work_h - margin * 2.0,
+                ),
+            ))
+        } else if py <= top + 8.0 {
+            Some((
+                crate::handlers::WindowSnap::Maximize,
+                rage_ui::Rect::new(margin, top + margin, work.size.w as f32 - margin * 2.0, work_h - margin * 2.0),
+            ))
+        } else {
+            None
+        };
+        self.snap_zone = preview.map(|(z, _)| z);
+        data.shell.set_snap_preview(preview);
     }
 
     fn relative_motion(
@@ -102,7 +153,12 @@ impl PointerGrab<RageState> for MoveSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut RageState) {}
+    fn unset(&mut self, data: &mut RageState) {
+        data.shell.set_snap_preview(None);
+        if let Some(zone) = self.snap_zone.take() {
+            data.snap_window(&self.window, zone);
+        }
+    }
 }
 
 pub struct ResizeSurfaceGrab {

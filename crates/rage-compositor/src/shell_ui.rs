@@ -1945,6 +1945,10 @@ pub fn render_overlay_buffer(
             let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
             Some((Rect::new(0.0, 0.0, wf, hf), buf))
         }
+        ActiveOverlay::WindowSwitcher
+        | ActiveOverlay::Overview
+        | ActiveOverlay::ClipboardHistory
+        | ActiveOverlay::NotResponding => None,
     }
 }
 

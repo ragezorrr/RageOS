@@ -57,6 +57,11 @@ use crate::{
         PolkitDialogRegions, ScreenshotToolbarRegions, ToastHitRegions, TopBarRegions,
         DOCK_HORIZ_OVERHANG, DOCK_TOOLTIP_HEADROOM,
     },
+    wm_ui::{
+        render_clipboard_buffer, render_not_responding_buffer, render_overview_buffer,
+        render_switcher_buffer, ClipboardEntry, ClipboardLayout, HotCorner, NotRespondingLayout,
+        NotRespondingState, OverviewCard, OverviewLayout, SwitcherEntry, SwitcherLayout,
+    },
 };
 #[cfg(test)]
 use crate::shell_ui::dock_slot_magnification;
@@ -79,6 +84,10 @@ pub enum ActiveOverlay {
     LockScreen,
     PolkitAuth,
     ScreenshotSelect,
+    WindowSwitcher,
+    Overview,
+    ClipboardHistory,
+    NotResponding,
 }
 
 /// Interactive capture target mode inside `ActiveOverlay::ScreenshotSelect`.
@@ -197,6 +206,10 @@ pub enum PopupAction {
     MaximizeFocused,
     CloseFocused,
     ToggleLauncher,
+    OpenOverview,
+    ToggleShowDesktop,
+    OpenClipboardHistory,
+    SwitchWorkspace(usize),
     ToggleDockAutoHide,
     ToggleDockMagnify,
     ToggleDarkMode,
@@ -556,6 +569,14 @@ pub struct ShellClickResult {
     pub dock_magnify_changed: Option<bool>,
     pub tray_click: Option<TrayClickAction>,
     pub tray_menu_event: Option<(String, String, i32)>,
+    pub focus_window_key: Option<u32>,
+    pub close_window_key: Option<u32>,
+    pub switch_workspace: Option<usize>,
+    pub open_overview: bool,
+    pub toggle_show_desktop: bool,
+    pub clipboard_select: Option<String>,
+    pub force_quit_window_key: Option<u32>,
+    pub wait_not_responding: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -602,6 +623,11 @@ pub struct ShellState {
     nc_id: Id,
     osd_id: Id,
     folder_id: Id,
+    switcher_id: Id,
+    overview_id: Id,
+    clipboard_id: Id,
+    not_resp_id: Id,
+    snap_preview_id: Id,
     toast_ids: Vec<Id>,
     wallpaper_elem: Option<PixelShaderElement>,
     wallpaper_buf: Option<MemoryRenderBuffer>,
@@ -663,6 +689,25 @@ pub struct ShellState {
     launchpad_item_count: usize,
     launchpad_folder_len: usize,
     lock_auth_rx: Option<mpsc::Receiver<bool>>,
+    pub snap_preview: Option<(crate::handlers::WindowSnap, Rect)>,
+    pub active_workspace: usize,
+    pub workspace_counts: [usize; 4],
+    pub switcher_entries: Vec<SwitcherEntry>,
+    pub switcher_selected: usize,
+    last_switcher_hover: Option<usize>,
+    pub overview_cards: Vec<OverviewCard>,
+    pub overview_selected: Option<usize>,
+    last_overview_hover: Option<usize>,
+    pub clipboard_entries: Vec<ClipboardEntry>,
+    pub clipboard_selected: usize,
+    last_clipboard_hover: Option<usize>,
+    pub not_responding: Option<NotRespondingState>,
+    last_not_resp_hover: Option<u8>,
+    pub pending_focus_window_key: Option<u32>,
+    pub pending_clipboard_select: Option<String>,
+    pub pending_hot_corner: Option<HotCorner>,
+    hot_corner_enter: Option<(HotCorner, Instant)>,
+    hot_corner_fired: bool,
     last_backdrop_update: Instant,
     last_clock_tick: Instant,
     backdrop_tiers_valid: bool,
@@ -936,6 +981,11 @@ impl ShellState {
             nc_id: Id::new(),
             osd_id: Id::new(),
             folder_id: Id::new(),
+            switcher_id: Id::new(),
+            overview_id: Id::new(),
+            clipboard_id: Id::new(),
+            not_resp_id: Id::new(),
+            snap_preview_id: Id::new(),
             toast_ids: (0..6).map(|_| Id::new()).collect(),
             wallpaper_elem: None,
             wallpaper_buf: None,
@@ -997,6 +1047,25 @@ impl ShellState {
             launchpad_item_count: 0,
             launchpad_folder_len: 0,
             lock_auth_rx: None,
+            snap_preview: None,
+            active_workspace: 0,
+            workspace_counts: [0; 4],
+            switcher_entries: Vec::new(),
+            switcher_selected: 0,
+            last_switcher_hover: None,
+            overview_cards: Vec::new(),
+            overview_selected: None,
+            last_overview_hover: None,
+            clipboard_entries: Vec::new(),
+            clipboard_selected: 0,
+            last_clipboard_hover: None,
+            not_responding: None,
+            last_not_resp_hover: None,
+            pending_focus_window_key: None,
+            pending_clipboard_select: None,
+            pending_hot_corner: None,
+            hot_corner_enter: None,
+            hot_corner_fired: false,
             last_backdrop_update: now - Duration::from_secs(1),
             last_clock_tick: now,
             backdrop_tiers_valid: false,
@@ -1243,7 +1312,12 @@ impl ShellState {
         self.last_popup_hover = None;
         self.last_launcher_hover = None;
         self.last_lock_hover = 0;
+        self.last_switcher_hover = None;
+        self.last_overview_hover = None;
+        self.last_clipboard_hover = None;
+        self.last_not_resp_hover = None;
         self.last_overlay_hovered = false;
+        self.hot_corner_enter = None;
         self.lock_auth_rx = None;
         let next = if self.overlay == target {
             ActiveOverlay::None
@@ -1727,6 +1801,18 @@ impl ShellState {
             self.trigger_apps_refresh_async(false);
         }
 
+        let mut hot_corner_waiting = false;
+        if let Some((corner, entered_at)) = self.hot_corner_enter {
+            if !self.hot_corner_fired {
+                if now.duration_since(entered_at) >= Duration::from_millis(240) {
+                    self.hot_corner_fired = true;
+                    self.pending_hot_corner = Some(corner);
+                } else {
+                    hot_corner_waiting = true;
+                }
+            }
+        }
+
         if dock_changed {
             self.dock_dirty = true;
         }
@@ -1741,6 +1827,7 @@ impl ShellState {
         }
         dock_changed
             || waiting_dwell
+            || hot_corner_waiting
             || overlay_changed
             || toasts_changed
             || osd_changed
@@ -1748,6 +1835,152 @@ impl ShellState {
             || vol_changed
             || status_changed
             || lock_auth_pending
+    }
+
+    pub fn set_snap_preview(&mut self, preview: Option<(crate::handlers::WindowSnap, Rect)>) {
+        if self.snap_preview != preview {
+            self.snap_preview = preview;
+            self.backdrop_dirty = true;
+        }
+    }
+
+    pub fn set_active_workspace(&mut self, active: usize, counts: [usize; 4]) {
+        self.active_workspace = active.min(3);
+        self.workspace_counts = counts;
+        if self.overlay == ActiveOverlay::Overview {
+            self.overlay_dirty = true;
+        }
+    }
+
+    pub fn take_hot_corner_trigger(&mut self) -> Option<HotCorner> {
+        self.pending_hot_corner.take()
+    }
+
+    pub fn push_clipboard_entry(&mut self, raw: String) {
+        let cleaned = raw.trim_matches('\0').to_string();
+        if cleaned.trim().is_empty() {
+            return;
+        }
+        if self.clipboard_entries.first().is_some_and(|e| e.text == cleaned) {
+            return;
+        }
+        self.clipboard_entries.retain(|e| e.text != cleaned);
+        let preview = cleaned
+            .lines()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let char_count = cleaned.chars().count();
+        self.clipboard_entries.insert(
+            0,
+            ClipboardEntry {
+                text: cleaned,
+                preview,
+                char_count,
+            },
+        );
+        self.clipboard_entries.truncate(20);
+        self.clipboard_selected = 0;
+        if self.overlay == ActiveOverlay::ClipboardHistory {
+            self.overlay_dirty = true;
+        }
+    }
+
+    pub fn open_window_switcher(&mut self, entries: Vec<SwitcherEntry>, reverse: bool) {
+        if entries.is_empty() {
+            return;
+        }
+        self.open_menu = None;
+        self.switcher_entries = entries;
+        self.switcher_selected = if self.switcher_entries.len() == 1 {
+            0
+        } else if reverse {
+            self.switcher_entries.len() - 1
+        } else {
+            1
+        };
+        self.last_switcher_hover = None;
+        self.overlay = ActiveOverlay::WindowSwitcher;
+        self.overlay_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    pub fn step_window_switcher(&mut self, reverse: bool) {
+        if self.switcher_entries.is_empty() {
+            return;
+        }
+        let n = self.switcher_entries.len();
+        self.switcher_selected = if reverse {
+            (self.switcher_selected + n - 1) % n
+        } else {
+            (self.switcher_selected + 1) % n
+        };
+        self.overlay_dirty = true;
+    }
+
+    pub fn take_switcher_commit(&mut self) -> Option<u32> {
+        if self.overlay != ActiveOverlay::WindowSwitcher {
+            return None;
+        }
+        let key = self
+            .switcher_entries
+            .get(self.switcher_selected)
+            .map(|e| e.window_key);
+        self.overlay = ActiveOverlay::None;
+        self.switcher_entries.clear();
+        self.last_switcher_hover = None;
+        self.overlay_dirty = true;
+        self.ui_dirty = true;
+        key
+    }
+
+    pub fn open_overview(&mut self, active_ws: usize, ws_counts: [usize; 4], cards: Vec<OverviewCard>) {
+        self.open_menu = None;
+        self.active_workspace = active_ws.min(3);
+        self.workspace_counts = ws_counts;
+        self.overview_cards = cards;
+        self.overview_selected = (!self.overview_cards.is_empty()).then_some(0);
+        self.last_overview_hover = None;
+        self.overlay = ActiveOverlay::Overview;
+        self.overlay_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    pub fn refresh_overview(&mut self, active_ws: usize, ws_counts: [usize; 4], cards: Vec<OverviewCard>) {
+        self.active_workspace = active_ws.min(3);
+        self.workspace_counts = ws_counts;
+        self.overview_cards = cards;
+        self.overview_selected = self
+            .overview_selected
+            .filter(|i| *i < self.overview_cards.len())
+            .or_else(|| (!self.overview_cards.is_empty()).then_some(0));
+        if self.overlay == ActiveOverlay::Overview {
+            self.overlay_dirty = true;
+        }
+    }
+
+    pub fn show_not_responding(&mut self, nr: NotRespondingState) {
+        self.open_menu = None;
+        self.not_responding = Some(nr);
+        self.last_not_resp_hover = None;
+        self.overlay = ActiveOverlay::NotResponding;
+        self.overlay_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    pub fn dismiss_not_responding_for(&mut self, window_key: u32) {
+        if self
+            .not_responding
+            .as_ref()
+            .is_some_and(|n| n.window_key == window_key)
+        {
+            self.not_responding = None;
+            if self.overlay == ActiveOverlay::NotResponding {
+                self.overlay = ActiveOverlay::None;
+                self.ui_dirty = true;
+            }
+        }
     }
 
     pub fn mark_backdrop_dirty(&mut self) {
@@ -2941,6 +3174,100 @@ impl ShellState {
                 }
                 self.last_overlay_hovered = inside;
             }
+            ActiveOverlay::WindowSwitcher => {
+                let sl = SwitcherLayout::compute(
+                    self.output_size.w as f32,
+                    self.output_size.h as f32,
+                    self.switcher_entries.len(),
+                    self.switcher_selected,
+                );
+                let hov = sl
+                    .card_rects
+                    .iter()
+                    .position(|r| r.contains(px, py))
+                    .map(|i| sl.start_idx + i);
+                if hov != self.last_switcher_hover {
+                    self.last_switcher_hover = hov;
+                    self.overlay_dirty = true;
+                }
+            }
+            ActiveOverlay::Overview => {
+                let ol = OverviewLayout::compute(
+                    self.output_size.w as f32,
+                    self.output_size.h as f32,
+                    4,
+                    self.overview_cards.len(),
+                );
+                let hov = ol.hover_target(px, py);
+                if hov != self.last_overview_hover {
+                    self.last_overview_hover = hov;
+                    self.overlay_dirty = true;
+                }
+            }
+            ActiveOverlay::ClipboardHistory => {
+                let cl = ClipboardLayout::compute(
+                    self.output_size.w as f32,
+                    self.output_size.h as f32,
+                    self.clipboard_entries.len(),
+                );
+                let hov = if cl.clear_btn.contains(px, py) {
+                    Some(100)
+                } else {
+                    cl.item_rects.iter().position(|r| r.contains(px, py))
+                };
+                if hov != self.last_clipboard_hover {
+                    self.last_clipboard_hover = hov;
+                    self.overlay_dirty = true;
+                }
+            }
+            ActiveOverlay::NotResponding => {
+                let nl = NotRespondingLayout::compute(
+                    self.output_size.w as f32,
+                    self.output_size.h as f32,
+                );
+                let hov = if nl.wait_btn.contains(px, py) {
+                    Some(1)
+                } else if nl.force_quit_btn.contains(px, py) {
+                    Some(2)
+                } else {
+                    None
+                };
+                if hov != self.last_not_resp_hover {
+                    self.last_not_resp_hover = hov;
+                    self.overlay_dirty = true;
+                }
+            }
+        }
+
+        if !panels_hidden
+            && self.overlay == ActiveOverlay::None
+            && self.open_menu.is_none()
+            && self.snap_preview.is_none()
+        {
+            let out_w = self.output_size.w.max(1) as f32;
+            let out_h = self.output_size.h.max(1) as f32;
+            let corner = if px <= 4.0 && py <= 4.0 {
+                Some(HotCorner::TopLeft)
+            } else if px >= out_w - 5.0 && py >= out_h - 5.0 {
+                Some(HotCorner::BottomRight)
+            } else {
+                None
+            };
+            match corner {
+                Some(c) => {
+                    if self.hot_corner_enter.is_none_or(|(prev, _)| prev != c) {
+                        self.hot_corner_enter = Some((c, Instant::now()));
+                        self.hot_corner_fired = false;
+                    }
+                }
+                None => {
+                    self.hot_corner_enter = None;
+                    self.hot_corner_fired = false;
+                }
+            }
+        } else {
+            self.hot_corner_enter = None;
+            self.hot_corner_fired = false;
         }
 
         if self.overlay == ActiveOverlay::ControlCenter && self.cc_subpanel == ControlCenterSubpanel::Main {
@@ -3186,6 +3513,122 @@ impl ShellState {
             };
         }
 
+        if self.overlay == ActiveOverlay::NotResponding {
+            let nl = NotRespondingLayout::compute(
+                self.output_size.w as f32,
+                self.output_size.h as f32,
+            );
+            let mut res = ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+            if nl.wait_btn.contains(px, py) {
+                self.overlay = ActiveOverlay::None;
+                self.not_responding = None;
+                res.wait_not_responding = true;
+                self.ui_dirty = true;
+            } else if nl.force_quit_btn.contains(px, py) {
+                if let Some(nr) = self.not_responding.take() {
+                    res.force_quit_window_key = Some(nr.window_key);
+                }
+                self.overlay = ActiveOverlay::None;
+                self.ui_dirty = true;
+            }
+            return res;
+        }
+
+        if self.overlay == ActiveOverlay::WindowSwitcher {
+            let sl = SwitcherLayout::compute(
+                self.output_size.w as f32,
+                self.output_size.h as f32,
+                self.switcher_entries.len(),
+                self.switcher_selected,
+            );
+            let mut res = ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+            if let Some(vis_idx) = sl.card_rects.iter().position(|r| r.contains(px, py)) {
+                if let Some(entry) = self.switcher_entries.get(sl.start_idx + vis_idx) {
+                    res.focus_window_key = Some(entry.window_key);
+                }
+            }
+            self.overlay = ActiveOverlay::None;
+            self.switcher_entries.clear();
+            self.last_switcher_hover = None;
+            self.ui_dirty = true;
+            return res;
+        }
+
+        if self.overlay == ActiveOverlay::ClipboardHistory {
+            let cl = ClipboardLayout::compute(
+                self.output_size.w as f32,
+                self.output_size.h as f32,
+                self.clipboard_entries.len(),
+            );
+            let mut res = ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+            if cl.clear_btn.contains(px, py) {
+                self.clipboard_entries.clear();
+                self.clipboard_selected = 0;
+                self.overlay_dirty = true;
+                return res;
+            }
+            if let Some(idx) = cl.item_rects.iter().position(|r| r.contains(px, py)) {
+                if let Some(entry) = self.clipboard_entries.get(idx) {
+                    res.clipboard_select = Some(entry.text.clone());
+                }
+                self.overlay = ActiveOverlay::None;
+                self.ui_dirty = true;
+                return res;
+            }
+            self.overlay = ActiveOverlay::None;
+            self.ui_dirty = true;
+            return res;
+        }
+
+        if self.overlay == ActiveOverlay::Overview {
+            let ol = OverviewLayout::compute(
+                self.output_size.w as f32,
+                self.output_size.h as f32,
+                4,
+                self.overview_cards.len(),
+            );
+            let mut res = ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+            for (ws, pill) in ol.workspace_pills.iter().enumerate() {
+                if pill.contains(px, py) {
+                    res.switch_workspace = Some(ws);
+                    return res;
+                }
+            }
+            for (idx, (card_r, close_r)) in ol.cards.iter().enumerate() {
+                if close_r.contains(px, py) {
+                    if let Some(card) = self.overview_cards.get(idx) {
+                        res.close_window_key = Some(card.window_key);
+                    }
+                    return res;
+                }
+                if card_r.contains(px, py) {
+                    if let Some(card) = self.overview_cards.get(idx) {
+                        res.focus_window_key = Some(card.window_key);
+                    }
+                    self.overlay = ActiveOverlay::None;
+                    self.overview_cards.clear();
+                    self.ui_dirty = true;
+                    return res;
+                }
+            }
+            self.overlay = ActiveOverlay::None;
+            self.overview_cards.clear();
+            self.ui_dirty = true;
+            return res;
+        }
+
         // Open floating PopupMenu gets priority over panels underneath
         let mut dismissed_menu_tag: Option<String> = None;
         if let Some(menu) = self.open_menu.clone() {
@@ -3296,9 +3739,12 @@ impl ShellState {
                         PopupMenuItem::item("Close Window", PopupAction::CloseFocused),
                     ],
                     "Edit" => vec![
+                        PopupMenuItem::item("Clipboard History...", PopupAction::OpenClipboardHistory),
+                        PopupMenuItem::separator(),
                         PopupMenuItem::item("Preferences...", PopupAction::LaunchExec("rage-settings".into())),
                     ],
                     "View" => vec![
+                        PopupMenuItem::item("Overview", PopupAction::OpenOverview),
                         PopupMenuItem::item("Toggle Dark Appearance", PopupAction::ToggleDarkMode),
                         PopupMenuItem::item(
                             if self.dock_auto_hide { "Show Dock Always" } else { "Auto-Hide Dock" },
@@ -3306,6 +3752,13 @@ impl ShellState {
                         ),
                     ],
                     _ => vec![
+                        PopupMenuItem::item("Overview & Workspaces", PopupAction::OpenOverview),
+                        PopupMenuItem::item("Show Desktop", PopupAction::ToggleShowDesktop),
+                        PopupMenuItem::item(
+                            format!("Next Desktop ({}/4)", ((self.active_workspace + 1) % 4) + 1),
+                            PopupAction::SwitchWorkspace((self.active_workspace + 1) % 4),
+                        ),
+                        PopupMenuItem::separator(),
                         PopupMenuItem::item("Minimize", PopupAction::MinimizeFocused),
                         PopupMenuItem::item("Zoom / Maximize", PopupAction::MaximizeFocused),
                         PopupMenuItem::separator(),
@@ -4072,6 +4525,30 @@ impl ShellState {
                     ..Default::default()
                 }
             }
+            PopupAction::OpenOverview => ShellClickResult {
+                consumed: true,
+                open_overview: true,
+                ..Default::default()
+            },
+            PopupAction::ToggleShowDesktop => ShellClickResult {
+                consumed: true,
+                toggle_show_desktop: true,
+                ..Default::default()
+            },
+            PopupAction::OpenClipboardHistory => {
+                self.toggle_overlay(ActiveOverlay::ClipboardHistory);
+                self.clipboard_selected = 0;
+                self.last_clipboard_hover = None;
+                ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
+            PopupAction::SwitchWorkspace(ws) => ShellClickResult {
+                consumed: true,
+                switch_workspace: Some(ws),
+                ..Default::default()
+            },
             PopupAction::ToggleDockAutoHide => {
                 self.dock_auto_hide = !self.dock_auto_hide;
                 theme.shell.dock_auto_hide = self.dock_auto_hide;
@@ -4287,6 +4764,79 @@ impl ShellState {
                 }
                 true
             }
+            ActiveOverlay::WindowSwitcher => {
+                if sym == keysyms::KEY_Escape.into() {
+                    self.overlay = ActiveOverlay::None;
+                    self.switcher_entries.clear();
+                    self.ui_dirty = true;
+                } else if sym == keysyms::KEY_Return.into() || sym == keysyms::KEY_KP_Enter.into() {
+                    if let Some(key) = self.take_switcher_commit() {
+                        self.pending_focus_window_key = Some(key);
+                    }
+                } else if sym == keysyms::KEY_Left.into() || sym == keysyms::KEY_ISO_Left_Tab.into() {
+                    self.step_window_switcher(true);
+                } else if sym == keysyms::KEY_Right.into() || sym == keysyms::KEY_Tab.into() {
+                    self.step_window_switcher(false);
+                }
+                true
+            }
+            ActiveOverlay::Overview => {
+                if sym == keysyms::KEY_Escape.into() {
+                    self.overlay = ActiveOverlay::None;
+                    self.overview_cards.clear();
+                    self.ui_dirty = true;
+                } else if sym == keysyms::KEY_Return.into() || sym == keysyms::KEY_KP_Enter.into() {
+                    if let Some(idx) = self.overview_selected {
+                        if let Some(card) = self.overview_cards.get(idx) {
+                            self.pending_focus_window_key = Some(card.window_key);
+                        }
+                    }
+                    self.overlay = ActiveOverlay::None;
+                    self.overview_cards.clear();
+                    self.ui_dirty = true;
+                } else if !self.overview_cards.is_empty() {
+                    let n = self.overview_cards.len();
+                    let cur = self.overview_selected.unwrap_or(0);
+                    if sym == keysyms::KEY_Left.into() || sym == keysyms::KEY_Up.into() {
+                        self.overview_selected = Some((cur + n - 1) % n);
+                        self.overlay_dirty = true;
+                    } else if sym == keysyms::KEY_Right.into() || sym == keysyms::KEY_Down.into() {
+                        self.overview_selected = Some((cur + 1) % n);
+                        self.overlay_dirty = true;
+                    }
+                }
+                true
+            }
+            ActiveOverlay::ClipboardHistory => {
+                if sym == keysyms::KEY_Escape.into() {
+                    self.overlay = ActiveOverlay::None;
+                    self.ui_dirty = true;
+                } else if sym == keysyms::KEY_Return.into() || sym == keysyms::KEY_KP_Enter.into() {
+                    if let Some(entry) = self.clipboard_entries.get(self.clipboard_selected) {
+                        self.pending_clipboard_select = Some(entry.text.clone());
+                    }
+                    self.overlay = ActiveOverlay::None;
+                    self.ui_dirty = true;
+                } else if !self.clipboard_entries.is_empty() {
+                    let visible = self.clipboard_entries.len().min(8);
+                    if sym == keysyms::KEY_Up.into() {
+                        self.clipboard_selected = (self.clipboard_selected + visible - 1) % visible;
+                        self.overlay_dirty = true;
+                    } else if sym == keysyms::KEY_Down.into() {
+                        self.clipboard_selected = (self.clipboard_selected + 1) % visible;
+                        self.overlay_dirty = true;
+                    }
+                }
+                true
+            }
+            ActiveOverlay::NotResponding => {
+                if sym == keysyms::KEY_Escape.into() {
+                    self.overlay = ActiveOverlay::None;
+                    self.not_responding = None;
+                    self.ui_dirty = true;
+                }
+                true
+            }
         }
     }
 
@@ -4370,41 +4920,83 @@ impl ShellState {
         }
 
         if self.overlay_dirty {
-            if self.overlay == ActiveOverlay::None {
-                self.overlay_ui_buf = None;
-            } else {
-                let launchpad_items = if self.overlay == ActiveOverlay::Launcher {
-                    let items = self.build_launchpad_items();
-                    self.launchpad_item_count = items.len();
-                    self.launchpad_folder_len = self
-                        .launchpad_folder_open
-                        .and_then(|fi| match items.get(fi) {
-                            Some(LaunchpadItem::Folder { entries, .. }) => Some(entries.len()),
-                            _ => None,
-                        })
-                        .unwrap_or(0);
-                    items
-                } else {
-                    Vec::new()
-                };
-                self.overlay_ui_buf = render_overlay_buffer(
-                    self.overlay,
-                    &self.layout,
+            let out_w = self.output_size.w.max(1) as f32;
+            let out_h = self.output_size.h.max(1) as f32;
+            self.overlay_ui_buf = match self.overlay {
+                ActiveOverlay::None => None,
+                ActiveOverlay::WindowSwitcher => Some(render_switcher_buffer(
+                    out_w,
+                    out_h,
+                    &self.switcher_entries,
+                    self.switcher_selected,
+                    self.last_switcher_hover,
                     theme,
                     &mut self.fonts,
-                    &self.model,
-                    self.cc_subpanel,
-                    &launchpad_items,
-                    self.launchpad_page,
-                    self.launchpad_folder_open,
-                    &mut self.auth_model,
-                    self.polkit_prompt.as_ref(),
-                    self.screenshot_select.as_ref(),
-                    &self.notif_history,
-                    &self.ui,
-                    Instant::now(),
-                );
-            }
+                )),
+                ActiveOverlay::Overview => Some(render_overview_buffer(
+                    out_w,
+                    out_h,
+                    self.active_workspace,
+                    &self.workspace_counts,
+                    &self.overview_cards,
+                    self.overview_selected,
+                    self.last_overview_hover,
+                    theme,
+                    &mut self.fonts,
+                )),
+                ActiveOverlay::ClipboardHistory => Some(render_clipboard_buffer(
+                    out_w,
+                    out_h,
+                    &self.clipboard_entries,
+                    self.clipboard_selected,
+                    self.last_clipboard_hover,
+                    theme,
+                    &mut self.fonts,
+                )),
+                ActiveOverlay::NotResponding => self.not_responding.as_ref().map(|nr| {
+                    render_not_responding_buffer(
+                        out_w,
+                        out_h,
+                        nr,
+                        self.last_not_resp_hover,
+                        theme,
+                        &mut self.fonts,
+                    )
+                }),
+                _ => {
+                    let launchpad_items = if self.overlay == ActiveOverlay::Launcher {
+                        let items = self.build_launchpad_items();
+                        self.launchpad_item_count = items.len();
+                        self.launchpad_folder_len = self
+                            .launchpad_folder_open
+                            .and_then(|fi| match items.get(fi) {
+                                Some(LaunchpadItem::Folder { entries, .. }) => Some(entries.len()),
+                                _ => None,
+                            })
+                            .unwrap_or(0);
+                        items
+                    } else {
+                        Vec::new()
+                    };
+                    render_overlay_buffer(
+                        self.overlay,
+                        &self.layout,
+                        theme,
+                        &mut self.fonts,
+                        &self.model,
+                        self.cc_subpanel,
+                        &launchpad_items,
+                        self.launchpad_page,
+                        self.launchpad_folder_open,
+                        &mut self.auth_model,
+                        self.polkit_prompt.as_ref(),
+                        self.screenshot_select.as_ref(),
+                        &self.notif_history,
+                        &self.ui,
+                        Instant::now(),
+                    )
+                }
+            };
             self.overlay_dirty = false;
         }
 
@@ -4726,7 +5318,7 @@ impl ShellState {
                     out.push(ShellRenderElement::Ui(elem));
                 }
             }
-        } else if self.overlay != ActiveOverlay::Launcher {
+        } else if !matches!(self.overlay, ActiveOverlay::Launcher | ActiveOverlay::Overview) {
             if let Some(el) = self.make_frosted_panel(
                 self.topbar_id.clone(),
                 self.layout.topbar,
@@ -4743,7 +5335,7 @@ impl ShellState {
         }
 
         // Dock UI (with headroom/overhang + dynamic expanding Liquid Glass pill + Drop Shadow)
-        if self.overlay != ActiveOverlay::Launcher
+        if !matches!(self.overlay, ActiveOverlay::Launcher | ActiveOverlay::Overview)
             && self.dock_hide_offset < (self.layout.dock.size.h as f32 + 18.0)
         {
             let hide_y = self.dock_hide_offset.round() as i32;
@@ -4828,7 +5420,161 @@ impl ShellState {
             }
         }
         match self.overlay {
-            ActiveOverlay::None | ActiveOverlay::LockScreen | ActiveOverlay::ScreenshotSelect => {}
+            ActiveOverlay::None => {
+                if let Some((_, snap_r)) = self.snap_preview {
+                    let area = Rectangle::new(
+                        (snap_r.x.round() as i32, snap_r.y.round() as i32).into(),
+                        (snap_r.w.round() as i32, snap_r.h.round() as i32).into(),
+                    );
+                    let ac = theme.palette().accent;
+                    if let Some(el) = self.make_frosted_panel(
+                        self.snap_preview_id.clone(),
+                        area,
+                        [ac.r, ac.g, ac.b, 0.22],
+                        [ac.r, ac.g, ac.b, 0.85],
+                        14.0,
+                        1.5,
+                        [8.0, 14.0, 1.15, 0.7],
+                        BackdropTier::Crisp,
+                        None,
+                    ) {
+                        out.push(el);
+                    }
+                }
+            }
+            ActiveOverlay::LockScreen | ActiveOverlay::ScreenshotSelect => {}
+            ActiveOverlay::WindowSwitcher => {
+                let sl = SwitcherLayout::compute(
+                    self.output_size.w as f32,
+                    self.output_size.h as f32,
+                    self.switcher_entries.len(),
+                    self.switcher_selected,
+                );
+                let area = Rectangle::new(
+                    (sl.panel_rect.x.round() as i32, sl.panel_rect.y.round() as i32).into(),
+                    (sl.panel_rect.w.round() as i32, sl.panel_rect.h.round() as i32).into(),
+                );
+                if let Some(el) = self.make_frosted_panel(
+                    self.switcher_id.clone(),
+                    area,
+                    cc_tint,
+                    no_border,
+                    18.0,
+                    0.0,
+                    cc_optics,
+                    BackdropTier::Medium,
+                    None,
+                ) {
+                    out.push(el);
+                }
+                if let Some(shaders) = &self.shaders {
+                    out.push(ShellRenderElement::Glass(PixelShaderElement::new(
+                        shaders.drop_shadow.clone(),
+                        expand_rect(area, 20, 6),
+                        None,
+                        1.0,
+                        vec![
+                            Uniform::new("u_radius", 18.0_f32),
+                            Uniform::new("u_spread", 20.0_f32),
+                            Uniform::new("u_opacity", 0.36_f32),
+                            Uniform::new("u_contact", 0.65_f32),
+                        ],
+                        Kind::Unspecified,
+                    )));
+                }
+            }
+            ActiveOverlay::Overview => {
+                if let Some(el) = self.make_frosted_panel(
+                    self.overview_id.clone(),
+                    self.layout.fullscreen,
+                    [0.06, 0.08, 0.12, 0.46],
+                    no_border,
+                    0.0,
+                    0.0,
+                    flat_blur_optics,
+                    BackdropTier::Deep,
+                    self.launcher_elem.as_ref(),
+                ) {
+                    out.push(el);
+                }
+            }
+            ActiveOverlay::ClipboardHistory => {
+                let cl = ClipboardLayout::compute(
+                    self.output_size.w as f32,
+                    self.output_size.h as f32,
+                    self.clipboard_entries.len(),
+                );
+                let area = Rectangle::new(
+                    (cl.panel_rect.x.round() as i32, cl.panel_rect.y.round() as i32).into(),
+                    (cl.panel_rect.w.round() as i32, cl.panel_rect.h.round() as i32).into(),
+                );
+                if let Some(el) = self.make_frosted_panel(
+                    self.clipboard_id.clone(),
+                    area,
+                    cc_tint,
+                    no_border,
+                    16.0,
+                    0.0,
+                    cc_optics,
+                    BackdropTier::Medium,
+                    None,
+                ) {
+                    out.push(el);
+                }
+                if let Some(shaders) = &self.shaders {
+                    out.push(ShellRenderElement::Glass(PixelShaderElement::new(
+                        shaders.drop_shadow.clone(),
+                        expand_rect(area, 18, 6),
+                        None,
+                        1.0,
+                        vec![
+                            Uniform::new("u_radius", 16.0_f32),
+                            Uniform::new("u_spread", 18.0_f32),
+                            Uniform::new("u_opacity", 0.36_f32),
+                            Uniform::new("u_contact", 0.65_f32),
+                        ],
+                        Kind::Unspecified,
+                    )));
+                }
+            }
+            ActiveOverlay::NotResponding => {
+                let nl = NotRespondingLayout::compute(
+                    self.output_size.w as f32,
+                    self.output_size.h as f32,
+                );
+                let area = Rectangle::new(
+                    (nl.panel_rect.x.round() as i32, nl.panel_rect.y.round() as i32).into(),
+                    (nl.panel_rect.w.round() as i32, nl.panel_rect.h.round() as i32).into(),
+                );
+                if let Some(el) = self.make_frosted_panel(
+                    self.not_resp_id.clone(),
+                    area,
+                    popup_tint,
+                    no_border,
+                    16.0,
+                    0.0,
+                    panel_optics,
+                    BackdropTier::Medium,
+                    None,
+                ) {
+                    out.push(el);
+                }
+                if let Some(shaders) = &self.shaders {
+                    out.push(ShellRenderElement::Glass(PixelShaderElement::new(
+                        shaders.drop_shadow.clone(),
+                        expand_rect(area, 20, 6),
+                        None,
+                        1.0,
+                        vec![
+                            Uniform::new("u_radius", 16.0_f32),
+                            Uniform::new("u_spread", 20.0_f32),
+                            Uniform::new("u_opacity", 0.42_f32),
+                            Uniform::new("u_contact", 0.65_f32),
+                        ],
+                        Kind::Unspecified,
+                    )));
+                }
+            }
             ActiveOverlay::ControlCenter => {
                 if let Some(el) = self.make_frosted_panel(
                     self.cc_id.clone(),
@@ -5691,6 +6437,65 @@ mod tests {
         assert!(shell.overlay_dirty);
         shell.overlay_dirty = false;
         shell.handle_pointer_motion(lp.x + 12.0, lp.y + 10.0, &theme, false);
+        assert!(!shell.overlay_dirty);
+    }
+
+    #[test]
+    fn clipboard_history_overview_hover_and_snap_preview_behave_cleanly() {
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+
+        // Clipboard deduplication and cap at 20
+        for i in 0..24 {
+            shell.push_clipboard_entry(format!("item {i}"));
+        }
+        assert_eq!(shell.clipboard_entries.len(), 20);
+        assert_eq!(shell.clipboard_entries[0].text, "item 23");
+        shell.push_clipboard_entry("item 10".into());
+        assert_eq!(shell.clipboard_entries.len(), 20);
+        assert_eq!(shell.clipboard_entries[0].text, "item 10");
+
+        // Drag-to-snap preview toggles backdrop_dirty only on change
+        shell.backdrop_dirty = false;
+        let preview = Some((
+            crate::handlers::WindowSnap::Left,
+            Rect::new(8.0, 36.0, 628.0, 756.0),
+        ));
+        shell.set_snap_preview(preview);
+        assert!(shell.backdrop_dirty);
+        shell.backdrop_dirty = false;
+        shell.set_snap_preview(preview);
+        assert!(!shell.backdrop_dirty);
+        shell.set_snap_preview(None);
+        assert!(shell.backdrop_dirty);
+
+        // Overview & WindowSwitcher hover dirtying only on transition
+        shell.open_overview(
+            0,
+            [1, 0, 0, 0],
+            vec![OverviewCard {
+                window_key: 42,
+                title: "Notes".into(),
+                app_name: "Editor".into(),
+                app_id: Some("org.rageos.Editor".into()),
+                icon: None,
+                minimized: false,
+            }],
+        );
+        shell.overlay_dirty = false;
+        shell.handle_pointer_motion(10.0, 400.0, &theme, false);
+        assert!(!shell.overlay_dirty);
+        let ov = OverviewLayout::compute(
+            shell.output_size.w as f32,
+            shell.output_size.h as f32,
+            4,
+            1,
+        );
+        let p1 = ov.workspace_pills[1];
+        shell.handle_pointer_motion(p1.x + 10.0, p1.y + 10.0, &theme, false);
+        assert!(shell.overlay_dirty);
+        shell.overlay_dirty = false;
+        shell.handle_pointer_motion(p1.x + 14.0, p1.y + 12.0, &theme, false);
         assert!(!shell.overlay_dirty);
     }
 }

@@ -1,4 +1,8 @@
-use std::{os::unix::io::OwnedFd, time::Instant};
+use std::{
+    os::fd::FromRawFd,
+    os::unix::io::OwnedFd,
+    time::{Duration, Instant},
+};
 
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, InputBackend, PointerAxisEvent},
@@ -31,6 +35,7 @@ use smithay::{
         seat::WaylandFocus,
         selection::{
             data_device::{
+                request_data_device_client_selection, set_data_device_selection,
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
             },
             primary_selection::{PrimarySelectionHandler, PrimarySelectionState},
@@ -41,8 +46,8 @@ use smithay::{
         shell::{
             wlr_layer::{Layer, WlrLayerShellHandler, WlrLayerShellState},
             xdg::{
-                decoration::XdgDecorationHandler, PopupSurface, PositionerState, ToplevelSurface,
-                XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
+                decoration::XdgDecorationHandler, PopupSurface, PositionerState, ShellClient,
+                ToplevelSurface, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
             },
         },
         shm::{ShmHandler, ShmState},
@@ -57,8 +62,12 @@ use wayland_protocols::xdg::{
 
 use crate::{
     grabs::{MoveSurfaceGrab, ResizeSurfaceGrab},
+    shell::ActiveOverlay,
     state::{ClientState, RageState},
+    wm_ui::{HotCorner, NotRespondingState, OverviewCard, SwitcherEntry},
 };
+
+const WORKSPACE_COUNT: usize = 4;
 
 impl BufferHandler for RageState {
     fn buffer_destroyed(&mut self, _buffer: &wl_buffer::WlBuffer) {}
@@ -124,6 +133,10 @@ impl XdgShellHandler for RageState {
         let target: Point<i32, Logical> = (left_offset, top_offset).into();
         self.space
             .map_element(window.clone(), (target.x, target.y + 18), true);
+        if let Some(key) = window_key(&window) {
+            self.window_workspaces.insert(key, self.active_workspace);
+        }
+        self.show_desktop_saved.clear();
         self.window_open_anims.push((window.clone(), target, Instant::now()));
 
         if !self.session_locked {
@@ -138,6 +151,14 @@ impl XdgShellHandler for RageState {
         let sid = surface.wl_surface().id().protocol_id();
         self.pre_maximize_geom.remove(&sid);
         self.pre_minimize_loc.remove(&sid);
+        self.window_workspaces.remove(&sid);
+        for vec in self.workspace_hidden.values_mut() {
+            vec.retain(|(w, _)| !w.toplevel().is_some_and(|t| t == &surface));
+        }
+        self.show_desktop_saved
+            .retain(|(w, _)| !w.toplevel().is_some_and(|t| t == &surface));
+        self.pending_pings.retain(|(_, k, _, _, _)| *k != sid);
+        self.shell.dismiss_not_responding_for(sid);
         let found = self
             .space
             .elements()
@@ -161,6 +182,26 @@ impl XdgShellHandler for RageState {
             self.sync_shell_windows();
         } else if self.minimized_windows.len() != before_min {
             self.sync_shell_windows();
+        }
+        if self.shell.overlay == ActiveOverlay::Overview {
+            let cards = self.build_overview_cards();
+            let counts = self.workspace_window_counts();
+            self.shell.refresh_overview(self.active_workspace, counts, cards);
+        }
+    }
+
+    fn client_pong(&mut self, client: ShellClient) {
+        let mut recovered_keys = Vec::new();
+        self.pending_pings.retain(|(c, key, _, _, _)| {
+            if c == &client {
+                recovered_keys.push(*key);
+                false
+            } else {
+                true
+            }
+        });
+        for key in recovered_keys {
+            self.shell.dismiss_not_responding_for(key);
         }
     }
 
@@ -256,11 +297,7 @@ impl XdgShellHandler for RageState {
             button: 0x110,
             location: self.pointer_location,
         });
-        let grab = MoveSurfaceGrab {
-            start_data,
-            window,
-            initial_window_loc,
-        };
+        let grab = MoveSurfaceGrab::new(start_data, window, initial_window_loc);
         pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
     }
 
@@ -571,7 +608,50 @@ impl SeatHandler for RageState {
 impl SelectionHandler for RageState {
     type SelectionUserData = ();
 
-    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, _seat: Seat<Self>) {
+    fn new_selection(&mut self, ty: SelectionTarget, source: Option<SelectionSource>, seat: Seat<Self>) {
+        if ty == SelectionTarget::Clipboard {
+            self.compositor_clipboard_payload = None;
+            if let Some(src) = &source {
+                let mimes = src.mime_types();
+                let preferred = if mimes.iter().any(|m| m == "text/plain;charset=utf-8") {
+                    Some("text/plain;charset=utf-8".to_string())
+                } else if mimes.iter().any(|m| m == "text/plain") {
+                    Some("text/plain".to_string())
+                } else {
+                    None
+                };
+                if let Some(mime) = preferred {
+                    let mut fds = [0i32; 2];
+                    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+                        let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+                        let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+                        if request_data_device_client_selection(&seat, mime, write_fd).is_ok() {
+                            let tx = self.clipboard_tx.clone();
+                            std::thread::spawn(move || {
+                                use std::io::Read;
+                                let mut file = std::fs::File::from(read_fd);
+                                let mut buf = Vec::with_capacity(1024);
+                                let mut chunk = [0u8; 4096];
+                                while buf.len() < 65536 {
+                                    match file.read(&mut chunk) {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            let take = n.min(65536 - buf.len());
+                                            buf.extend_from_slice(&chunk[..take]);
+                                        }
+                                    }
+                                }
+                                if let Ok(text) = String::from_utf8(buf) {
+                                    if !text.trim().is_empty() {
+                                        let _ = tx.send(text);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+            }
+        }
         if let Some(wm) = self.xwm.as_mut() {
             let _ = wm.new_selection(ty, source.map(|s| s.mime_types()));
         }
@@ -585,6 +665,16 @@ impl SelectionHandler for RageState {
         _seat: Seat<Self>,
         _user_data: &Self::SelectionUserData,
     ) {
+        if ty == SelectionTarget::Clipboard {
+            if let Some(payload) = self.compositor_clipboard_payload.clone() {
+                std::thread::spawn(move || {
+                    use std::io::Write;
+                    let mut file = std::fs::File::from(fd);
+                    let _ = file.write_all(payload.as_bytes());
+                });
+                return;
+            }
+        }
         if let (Some(wm), Some(handle)) = (self.xwm.as_mut(), self.xwayland_loop_handle.as_ref()) {
             let _ = wm.send_selection(ty, mime_type, fd, handle.clone());
         }
@@ -716,9 +806,10 @@ impl RageState {
         self.space.elements().last().cloned()
     }
 
-    /// Sends a graceful close request to the focused window.
+    /// Sends a graceful close request to the focused window and pings its client to detect hangs.
     pub fn close_focused_window(&mut self) {
         if let Some(w) = self.focused_window() {
+            self.ping_window(&w);
             close_window(&w);
         }
     }
@@ -977,6 +1068,33 @@ impl RageState {
         if let Some((bus_name, menu_path, item_id)) = click.tray_menu_event {
             self.trigger_tray_menu_event(bus_name, menu_path, item_id);
         }
+        if let Some(key) = click.focus_window_key {
+            self.focus_window_by_key(key, serial);
+        }
+        if let Some(key) = click.close_window_key {
+            self.close_window_by_key(key);
+        }
+        if let Some(ws) = click.switch_workspace {
+            self.switch_workspace(ws, serial);
+        }
+        if click.open_overview {
+            self.open_overview();
+        }
+        if click.toggle_show_desktop {
+            self.toggle_show_desktop(serial);
+        }
+        if let Some(text) = click.clipboard_select {
+            self.set_compositor_clipboard(text);
+        }
+        if let Some(key) = click.force_quit_window_key {
+            self.force_quit_window_by_key(key);
+        }
+        if click.wait_not_responding {
+            let now = Instant::now();
+            for p in &mut self.pending_pings {
+                p.4 = now;
+            }
+        }
         self.flush_polkit_actions(serial);
         self.flush_screenshot_selection(serial);
         click.consumed
@@ -1210,7 +1328,12 @@ impl RageState {
         let Some(window) = self.focused_window() else {
             return;
         };
-        self.window_open_anims.retain(|(w, _, _)| w != &window);
+        self.snap_window(&window, snap);
+    }
+
+    /// Snaps `window` to left half, right half, full work area, or centered restore.
+    pub fn snap_window(&mut self, window: &Window, snap: WindowSnap) {
+        self.window_open_anims.retain(|(w, _, _)| w != window);
         let work = self.work_area();
         let top = work.loc.y;
         let out_w = work.size.w;
@@ -1331,7 +1454,33 @@ impl RageState {
                 self.set_session_locked(locked);
             }
             CompositorShortcut::CycleWindow => {
-                self.cycle_next_window(serial);
+                self.trigger_window_switcher(false, serial);
+            }
+            CompositorShortcut::CycleWindowPrev => {
+                self.trigger_window_switcher(true, serial);
+            }
+            CompositorShortcut::ToggleOverview => {
+                self.toggle_overview();
+            }
+            CompositorShortcut::ToggleShowDesktop => {
+                self.toggle_show_desktop(serial);
+            }
+            CompositorShortcut::WorkspacePrev => {
+                let target = (self.active_workspace + WORKSPACE_COUNT - 1) % WORKSPACE_COUNT;
+                self.switch_workspace(target, serial);
+            }
+            CompositorShortcut::WorkspaceNext => {
+                let target = (self.active_workspace + 1) % WORKSPACE_COUNT;
+                self.switch_workspace(target, serial);
+            }
+            CompositorShortcut::WorkspaceSwitch(ws) => {
+                self.switch_workspace(ws, serial);
+            }
+            CompositorShortcut::MoveWindowToWorkspace(ws) => {
+                self.move_focused_window_to_workspace(ws, serial);
+            }
+            CompositorShortcut::ToggleClipboard => {
+                self.shell.toggle_overlay(ActiveOverlay::ClipboardHistory);
             }
             CompositorShortcut::CycleLayout => {
                 self.cycle_keyboard_layout();
@@ -1406,7 +1555,458 @@ impl RageState {
         }
     }
 
-    /// Cycles focus to the next mapped window (`Alt+Tab`).
+    fn icon_for_app_id(&self, app_id: Option<&str>) -> Option<String> {
+        let id = app_id?;
+        self.shell
+            .apps
+            .iter()
+            .find(|e| {
+                matches_app_id(Some(&e.id), id)
+                    || e.startup_wm_class
+                        .as_deref()
+                        .is_some_and(|w| matches_app_id(Some(w), id))
+            })
+            .and_then(|e| e.icon.clone())
+    }
+
+    fn collect_switcher_entries(&self) -> Vec<SwitcherEntry> {
+        let mut entries = Vec::new();
+        for w in self.space.elements().rev() {
+            let Some(key) = window_key(w) else {
+                continue;
+            };
+            let (title_opt, app_id) = window_title_and_app_id(w);
+            let title = title_opt
+                .or_else(|| app_id.clone())
+                .unwrap_or_else(|| "Window".into());
+            let icon = self.icon_for_app_id(app_id.as_deref());
+            entries.push(SwitcherEntry {
+                window_key: key,
+                title,
+                app_id,
+                icon,
+                minimized: false,
+            });
+        }
+        for w in &self.minimized_windows {
+            let Some(key) = window_key(w) else {
+                continue;
+            };
+            let ws = self.window_workspaces.get(&key).copied().unwrap_or(self.active_workspace);
+            if ws != self.active_workspace {
+                continue;
+            }
+            let (title_opt, app_id) = window_title_and_app_id(w);
+            let title = title_opt
+                .or_else(|| app_id.clone())
+                .unwrap_or_else(|| "Window".into());
+            let icon = self.icon_for_app_id(app_id.as_deref());
+            entries.push(SwitcherEntry {
+                window_key: key,
+                title,
+                app_id,
+                icon,
+                minimized: true,
+            });
+        }
+        entries
+    }
+
+    /// Opens or advances the visual `Alt+Tab` / `Alt+Shift+Tab` window switcher.
+    pub fn trigger_window_switcher(&mut self, reverse: bool, _serial: Serial) {
+        if self.session_locked || self.greeter_mode {
+            return;
+        }
+        if self.shell.overlay == ActiveOverlay::WindowSwitcher {
+            self.shell.step_window_switcher(reverse);
+            return;
+        }
+        let entries = self.collect_switcher_entries();
+        if !entries.is_empty() {
+            self.shell.open_window_switcher(entries, reverse);
+        }
+    }
+
+    /// Commits the highlighted `WindowSwitcher` selection when `Alt` is released or confirmed.
+    pub fn commit_window_switcher(&mut self, serial: Serial) {
+        if let Some(key) = self.shell.take_switcher_commit() {
+            self.focus_window_by_key(key, serial);
+        }
+    }
+
+    /// Focuses/unminimizes any window matching `key`, switching workspaces if needed.
+    pub fn focus_window_by_key(&mut self, key: u32, serial: Serial) {
+        if self.session_locked {
+            return;
+        }
+        if let Some(target_ws) = self.window_workspaces.get(&key).copied() {
+            if target_ws != self.active_workspace && target_ws < WORKSPACE_COUNT {
+                self.switch_workspace(target_ws, serial);
+            }
+        }
+        let mapped = self
+            .space
+            .elements()
+            .find(|w| window_key(w) == Some(key))
+            .cloned();
+        if let Some(w) = mapped {
+            self.activate_window(&w, serial);
+            self.sync_shell_windows();
+            return;
+        }
+        if let Some(idx) = self.minimized_windows.iter().position(|w| window_key(w) == Some(key)) {
+            let w = self.minimized_windows.remove(idx);
+            let top = self.theme.shell.topbar_height;
+            let restore_loc = self
+                .pre_minimize_loc
+                .remove(&key)
+                .unwrap_or_else(|| (72, top + 24).into());
+            if let Some(x11) = w.x11_surface() {
+                let _ = x11.set_suspended(false);
+                let _ = x11.set_mapped(true);
+            }
+            self.space.map_element(w.clone(), restore_loc, true);
+            self.activate_window(&w, serial);
+            self.sync_shell_windows();
+        }
+    }
+
+    pub fn close_window_by_key(&mut self, key: u32) {
+        let target = self
+            .space
+            .elements()
+            .chain(self.minimized_windows.iter())
+            .find(|w| window_key(w) == Some(key))
+            .cloned();
+        if let Some(w) = target {
+            self.ping_window(&w);
+            close_window(&w);
+        }
+    }
+
+    pub fn workspace_window_counts(&self) -> [usize; WORKSPACE_COUNT] {
+        let mut counts = [0usize; WORKSPACE_COUNT];
+        counts[self.active_workspace] = self.space.elements().count();
+        for (ws, list) in &self.workspace_hidden {
+            if *ws < WORKSPACE_COUNT && *ws != self.active_workspace {
+                counts[*ws] = list.len();
+            }
+        }
+        for w in &self.minimized_windows {
+            let ws = window_key(w)
+                .and_then(|k| self.window_workspaces.get(&k).copied())
+                .unwrap_or(self.active_workspace);
+            if ws < WORKSPACE_COUNT {
+                counts[ws] += 1;
+            }
+        }
+        counts
+    }
+
+    pub fn build_overview_cards(&self) -> Vec<OverviewCard> {
+        let mut cards = Vec::new();
+        for w in self.space.elements().rev() {
+            let Some(key) = window_key(w) else {
+                continue;
+            };
+            let (title_opt, app_id) = window_title_and_app_id(w);
+            let title = title_opt.unwrap_or_else(|| "Untitled".into());
+            let app_name = crate::shell::resolve_focused_app_name(
+                &title,
+                app_id.as_deref(),
+                &self.shell.apps,
+            );
+            let icon = self.icon_for_app_id(app_id.as_deref());
+            cards.push(OverviewCard {
+                window_key: key,
+                title,
+                app_name,
+                app_id,
+                icon,
+                minimized: false,
+            });
+        }
+        for w in &self.minimized_windows {
+            let Some(key) = window_key(w) else {
+                continue;
+            };
+            let ws = self.window_workspaces.get(&key).copied().unwrap_or(self.active_workspace);
+            if ws != self.active_workspace {
+                continue;
+            }
+            let (title_opt, app_id) = window_title_and_app_id(w);
+            let title = title_opt.unwrap_or_else(|| "Untitled".into());
+            let app_name = crate::shell::resolve_focused_app_name(
+                &title,
+                app_id.as_deref(),
+                &self.shell.apps,
+            );
+            let icon = self.icon_for_app_id(app_id.as_deref());
+            cards.push(OverviewCard {
+                window_key: key,
+                title,
+                app_name,
+                app_id,
+                icon,
+                minimized: true,
+            });
+        }
+        cards
+    }
+
+    pub fn open_overview(&mut self) {
+        if self.session_locked || self.greeter_mode {
+            return;
+        }
+        let counts = self.workspace_window_counts();
+        let cards = self.build_overview_cards();
+        self.shell.open_overview(self.active_workspace, counts, cards);
+    }
+
+    pub fn toggle_overview(&mut self) {
+        if self.shell.overlay == ActiveOverlay::Overview {
+            self.shell.toggle_overlay(ActiveOverlay::Overview);
+        } else {
+            self.open_overview();
+        }
+    }
+
+    /// Switches virtual workspace (`0..4`), parking current workspace windows offscreen and restoring target's.
+    pub fn switch_workspace(&mut self, target: usize, serial: Serial) {
+        if self.session_locked || self.greeter_mode || target >= WORKSPACE_COUNT {
+            return;
+        }
+        if target == self.active_workspace {
+            if self.shell.overlay == ActiveOverlay::Overview {
+                let counts = self.workspace_window_counts();
+                let cards = self.build_overview_cards();
+                self.shell.refresh_overview(target, counts, cards);
+            }
+            return;
+        }
+        if !self.show_desktop_saved.is_empty() {
+            self.toggle_show_desktop(serial);
+        }
+        let prev = self.active_workspace;
+        let current_mapped: Vec<Window> = self.space.elements().cloned().collect();
+        let mut parked = Vec::with_capacity(current_mapped.len());
+        for w in current_mapped {
+            let loc = self.space.element_location(&w).unwrap_or((48, 56).into());
+            if let Some(key) = window_key(&w) {
+                self.window_workspaces.insert(key, prev);
+            }
+            self.space.unmap_elem(&w);
+            parked.push((w, loc));
+        }
+        self.workspace_hidden.insert(prev, parked);
+        self.active_workspace = target;
+
+        if let Some(restored) = self.workspace_hidden.remove(&target) {
+            for (w, loc) in restored {
+                self.space.map_element(w, loc, false);
+            }
+        }
+        self.focus_top_window(serial);
+        self.sync_shell_windows();
+        let counts = self.workspace_window_counts();
+        self.shell.set_active_workspace(target, counts);
+        if self.shell.overlay == ActiveOverlay::Overview {
+            let cards = self.build_overview_cards();
+            self.shell.refresh_overview(target, counts, cards);
+        } else {
+            self.shell.show_osd(
+                rage_ui::IconKind::Maximize,
+                format!("Desktop {}", target + 1),
+                None,
+            );
+        }
+        self.shell.mark_backdrop_dirty();
+    }
+
+    pub fn move_focused_window_to_workspace(&mut self, target: usize, serial: Serial) {
+        if self.session_locked || self.greeter_mode || target >= WORKSPACE_COUNT || target == self.active_workspace {
+            return;
+        }
+        let Some(window) = self.focused_window() else {
+            return;
+        };
+        let loc = self.space.element_location(&window).unwrap_or((64, 56).into());
+        if let Some(key) = window_key(&window) {
+            self.window_workspaces.insert(key, target);
+        }
+        self.space.unmap_elem(&window);
+        self.workspace_hidden
+            .entry(target)
+            .or_default()
+            .push((window, loc));
+        self.focus_top_window(serial);
+        self.sync_shell_windows();
+        let counts = self.workspace_window_counts();
+        self.shell.set_active_workspace(self.active_workspace, counts);
+        self.shell.show_osd(
+            rage_ui::IconKind::Maximize,
+            format!("Moved to Desktop {}", target + 1),
+            None,
+        );
+    }
+
+    /// Toggles "Show Desktop": hides mapped windows cleanly or restores the saved set.
+    pub fn toggle_show_desktop(&mut self, serial: Serial) {
+        if self.session_locked || self.greeter_mode {
+            return;
+        }
+        if !self.show_desktop_saved.is_empty() {
+            let saved = std::mem::take(&mut self.show_desktop_saved);
+            for (w, loc) in saved {
+                self.space.map_element(w, loc, false);
+            }
+            self.focus_top_window(serial);
+            self.sync_shell_windows();
+            self.shell.mark_backdrop_dirty();
+            return;
+        }
+        let mapped: Vec<Window> = self.space.elements().cloned().collect();
+        if mapped.is_empty() {
+            return;
+        }
+        for w in mapped {
+            let loc = self.space.element_location(&w).unwrap_or((48, 56).into());
+            self.space.unmap_elem(&w);
+            self.show_desktop_saved.push((w, loc));
+        }
+        if let Some(kbd) = self.seat.get_keyboard() {
+            kbd.set_focus(self, None, serial);
+        }
+        self.sync_shell_windows();
+        self.shell.mark_backdrop_dirty();
+    }
+
+    pub fn set_compositor_clipboard(&mut self, text: String) {
+        self.shell.push_clipboard_entry(text.clone());
+        self.compositor_clipboard_payload = Some(text);
+        set_data_device_selection(
+            &self.display_handle,
+            &self.seat,
+            vec!["text/plain;charset=utf-8".into(), "text/plain".into()],
+            (),
+        );
+        self.shell
+            .show_osd(rage_ui::IconKind::Info, "Copied to Clipboard", None);
+    }
+
+    pub fn ping_window(&mut self, window: &Window) {
+        let Some(tl) = window.toplevel() else {
+            return;
+        };
+        let client = tl.client();
+        if !client.alive() || self.pending_pings.iter().any(|(c, _, _, _, _)| c == &client) {
+            return;
+        }
+        let Some(key) = window_key(window) else {
+            return;
+        };
+        let (title_opt, app_id) = window_title_and_app_id(window);
+        let title = crate::shell::resolve_focused_app_name(
+            title_opt.as_deref().unwrap_or(""),
+            app_id.as_deref(),
+            &self.shell.apps,
+        );
+        let pid = self
+            .display_handle
+            .get_client(tl.wl_surface().id())
+            .ok()
+            .and_then(|c| c.get_credentials(&self.display_handle).ok())
+            .map(|cred| cred.pid);
+        let ping_serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        if client.send_ping(ping_serial).is_ok() {
+            self.pending_pings
+                .push((client, key, pid, title, Instant::now()));
+        }
+    }
+
+    /// Services hot-corner triggers, deferred switcher/clipboard actions, and XDG ping timeouts.
+    pub fn poll_wm_watchdog(&mut self, serial: Serial) {
+        if let Some(corner) = self.shell.take_hot_corner_trigger() {
+            match corner {
+                HotCorner::TopLeft => self.toggle_overview(),
+                HotCorner::BottomRight => self.toggle_show_desktop(serial),
+            }
+        }
+        if let Some(key) = self.shell.pending_focus_window_key.take() {
+            self.focus_window_by_key(key, serial);
+        }
+        if let Some(text) = self.shell.pending_clipboard_select.take() {
+            self.set_compositor_clipboard(text);
+        }
+
+        self.pending_pings.retain(|(c, _, _, _, _)| c.alive());
+        let now = Instant::now();
+        if !self.session_locked
+            && !self.greeter_mode
+            && self.shell.overlay == ActiveOverlay::None
+        {
+            if let Some((_, key, pid, title, sent)) = self.pending_pings.first() {
+                if now.duration_since(*sent) >= Duration::from_secs(5) {
+                    self.shell.show_not_responding(NotRespondingState {
+                        window_key: *key,
+                        pid: *pid,
+                        title: title.clone(),
+                    });
+                }
+            }
+        }
+        if now.duration_since(self.last_ping_sweep) >= Duration::from_secs(4) {
+            self.last_ping_sweep = now;
+            if !self.session_locked && !self.greeter_mode {
+                if let Some(w) = self.focused_window() {
+                    self.ping_window(&w);
+                }
+            }
+        }
+    }
+
+    pub fn force_quit_window_by_key(&mut self, key: u32) {
+        if let Some(pos) = self.pending_pings.iter().position(|(_, k, _, _, _)| *k == key) {
+            let (client, _, pid_opt, _, _) = self.pending_pings.remove(pos);
+            let _ = client.unresponsive();
+            if let Some(pid) = pid_opt {
+                if pid > 1 && pid != std::process::id() as i32 {
+                    unsafe {
+                        libc::kill(pid, libc::SIGKILL);
+                    }
+                }
+            }
+        }
+        self.shell.dismiss_not_responding_for(key);
+    }
+
+    /// Dispatches 3-finger touchpad swipe gestures into Workspace switches, Overview, or Show Desktop.
+    pub fn handle_swipe_gesture(&mut self, fingers: u32, dx: f64, dy: f64, cancelled: bool, serial: Serial) {
+        if cancelled || fingers != 3 || self.session_locked || self.greeter_mode {
+            return;
+        }
+        if dx.abs() >= dy.abs() && dx.abs() >= 60.0 {
+            let next = if dx < 0.0 {
+                (self.active_workspace + 1) % WORKSPACE_COUNT
+            } else {
+                (self.active_workspace + WORKSPACE_COUNT - 1) % WORKSPACE_COUNT
+            };
+            self.switch_workspace(next, serial);
+        } else if dy.abs() >= 60.0 {
+            if dy < 0.0 {
+                if self.shell.overlay != ActiveOverlay::Overview {
+                    self.open_overview();
+                }
+            } else if self.shell.overlay == ActiveOverlay::Overview {
+                self.shell.toggle_overlay(ActiveOverlay::Overview);
+            } else {
+                self.toggle_show_desktop(serial);
+            }
+        }
+    }
+
+    /// Cycles focus directly to the next mapped window.
+    #[allow(dead_code)]
     pub fn cycle_next_window(&mut self, serial: Serial) {
         if self.session_locked {
             return;
@@ -1540,6 +2140,14 @@ pub enum CompositorShortcut {
     ToggleControlCenter,
     ToggleLock,
     CycleWindow,
+    CycleWindowPrev,
+    ToggleOverview,
+    ToggleShowDesktop,
+    WorkspacePrev,
+    WorkspaceNext,
+    WorkspaceSwitch(usize),
+    MoveWindowToWorkspace(usize),
+    ToggleClipboard,
     CycleLayout,
     VolumeUp,
     VolumeDown,
@@ -1650,6 +2258,38 @@ pub fn classify_shortcut(
         if has(keysyms::KEY_l) || has(keysyms::KEY_L) {
             return Some(CompositorShortcut::ToggleLock);
         }
+        if has(keysyms::KEY_Tab) {
+            return Some(CompositorShortcut::ToggleOverview);
+        }
+        if has(keysyms::KEY_w) || has(keysyms::KEY_W) {
+            return Some(CompositorShortcut::ToggleOverview);
+        }
+        if has(keysyms::KEY_d) || has(keysyms::KEY_D) {
+            return Some(CompositorShortcut::ToggleShowDesktop);
+        }
+        if has(keysyms::KEY_v) || has(keysyms::KEY_V) {
+            return Some(CompositorShortcut::ToggleClipboard);
+        }
+        if modifiers.ctrl && has(keysyms::KEY_Left) {
+            return Some(CompositorShortcut::WorkspacePrev);
+        }
+        if modifiers.ctrl && has(keysyms::KEY_Right) {
+            return Some(CompositorShortcut::WorkspaceNext);
+        }
+        let ws_keys = [
+            (keysyms::KEY_1, keysyms::KEY_exclam, 0usize),
+            (keysyms::KEY_2, keysyms::KEY_at, 1usize),
+            (keysyms::KEY_3, keysyms::KEY_numbersign, 2usize),
+            (keysyms::KEY_4, keysyms::KEY_dollar, 3usize),
+        ];
+        for (k, sk, ws) in ws_keys {
+            if has(k) || has(sk) {
+                if modifiers.shift {
+                    return Some(CompositorShortcut::MoveWindowToWorkspace(ws));
+                }
+                return Some(CompositorShortcut::WorkspaceSwitch(ws));
+            }
+        }
         if has(keysyms::KEY_Left) {
             return Some(CompositorShortcut::SnapLeft);
         }
@@ -1662,6 +2302,9 @@ pub fn classify_shortcut(
         if has(keysyms::KEY_Down) {
             return Some(CompositorShortcut::SnapRestore);
         }
+    }
+    if modifiers.alt && (has(keysyms::KEY_ISO_Left_Tab) || (modifiers.shift && has(keysyms::KEY_Tab))) {
+        return Some(CompositorShortcut::CycleWindowPrev);
     }
     if modifiers.alt && has(keysyms::KEY_Tab) {
         return Some(CompositorShortcut::CycleWindow);
@@ -1725,5 +2368,56 @@ mod tests {
         ));
         assert!(!matches_app_id(Some("org.rageos.Files"), "rage-terminal"));
         assert!(!matches_app_id(None, "rage-files"));
+    }
+
+    #[test]
+    fn classifies_wm_switcher_workspace_overview_and_clipboard_shortcuts() {
+        let mut mods = ModifiersState::default();
+        mods.alt = true;
+        assert_eq!(
+            classify_shortcut(&mods, keysyms::KEY_Tab.into(), &[]),
+            Some(CompositorShortcut::CycleWindow)
+        );
+        mods.shift = true;
+        assert_eq!(
+            classify_shortcut(&mods, keysyms::KEY_Tab.into(), &[]),
+            Some(CompositorShortcut::CycleWindowPrev)
+        );
+
+        mods = ModifiersState::default();
+        mods.logo = true;
+        assert_eq!(
+            classify_shortcut(&mods, keysyms::KEY_Tab.into(), &[]),
+            Some(CompositorShortcut::ToggleOverview)
+        );
+        assert_eq!(
+            classify_shortcut(&mods, keysyms::KEY_d.into(), &[]),
+            Some(CompositorShortcut::ToggleShowDesktop)
+        );
+        assert_eq!(
+            classify_shortcut(&mods, keysyms::KEY_v.into(), &[]),
+            Some(CompositorShortcut::ToggleClipboard)
+        );
+        assert_eq!(
+            classify_shortcut(&mods, keysyms::KEY_Left.into(), &[]),
+            Some(CompositorShortcut::SnapLeft)
+        );
+        assert_eq!(
+            classify_shortcut(&mods, keysyms::KEY_2.into(), &[]),
+            Some(CompositorShortcut::WorkspaceSwitch(1))
+        );
+
+        mods.shift = true;
+        assert_eq!(
+            classify_shortcut(&mods, keysyms::KEY_2.into(), &[]),
+            Some(CompositorShortcut::MoveWindowToWorkspace(1))
+        );
+
+        mods.shift = false;
+        mods.ctrl = true;
+        assert_eq!(
+            classify_shortcut(&mods, keysyms::KEY_Right.into(), &[]),
+            Some(CompositorShortcut::WorkspaceNext)
+        );
     }
 }

@@ -35,7 +35,7 @@ use smithay::{
         session_lock::SessionLockManagerState,
         shell::{
             wlr_layer::WlrLayerShellState,
-            xdg::{decoration::XdgDecorationState, XdgShellState},
+            xdg::{decoration::XdgDecorationState, ShellClient, XdgShellState},
         },
         shm::ShmState,
         viewporter::ViewporterState,
@@ -86,6 +86,18 @@ pub struct RageState {
     pub last_input_at: Instant,
     pub keyboard_layout_idx: usize,
     pub window_open_anims: Vec<(Window, Point<i32, Logical>, Instant)>,
+    pub active_workspace: usize,
+    pub window_workspaces: HashMap<u32, usize>,
+    pub workspace_hidden: HashMap<usize, Vec<(Window, Point<i32, Logical>)>>,
+    pub show_desktop_saved: Vec<(Window, Point<i32, Logical>)>,
+    pub gesture_fingers: u32,
+    pub gesture_dx: f64,
+    pub gesture_dy: f64,
+    pub clipboard_tx: mpsc::Sender<String>,
+    clipboard_rx: mpsc::Receiver<String>,
+    pub compositor_clipboard_payload: Option<String>,
+    pub pending_pings: Vec<(ShellClient, u32, Option<i32>, String, Instant)>,
+    pub last_ping_sweep: Instant,
     pub session_lock_manager_state: SessionLockManagerState,
     pub session_locked: bool,
     pub shm_state: ShmState,
@@ -231,6 +243,7 @@ impl RageState {
         let sleep_lock_rx = spawn_logind_sleep_lock_watcher();
         let polkit_rx = spawn_polkit_sync();
         let (polkit_result_tx, polkit_result_rx) = mpsc::channel();
+        let (clipboard_tx, clipboard_rx) = mpsc::channel();
 
         if !cfg!(test) {
             sync_csd_button_layout(&theme);
@@ -255,6 +268,18 @@ impl RageState {
             last_input_at: Instant::now(),
             keyboard_layout_idx: 0,
             window_open_anims: Vec::new(),
+            active_workspace: 0,
+            window_workspaces: HashMap::new(),
+            workspace_hidden: HashMap::new(),
+            show_desktop_saved: Vec::new(),
+            gesture_fingers: 0,
+            gesture_dx: 0.0,
+            gesture_dy: 0.0,
+            clipboard_tx,
+            clipboard_rx,
+            compositor_clipboard_payload: None,
+            pending_pings: Vec::new(),
+            last_ping_sweep: Instant::now(),
             session_lock_manager_state,
             session_locked: false,
             shm_state,
@@ -372,6 +397,9 @@ impl RageState {
         if updated {
             let sz = self.shell.output_size;
             self.shell.sync_theme_and_size(&self.theme, sz);
+        }
+        while let Ok(text) = self.clipboard_rx.try_recv() {
+            self.shell.push_clipboard_entry(text);
         }
         while let Ok(ev) = self.notif_rx.try_recv() {
             match ev {

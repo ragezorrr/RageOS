@@ -26,7 +26,8 @@ use smithay::{
         },
         egl::{EGLContext, EGLDisplay},
         input::{
-            AbsolutePositionEvent, Event, InputEvent, KeyboardKeyEvent, PointerButtonEvent,
+            AbsolutePositionEvent, Event, GestureBeginEvent, GestureEndEvent,
+            GestureSwipeUpdateEvent, InputEvent, KeyboardKeyEvent, PointerButtonEvent,
             PointerMotionEvent,
         },
         libinput::{LibinputInputBackend, LibinputSessionInterface},
@@ -302,6 +303,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         {
             runtime.state.set_session_locked(false);
         }
+        runtime
+            .state
+            .poll_wm_watchdog(smithay::utils::SERIAL_COUNTER.next_serial());
         prev_animated = animated;
         runtime.state.space.refresh();
         runtime.state.popups.cleanup();
@@ -720,6 +724,7 @@ fn handle_input(
             enum DrmKeyOutcome {
                 Shortcut(crate::handlers::CompositorShortcut),
                 OverlayHandled,
+                CommitSwitcher,
             }
             let act = keyboard.input::<DrmKeyOutcome, _>(
                 state,
@@ -728,6 +733,12 @@ fn handle_input(
                 serial,
                 event.time_msec(),
                 |state, mods, handle| {
+                    if !pressed
+                        && state.shell.overlay == ActiveOverlay::WindowSwitcher
+                        && !mods.alt
+                    {
+                        return FilterResult::Intercept(DrmKeyOutcome::CommitSwitcher);
+                    }
                     if pressed {
                         if let Some(shortcut) = crate::handlers::classify_shortcut(
                             mods,
@@ -766,6 +777,9 @@ fn handle_input(
                     }
                     state.flush_polkit_actions(serial);
                     state.flush_screenshot_selection(serial);
+                }
+                Some(DrmKeyOutcome::CommitSwitcher) => {
+                    state.commit_window_switcher(serial);
                 }
                 None => {}
             }
@@ -816,6 +830,25 @@ fn handle_input(
         }
         InputEvent::PointerAxis { event } => {
             state.dispatch_pointer_axis_event(pointer, &event);
+        }
+        InputEvent::GestureSwipeBegin { event } => {
+            state.gesture_fingers = event.fingers();
+            state.gesture_dx = 0.0;
+            state.gesture_dy = 0.0;
+        }
+        InputEvent::GestureSwipeUpdate { event } => {
+            state.gesture_dx += event.delta_x();
+            state.gesture_dy += event.delta_y();
+        }
+        InputEvent::GestureSwipeEnd { event } => {
+            let fingers = state.gesture_fingers;
+            let dx = state.gesture_dx;
+            let dy = state.gesture_dy;
+            state.gesture_fingers = 0;
+            state.gesture_dx = 0.0;
+            state.gesture_dy = 0.0;
+            let serial = SERIAL_COUNTER.next_serial();
+            state.handle_swipe_gesture(fingers, dx, dy, event.cancelled(), serial);
         }
         _ => {}
     }

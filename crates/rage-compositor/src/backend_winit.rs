@@ -125,6 +125,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if state.session_locked && state.shell.overlay != ActiveOverlay::LockScreen {
             state.set_session_locked(false);
         }
+        state.poll_wm_watchdog(SERIAL_COUNTER.next_serial());
         let mut had_event = false;
 
         let status = winit.dispatch_new_events(|event| {
@@ -147,6 +148,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     enum KeyOutcome {
                         Shortcut(CompositorShortcut),
                         OverlayHandled,
+                        CommitSwitcher,
                     }
                     let outcome = keyboard.input::<KeyOutcome, _>(
                         &mut state,
@@ -155,6 +157,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         serial,
                         time,
                         |state, modifiers, handle| {
+                            if !pressed
+                                && state.shell.overlay == ActiveOverlay::WindowSwitcher
+                                && !modifiers.alt
+                            {
+                                return FilterResult::Intercept(KeyOutcome::CommitSwitcher);
+                            }
                             if pressed {
                                 if let Some(shortcut) = classify_shortcut(
                                     modifiers,
@@ -181,6 +189,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     if let Some(KeyOutcome::Shortcut(act)) = outcome {
                         state.execute_shortcut(act, serial, &socket_name);
+                    } else if matches!(outcome, Some(KeyOutcome::CommitSwitcher)) {
+                        state.commit_window_switcher(serial);
                     } else if matches!(outcome, Some(KeyOutcome::OverlayHandled)) {
                         let locked = state.shell.overlay == ActiveOverlay::LockScreen;
                         if state.session_locked != locked {

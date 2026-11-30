@@ -350,11 +350,7 @@ impl XwmHandler for RageState {
             button,
             location: self.pointer_location,
         });
-        let grab = MoveSurfaceGrab {
-            start_data,
-            window: win,
-            initial_window_loc,
-        };
+        let grab = MoveSurfaceGrab::new(start_data, win, initial_window_loc);
         pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
     }
 
