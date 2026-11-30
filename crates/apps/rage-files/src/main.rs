@@ -2,7 +2,10 @@
 
 use std::{
     fs,
+    io::Read,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
@@ -196,9 +199,79 @@ pub fn copy_path_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+fn is_shared_lib_name(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".so") || lower.contains(".so.")
+}
+
+fn is_elf_binary(path: &Path) -> bool {
+    if is_shared_lib_name(path) {
+        return false;
+    }
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && magic == [0x7F, b'E', b'L', b'F']
+}
+
+fn is_shebang_script(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 2];
+    f.read_exact(&mut magic).is_ok() && magic == *b"#!"
+}
+
+fn has_exec_bit(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|m| (m.permissions().mode() & 0o111) != 0)
+        .unwrap_or(false)
+}
+
+fn is_runnable_binary(path: &Path) -> bool {
+    !is_shared_lib_name(path)
+        && (is_elf_binary(path)
+            || path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("appimage")))
+}
+
+fn make_executable(path: &Path) -> std::io::Result<()> {
+    let meta = fs::metadata(path)?;
+    let mut perms = meta.permissions();
+    perms.set_mode(perms.mode() | 0o100);
+    fs::set_permissions(path, perms)
+}
+
+fn launch_executable(path: &Path) -> Result<(), String> {
+    if !has_exec_bit(path) {
+        make_executable(path).map_err(|e| format!("chmod +x failed: {e}"))?;
+    }
+    let cwd = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Command::new(path)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 fn icon_for_file(item: &FileItem) -> IconKind {
     if item.is_dir {
         return IconKind::Folder;
+    }
+    if is_runnable_binary(&item.path) {
+        return IconKind::Launcher;
     }
     let ext = Path::new(&item.name)
         .extension()
@@ -457,6 +530,11 @@ impl FilesApp {
             self.navigate_dir(item.path);
         } else if is_archive_path(&item.path) {
             self.start_extract(item.path);
+        } else if is_runnable_binary(&item.path) {
+            match launch_executable(&item.path) {
+                Ok(()) => self.status = format!("Launched {}", item.name),
+                Err(err) => self.status = format!("Launch failed: {err}"),
+            }
         } else {
             open_file_path(&item.path);
             self.status = format!("Opened {}", item.name);
@@ -749,7 +827,16 @@ impl FilesApp {
             }
         } else if let Some(item) = self.selected_item() {
             let is_archive = !item.is_dir && is_archive_path(&item.path);
-            let mut items = vec![("Open".into(), false)];
+            let is_binary = !item.is_dir && is_runnable_binary(&item.path);
+            let is_script = !item.is_dir && is_shebang_script(&item.path);
+            let mut items = Vec::new();
+            if is_binary || is_script {
+                items.push(("Run".into(), false));
+                if !has_exec_bit(&item.path) {
+                    items.push(("Make Executable".into(), false));
+                }
+            }
+            items.push(("Open".into(), false));
             if is_archive {
                 items.push(("Extract Here".into(), false));
             }
@@ -839,7 +926,10 @@ impl RageApp for FilesApp {
             if self.archive_job.is_some() {
                 toolbar_specs.push(("cancel_archive", if wide { "Cancel" } else { "Stop" }, if wide { 62.0 } else { 44.0 }, true));
             } else if let Some(item) = self.selected_item() {
-                if !item.is_dir && is_archive_path(&item.path) {
+                if !item.is_dir && is_runnable_binary(&item.path) {
+                    toolbar_specs.push(("run_selected", "Run", if wide { 46.0 } else { 36.0 }, true));
+                    toolbar_specs.push(("compress_selected", "Zip", if wide { 44.0 } else { 36.0 }, false));
+                } else if !item.is_dir && is_archive_path(&item.path) {
                     toolbar_specs.push(("extract_selected", if wide { "Unzip" } else { "Ext" }, if wide { 56.0 } else { 38.0 }, true));
                 } else {
                     toolbar_specs.push(("compress_selected", "Zip", if wide { 44.0 } else { 36.0 }, false));
@@ -1125,6 +1215,8 @@ impl RageApp for FilesApp {
                 fonts,
                 if item.is_dir {
                     "Folder"
+                } else if is_runnable_binary(&item.path) {
+                    "Application"
                 } else if is_archive_path(&item.path) {
                     "Archive"
                 } else {
@@ -1368,6 +1460,22 @@ impl RageApp for FilesApp {
                             self.status = format!("Emptied Trash ({removed} items removed)");
                         }
                     }
+                    "Run" => {
+                        if let Some(item) = self.selected_item().cloned() {
+                            match launch_executable(&item.path) {
+                                Ok(()) => self.status = format!("Launched {}", item.name),
+                                Err(err) => self.status = format!("Launch failed: {err}"),
+                            }
+                        }
+                    }
+                    "Make Executable" => {
+                        if let Some(item) = self.selected_item().cloned() {
+                            match make_executable(&item.path) {
+                                Ok(()) => self.status = format!("Marked {} as executable", item.name),
+                                Err(err) => self.status = format!("chmod +x failed: {err}"),
+                            }
+                        }
+                    }
                     "Open" => {
                         if let Some(item) = self.selected_item().cloned() {
                             self.open_item(item);
@@ -1440,6 +1548,14 @@ impl RageApp for FilesApp {
                     self.renaming = Some((item.path, item.name));
                     self.pending_focus_input = Some("rename_input".into());
                     self.status = "Type new name and press Enter".into();
+                }
+            }
+            ("run_selected", ActionValue::Trigger) => {
+                if let Some(item) = self.selected_item().cloned() {
+                    match launch_executable(&item.path) {
+                        Ok(()) => self.status = format!("Launched {}", item.name),
+                        Err(err) => self.status = format!("Launch failed: {err}"),
+                    }
                 }
             }
             ("compress_selected", ActionValue::Trigger) => {
@@ -1679,6 +1795,62 @@ mod tests {
             fs::read(base.join("docs (1)/readme.txt")).unwrap(),
             b"rage zip payload"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn detects_and_runs_elf_binaries_and_scripts() {
+        let base = std::env::temp_dir().join("rage_files_bin_launch_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let elf_path = base.join("my_app");
+        fs::write(&elf_path, b"\x7fELF\x02\x01\x01\x00").unwrap();
+        let mut perms = fs::metadata(&elf_path).unwrap().permissions();
+        perms.set_mode(0o644);
+        fs::set_permissions(&elf_path, perms).unwrap();
+
+        let so_path = base.join("libhelper.so.1");
+        fs::write(&so_path, b"\x7fELF\x02\x01\x01\x00").unwrap();
+
+        let script_out = base.join("out.txt");
+        let script_path = base.join("run.sh");
+        fs::write(&script_path, "#!/bin/sh\necho ok > out.txt\n").unwrap();
+
+        assert!(is_runnable_binary(&elf_path));
+        assert!(!is_runnable_binary(&so_path));
+        assert!(is_shebang_script(&script_path));
+        assert!(!has_exec_bit(&elf_path));
+
+        let elf_item = FileItem {
+            name: "my_app".into(),
+            path: elf_path.clone(),
+            is_dir: false,
+            size_bytes: 8,
+        };
+        assert_eq!(icon_for_file(&elf_item), IconKind::Launcher);
+
+        let mut app = FilesApp::new(false);
+        app.navigate_dir(base.clone());
+        app.selected_idx = app.entries.iter().position(|e| e.name == "my_app");
+        let menu: Vec<String> = app
+            .context_menu_items()
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert!(menu.contains(&"Run".to_string()));
+        assert!(menu.contains(&"Make Executable".to_string()));
+
+        make_executable(&elf_path).unwrap();
+        assert!(has_exec_bit(&elf_path));
+
+        launch_executable(&script_path).unwrap();
+        let start = std::time::Instant::now();
+        while !script_out.exists() && start.elapsed() < std::time::Duration::from_secs(2) {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(fs::read_to_string(&script_out).unwrap().trim(), "ok");
 
         let _ = fs::remove_dir_all(&base);
     }
