@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -10,6 +11,7 @@ use rage_proto::{
 use rage_theme::{
     AccentPreset, DesktopPrefs, DockStyle, RageTheme, ThemeMode, WindowButtonsSide,
 };
+use rage_ui::{load_cached_icon, load_image_file, PremulImage};
 use smithay::{
     desktop::{PopupManager, Space, Window},
     input::{pointer::CursorImageStatus, Seat, SeatState},
@@ -41,7 +43,7 @@ use smithay::{
     },
 };
 
-use crate::shell::ShellState;
+use crate::shell::{PopupAction, PopupMenuItem, ShellState, TrayClickAction, TrayItem};
 
 /// Per-client state tracked by the Wayland server.
 #[derive(Default)]
@@ -100,6 +102,7 @@ pub struct RageState {
     pub shell: ShellState,
     pub should_exit: bool,
     pub surface_committed: bool,
+    pub greeter_mode: bool,
     pub greeter_child: Option<std::process::Child>,
     pub fullscreen_window: Option<(Window, Point<i32, Logical>, smithay::utils::Size<i32, Logical>)>,
     pub pre_maximize_geom: std::collections::HashMap<u32, (Point<i32, Logical>, smithay::utils::Size<i32, Logical>)>,
@@ -111,7 +114,9 @@ pub struct RageState {
     pub xwayland_loop_handle: Option<calloop::LoopHandle<'static, Self>>,
     theme_rx: mpsc::Receiver<ThemeSnapshot>,
     notif_rx: mpsc::Receiver<NotificationEvent>,
-    tray_rx: mpsc::Receiver<Vec<String>>,
+    tray_rx: mpsc::Receiver<Vec<TrayItem>>,
+    tray_menu_tx: mpsc::Sender<(String, f32, Vec<PopupMenuItem>)>,
+    tray_menu_rx: mpsc::Receiver<(String, f32, Vec<PopupMenuItem>)>,
     shell_cmd_rx: mpsc::Receiver<ShellDbusCommand>,
     screenshot_status: Arc<Mutex<ScreenshotStatus>>,
     sleep_lock_rx: mpsc::Receiver<()>,
@@ -216,6 +221,7 @@ impl RageState {
         let theme_rx = spawn_theme_sync();
         let notif_rx = spawn_notification_sync();
         let tray_rx = spawn_tray_sync();
+        let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let screenshot_status = Arc::new(Mutex::new(ScreenshotStatus {
             state: "idle".into(),
             path: String::new(),
@@ -263,6 +269,7 @@ impl RageState {
             shell,
             should_exit: false,
             surface_committed: true,
+            greeter_mode: std::env::var_os("RAGE_GREETER").is_some(),
             greeter_child: None,
             fullscreen_window: None,
             pre_maximize_geom: std::collections::HashMap::new(),
@@ -275,6 +282,8 @@ impl RageState {
             theme_rx,
             notif_rx,
             tray_rx,
+            tray_menu_tx,
+            tray_menu_rx,
             shell_cmd_rx,
             screenshot_status,
             sleep_lock_rx,
@@ -413,6 +422,9 @@ impl RageState {
         }
         while let Ok(items) = self.tray_rx.try_recv() {
             self.shell.set_tray_items(items);
+        }
+        while let Ok((tag, anchor_x, items)) = self.tray_menu_rx.try_recv() {
+            self.shell.open_tray_menu(tag, anchor_x, items);
         }
         let poll_serial = smithay::utils::SERIAL_COUNTER.next_serial();
         while let Ok(cmd) = self.shell_cmd_rx.try_recv() {
@@ -587,14 +599,136 @@ impl RageState {
         }
     }
 
-    /// Returns true if an active top-most fullscreen window is currently mapped and should hide TopBar/Dock.
+    /// Returns true if the compositor is in greeter mode or an active top-most fullscreen window is mapped.
     pub fn has_fullscreen_window(&self) -> bool {
+        if self.greeter_mode {
+            return true;
+        }
         if self.shell.overlay != crate::shell::ActiveOverlay::None {
             return false;
         }
         self.fullscreen_window
             .as_ref()
             .is_some_and(|(w, _, _)| self.space.elements().last() == Some(w))
+    }
+
+    /// Re-fits any active fullscreen window (such as the greeter) when the primary output resolution changes.
+    pub fn sync_fullscreen_window_to_primary(&mut self) {
+        let Some((win, _, _)) = self.fullscreen_window.clone() else {
+            return;
+        };
+        let sz = self.shell.output_size;
+        self.window_open_anims.retain(|(w, _, _)| w != &win);
+        self.space.map_element(win.clone(), (0, 0), false);
+        if let Some(tl) = win.toplevel() {
+            tl.with_pending_state(|state| {
+                state
+                    .states
+                    .set(wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen);
+                state.size = Some(sz);
+            });
+            tl.send_configure();
+        } else if let Some(x11) = win.x11_surface() {
+            let _ = x11.set_fullscreen(true);
+            let _ = x11.configure(Some(smithay::utils::Rectangle::from_size(sz)));
+        }
+    }
+
+    /// Executes an interactive StatusNotifierItem click or DBusMenu fetch on a background thread.
+    pub fn trigger_tray_click(&self, action: TrayClickAction) {
+        let tx = self.tray_menu_tx.clone();
+        std::thread::spawn(move || {
+            let _ = futures_lite::future::block_on(async move {
+                let conn = zbus::Connection::session().await?;
+                let want_menu = action.is_right_click
+                    || (action.item.item_is_menu && action.item.menu_path.is_some());
+                if want_menu {
+                    if let Some(menu_path) = action.item.menu_path.as_deref() {
+                        if let Some(items) =
+                            fetch_dbusmenu_items(&conn, &action.item.bus_name, menu_path).await
+                        {
+                            if !items.is_empty() {
+                                let _ = tx.send((
+                                    format!("tray:{}", action.item.service),
+                                    action.anchor_x,
+                                    items,
+                                ));
+                                return Ok::<(), zbus::Error>(());
+                            }
+                        }
+                    }
+                    let method = if action.is_right_click {
+                        "ContextMenu"
+                    } else {
+                        "Activate"
+                    };
+                    let _ = call_sni_point_method(
+                        &conn,
+                        &action.item.bus_name,
+                        &action.item.object_path,
+                        method,
+                        action.x,
+                        action.y,
+                    )
+                    .await;
+                    return Ok(());
+                }
+
+                if call_sni_point_method(
+                    &conn,
+                    &action.item.bus_name,
+                    &action.item.object_path,
+                    "Activate",
+                    action.x,
+                    action.y,
+                )
+                .await
+                .is_err()
+                {
+                    if let Some(menu_path) = action.item.menu_path.as_deref() {
+                        if let Some(items) =
+                            fetch_dbusmenu_items(&conn, &action.item.bus_name, menu_path).await
+                        {
+                            if !items.is_empty() {
+                                let _ = tx.send((
+                                    format!("tray:{}", action.item.service),
+                                    action.anchor_x,
+                                    items,
+                                ));
+                            }
+                        }
+                    }
+                }
+                Ok::<(), zbus::Error>(())
+            });
+        });
+    }
+
+    /// Sends a `com.canonical.dbusmenu.Event("clicked")` notification for a selected tray menu item.
+    pub fn trigger_tray_menu_event(&self, bus_name: String, menu_path: String, item_id: i32) {
+        std::thread::spawn(move || {
+            let _ = futures_lite::future::block_on(async move {
+                let conn = zbus::Connection::session().await?;
+                let proxy = zbus::Proxy::new(
+                    &conn,
+                    bus_name.as_str(),
+                    menu_path.as_str(),
+                    "com.canonical.dbusmenu",
+                )
+                .await?;
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs() as u32)
+                    .unwrap_or(0);
+                let _ = proxy
+                    .call_method(
+                        "Event",
+                        &(item_id, "clicked", zbus::zvariant::Value::from(""), ts),
+                    )
+                    .await;
+                Ok::<(), zbus::Error>(())
+            });
+        });
     }
 
     /// Returns a timestamped default PNG path inside `~/Pictures/Screenshots`.
@@ -973,7 +1107,298 @@ fn spawn_notification_sync() -> mpsc::Receiver<NotificationEvent> {
     rx
 }
 
-async fn resolve_tray_labels(conn: &zbus::Connection, raw_items: Vec<String>) -> Vec<String> {
+pub fn decode_sni_icon_pixmap(
+    pixmaps: &[(i32, i32, Vec<u8>)],
+    target_px: i32,
+) -> Option<PremulImage> {
+    let valid = pixmaps
+        .iter()
+        .filter(|(w, h, data)| *w > 0 && *h > 0 && data.len() == (*w as usize) * (*h as usize) * 4);
+    let chosen = valid
+        .clone()
+        .filter(|(w, _, _)| *w >= target_px)
+        .min_by_key(|(w, _, _)| *w)
+        .or_else(|| valid.max_by_key(|(w, _, _)| *w))?;
+
+    let (sw, sh, src) = (chosen.0, chosen.1, &chosen.2);
+    let has_visible = src.chunks_exact(4).any(|px| px[0] > 0);
+    if !has_visible {
+        return None;
+    }
+
+    let tw = target_px.max(8);
+    let th = target_px.max(8);
+    let mut out = vec![0u8; (tw * th * 4) as usize];
+    for dy in 0..th {
+        let y0 = (dy * sh) / th;
+        let y1 = (((dy + 1) * sh) / th).max(y0 + 1).min(sh);
+        for dx in 0..tw {
+            let x0 = (dx * sw) / tw;
+            let x1 = (((dx + 1) * sw) / tw).max(x0 + 1).min(sw);
+            let mut sum_r = 0u32;
+            let mut sum_g = 0u32;
+            let mut sum_b = 0u32;
+            let mut sum_a = 0u32;
+            let mut count = 0u32;
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let i = ((sy * sw + sx) * 4) as usize;
+                    let a = u32::from(src[i]);
+                    let r = (u32::from(src[i + 1]) * a + 127) / 255;
+                    let g = (u32::from(src[i + 2]) * a + 127) / 255;
+                    let b = (u32::from(src[i + 3]) * a + 127) / 255;
+                    sum_b += b;
+                    sum_g += g;
+                    sum_r += r;
+                    sum_a += a;
+                    count += 1;
+                }
+            }
+            let c = count.max(1);
+            let oi = ((dy * tw + dx) * 4) as usize;
+            out[oi] = (sum_b / c) as u8;
+            out[oi + 1] = (sum_g / c) as u8;
+            out[oi + 2] = (sum_r / c) as u8;
+            out[oi + 3] = (sum_a / c) as u8;
+        }
+    }
+    Some(PremulImage {
+        width: tw,
+        height: th,
+        data: out,
+    })
+}
+
+fn resolve_tray_icon_from_name(
+    icon_name: &str,
+    theme_path: Option<&str>,
+    target_px: i32,
+) -> Option<PremulImage> {
+    let clean = icon_name.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let as_path = std::path::Path::new(clean);
+    if as_path.is_file() {
+        if let Some(img) = load_image_file(as_path, target_px, target_px, true) {
+            return Some(img);
+        }
+    }
+    if let Some(dir) = theme_path.filter(|d| !d.trim().is_empty()) {
+        for ext in ["", ".png", ".svg"] {
+            let candidate = std::path::Path::new(dir).join(format!("{clean}{ext}"));
+            if candidate.is_file() {
+                if let Some(img) = load_image_file(&candidate, target_px, target_px, true) {
+                    return Some(img);
+                }
+            }
+        }
+    }
+    load_cached_icon(&[clean], target_px, None)
+}
+
+pub fn strip_menu_mnemonic(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '_' {
+            if chars.peek() == Some(&'_') {
+                out.push('_');
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
+}
+
+fn parse_dbusmenu_node(
+    val: &zbus::zvariant::Value<'_>,
+    bus_name: &str,
+    menu_path: &str,
+    out: &mut Vec<PopupMenuItem>,
+    indent: &str,
+) {
+    let zbus::zvariant::Value::Structure(s) = val else {
+        return;
+    };
+    let fields = s.fields();
+    if fields.len() < 3 {
+        return;
+    }
+    let item_id = match &fields[0] {
+        zbus::zvariant::Value::I32(v) => *v,
+        zbus::zvariant::Value::U32(v) => *v as i32,
+        _ => return,
+    };
+
+    let mut label = String::new();
+    let mut item_type = String::new();
+    let mut visible = true;
+    let mut enabled = true;
+    let mut toggle_state: Option<i32> = None;
+
+    if let zbus::zvariant::Value::Dict(dict) = &fields[1] {
+        for (k, v) in dict.iter() {
+            let zbus::zvariant::Value::Str(ks) = k else {
+                continue;
+            };
+            match ks.as_str() {
+                "label" => {
+                    if let zbus::zvariant::Value::Str(s) = v {
+                        label = strip_menu_mnemonic(s.as_str());
+                    }
+                }
+                "type" => {
+                    if let zbus::zvariant::Value::Str(s) = v {
+                        item_type = s.as_str().to_string();
+                    }
+                }
+                "visible" => {
+                    if let zbus::zvariant::Value::Bool(b) = v {
+                        visible = *b;
+                    }
+                }
+                "enabled" => {
+                    if let zbus::zvariant::Value::Bool(b) = v {
+                        enabled = *b;
+                    }
+                }
+                "toggle-state" => match v {
+                    zbus::zvariant::Value::I32(n) => toggle_state = Some(*n),
+                    zbus::zvariant::Value::U32(n) => toggle_state = Some(*n as i32),
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+    }
+
+    if !visible {
+        return;
+    }
+    if item_type == "separator" {
+        out.push(PopupMenuItem::separator());
+        return;
+    }
+    if !label.is_empty() {
+        let prefix = if toggle_state == Some(1) { "✓ " } else { "" };
+        let full_label = format!("{indent}{prefix}{label}");
+        let action = if enabled {
+            PopupAction::TrayMenuEvent {
+                bus_name: bus_name.to_string(),
+                menu_path: menu_path.to_string(),
+                item_id,
+            }
+        } else {
+            PopupAction::Noop
+        };
+        let lower = label.to_ascii_lowercase();
+        if lower == "quit" || lower == "exit" || lower == "выход" {
+            out.push(PopupMenuItem::destructive(full_label, action));
+        } else {
+            out.push(PopupMenuItem::item(full_label, action));
+        }
+    }
+
+    if let zbus::zvariant::Value::Array(children) = &fields[2] {
+        let next_indent = if label.is_empty() {
+            indent.to_string()
+        } else {
+            format!("{indent}  ")
+        };
+        for child in children.iter() {
+            if let zbus::zvariant::Value::Value(boxed) = child {
+                parse_dbusmenu_node(boxed, bus_name, menu_path, out, &next_indent);
+            } else {
+                parse_dbusmenu_node(child, bus_name, menu_path, out, &next_indent);
+            }
+        }
+    }
+}
+
+async fn fetch_dbusmenu_items(
+    conn: &zbus::Connection,
+    bus_name: &str,
+    menu_path: &str,
+) -> Option<Vec<PopupMenuItem>> {
+    let proxy = zbus::Proxy::new(conn, bus_name, menu_path, "com.canonical.dbusmenu")
+        .await
+        .ok()?;
+    let _ = proxy.call_method("AboutToShow", &(0i32,)).await;
+    let reply = proxy
+        .call_method("GetLayout", &(0i32, 2i32, Vec::<&str>::new()))
+        .await
+        .ok()?;
+    let (_rev, root): (
+        u32,
+        (
+            i32,
+            HashMap<String, zbus::zvariant::OwnedValue>,
+            Vec<zbus::zvariant::OwnedValue>,
+        ),
+    ) = reply.body().deserialize().ok()?;
+    let mut out = Vec::new();
+    for child in &root.2 {
+        parse_dbusmenu_node(child, bus_name, menu_path, &mut out, "");
+    }
+    while out.first().is_some_and(|it| it.is_separator) {
+        out.remove(0);
+    }
+    while out.last().is_some_and(|it| it.is_separator) {
+        out.pop();
+    }
+    Some(out)
+}
+
+async fn call_sni_point_method(
+    conn: &zbus::Connection,
+    bus_name: &str,
+    object_path: &str,
+    method: &str,
+    x: i32,
+    y: i32,
+) -> zbus::Result<()> {
+    let mut last_err = None;
+    for iface in ["org.kde.StatusNotifierItem", "org.freedesktop.StatusNotifierItem"] {
+        match zbus::Proxy::new(conn, bus_name, object_path, iface).await {
+            Ok(proxy) => match proxy.call_method(method, &(x, y)).await {
+                Ok(_) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            },
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or(zbus::Error::Failure("SNI invocation failed".into())))
+}
+
+async fn build_sni_proxy<'a>(
+    conn: &'a zbus::Connection,
+    dest: &'a str,
+    path: &'a str,
+) -> Option<zbus::Proxy<'a>> {
+    for iface in ["org.kde.StatusNotifierItem", "org.freedesktop.StatusNotifierItem"] {
+        let Ok(builder) = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(conn)
+            .destination(dest)
+            .and_then(|b| b.path(path))
+            .and_then(|b| b.interface(iface))
+            .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
+        else {
+            continue;
+        };
+        if let Ok(proxy) = builder.build().await {
+            if proxy.get_property::<String>("Id").await.is_ok()
+                || proxy.get_property::<String>("Title").await.is_ok()
+            {
+                return Some(proxy);
+            }
+        }
+    }
+    None
+}
+
+async fn resolve_tray_items(conn: &zbus::Connection, raw_items: Vec<String>) -> Vec<TrayItem> {
     let mut out = Vec::new();
     for raw in raw_items {
         let (dest, path) = if let Some((b, p)) = raw.split_once('/') {
@@ -986,51 +1411,127 @@ async fn resolve_tray_labels(conn: &zbus::Connection, raw_items: Vec<String>) ->
         } else {
             continue;
         };
-        let Ok(proxy) = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(conn)
-            .destination(dest.as_str())
-            .and_then(|b| b.path(path.as_str()))
-            .and_then(|b| b.interface("org.kde.StatusNotifierItem"))
-            .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
-        else {
+        let Some(proxy) = build_sni_proxy(conn, &dest, &path).await else {
             continue;
         };
-        let Ok(proxy) = proxy.build().await else {
+        let id = proxy
+            .get_property::<String>("Id")
+            .await
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| dest.clone());
+        let title = proxy
+            .get_property::<String>("Title")
+            .await
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| id.clone());
+        let icon_name = proxy
+            .get_property::<String>("IconName")
+            .await
+            .ok()
+            .unwrap_or_default();
+        let icon_theme_path = proxy
+            .get_property::<String>("IconThemePath")
+            .await
+            .ok();
+        let pixmaps = proxy
+            .get_property::<Vec<(i32, i32, Vec<u8>)>>("IconPixmap")
+            .await
+            .unwrap_or_default();
+        let icon_pixmap = decode_sni_icon_pixmap(&pixmaps, 16)
+            .or_else(|| resolve_tray_icon_from_name(&icon_name, icon_theme_path.as_deref(), 16));
+        let menu_path = proxy
+            .get_property::<zbus::zvariant::OwnedObjectPath>("Menu")
+            .await
+            .ok()
+            .map(|p| p.as_str().to_string())
+            .filter(|p| !p.is_empty() && p != "/");
+        let item_is_menu = proxy
+            .get_property::<bool>("ItemIsMenu")
+            .await
+            .unwrap_or(false);
+
+        if out.iter().any(|existing: &TrayItem| existing.service == raw) {
             continue;
-        };
-        let id = proxy.get_property::<String>("Id").await.ok().filter(|s| !s.trim().is_empty());
-        let title = proxy.get_property::<String>("Title").await.ok().filter(|s| !s.trim().is_empty());
-        if let Some(label) = id.or(title) {
-            if !out.contains(&label) {
-                out.push(label);
-            }
         }
+        out.push(TrayItem {
+            service: raw,
+            bus_name: dest,
+            object_path: path,
+            id,
+            title,
+            icon_pixmap,
+            menu_path,
+            item_is_menu,
+        });
     }
     out
 }
 
-fn spawn_tray_sync() -> mpsc::Receiver<Vec<String>> {
+fn spawn_tray_sync() -> mpsc::Receiver<Vec<TrayItem>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = futures_lite::future::block_on(async move {
             let conn = zbus::Connection::session().await?;
-            let proxy = zbus::Proxy::new(
-                &conn,
-                THEME_SERVICE,
-                "/StatusNotifierWatcher",
-                "org.kde.StatusNotifierWatcher",
-            )
-            .await?;
-            if let Ok(items) = proxy.get_property::<Vec<String>>("RegisteredStatusNotifierItems").await {
-                let labels = resolve_tray_labels(&conn, items).await;
-                let _ = tx.send(labels);
+            let mut connected_proxy = None;
+            for _ in 0..40 {
+                for dest in ["org.kde.StatusNotifierWatcher", THEME_SERVICE] {
+                    if let Ok(proxy) = zbus::Proxy::new(
+                        &conn,
+                        dest,
+                        "/StatusNotifierWatcher",
+                        "org.kde.StatusNotifierWatcher",
+                    )
+                    .await
+                    {
+                        if proxy
+                            .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
+                            .await
+                            .is_ok()
+                        {
+                            connected_proxy = Some(proxy);
+                            break;
+                        }
+                    }
+                }
+                if connected_proxy.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(250));
             }
-            let mut stream = proxy.receive_signal("StatusNotifierItemRegistered").await?;
+            let Some(proxy) = connected_proxy else {
+                return Ok::<(), zbus::Error>(());
+            };
+            let _ = proxy
+                .call_method(
+                    "RegisterStatusNotifierHost",
+                    &("org.rageos.StatusNotifierHost",),
+                )
+                .await;
+            if let Ok(items) = proxy
+                .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
+                .await
+            {
+                let resolved = resolve_tray_items(&conn, items).await;
+                let _ = tx.send(resolved);
+            }
+            let mut stream = proxy.receive_all_signals().await?;
             use futures_lite::StreamExt;
-            while stream.next().await.is_some() {
-                if let Ok(items) = proxy.get_property::<Vec<String>>("RegisteredStatusNotifierItems").await {
-                    let labels = resolve_tray_labels(&conn, items).await;
-                    if tx.send(labels).is_err() {
-                        break;
+            while let Some(msg) = stream.next().await {
+                let member = msg.header().member().map(|m| m.as_str().to_string());
+                if matches!(
+                    member.as_deref(),
+                    Some("StatusNotifierItemRegistered") | Some("StatusNotifierItemUnregistered")
+                ) {
+                    if let Ok(items) = proxy
+                        .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
+                        .await
+                    {
+                        let resolved = resolve_tray_items(&conn, items).await;
+                        if tx.send(resolved).is_err() {
+                            break;
+                        }
                     }
                 }
             }
@@ -1225,4 +1726,36 @@ fn spawn_polkit_sync() -> mpsc::Receiver<PolkitEvent> {
         });
     });
     rx
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_sni_argb_icon_pixmap_to_premul_bgra_16x16() {
+        // 32x32 semi-transparent red pixel (ARGB big-endian: [0x80, 0xFF, 0x00, 0x00])
+        let mut argb = Vec::with_capacity(32 * 32 * 4);
+        for _ in 0..(32 * 32) {
+            argb.extend_from_slice(&[0x80, 0xFF, 0x00, 0x00]);
+        }
+        let img = decode_sni_icon_pixmap(&[(32, 32, argb)], 16).expect("pixmap decodes");
+        assert_eq!(img.width, 16);
+        assert_eq!(img.height, 16);
+        // Premultiplied BGRA little-endian: B=0, G=0, R=128, A=128
+        assert_eq!(img.data[0], 0);
+        assert_eq!(img.data[1], 0);
+        assert_eq!(img.data[2], 128);
+        assert_eq!(img.data[3], 128);
+
+        // Fully transparent buffer returns None so text/glyph fallback kicks in
+        assert!(decode_sni_icon_pixmap(&[(16, 16, vec![0u8; 16 * 16 * 4])], 16).is_none());
+    }
+
+    #[test]
+    fn strips_dbusmenu_mnemonics_cleanly() {
+        assert_eq!(strip_menu_mnemonic("_Show"), "Show");
+        assert_eq!(strip_menu_mnemonic("Show__App"), "Show_App");
+        assert_eq!(strip_menu_mnemonic("Показать окно"), "Показать окно");
+    }
 }

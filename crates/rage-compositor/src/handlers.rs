@@ -103,6 +103,19 @@ impl XdgShellHandler for RageState {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let window = Window::new_wayland_window(surface.clone());
+        if self.greeter_mode {
+            let out_sz = self.shell.output_size;
+            self.window_open_anims.clear();
+            self.space.map_element(window.clone(), (0, 0), false);
+            self.fullscreen_window = Some((window.clone(), (0, 0).into(), out_sz));
+            surface.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Fullscreen);
+                state.size = Some(out_sz);
+            });
+            self.activate_window(&window, smithay::utils::SERIAL_COUNTER.next_serial());
+            self.sync_shell_windows();
+            return;
+        }
         let idx = self.space.elements().count() as i32;
         let top_offset = self.theme.shell.topbar_height + 24 + (idx % 6) * 26;
         let left_offset = 48 + (idx % 6) * 28;
@@ -360,6 +373,7 @@ impl XdgShellHandler for RageState {
             .find(|w| w.toplevel().is_some_and(|t| t == &surface))
             .cloned();
         if let Some(window) = found {
+            self.window_open_anims.retain(|(w, _, _)| w != &window);
             let prev_loc = self.space.element_location(&window).unwrap_or((72, 56).into());
             let prev_sz = window.geometry().size;
             self.fullscreen_window = Some((window.clone(), prev_loc, prev_sz));
@@ -947,6 +961,12 @@ impl RageState {
         }
         if click.logout {
             self.should_exit = true;
+        }
+        if let Some(tray_action) = click.tray_click {
+            self.trigger_tray_click(tray_action);
+        }
+        if let Some((bus_name, menu_path, item_id)) = click.tray_menu_event {
+            self.trigger_tray_menu_event(bus_name, menu_path, item_id);
         }
         self.flush_polkit_actions(serial);
         self.flush_screenshot_selection(serial);

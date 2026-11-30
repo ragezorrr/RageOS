@@ -118,8 +118,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .to_string();
     info!(%socket_name, %seat_name, "DRM compositor listening on Wayland socket");
     std::env::set_var("WAYLAND_DISPLAY", &socket_name);
-    let xwayland = if std::env::var_os("RAGE_GREETER").is_some() {
-        state.launch_greeter(&socket_name);
+    let xwayland = if state.greeter_mode {
         None
     } else {
         crate::xwayland::XWaylandRuntime::spawn(&mut state)
@@ -159,6 +158,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Err(err) = init_gpu(&mut runtime, &loop_handle, dev_id as u64, &path) {
             warn!(?path, ?err, "Skipping DRM device");
         }
+    }
+    if runtime.state.greeter_mode {
+        let out_sz = runtime.state.shell.output_size;
+        runtime.state.pointer_location =
+            smithay::utils::Point::from((out_sz.w as f64 * 0.5, out_sz.h as f64 * 0.5));
+        runtime.state.launch_greeter(&runtime.socket_name);
     }
 
     // Wayland client socket source
@@ -361,6 +366,7 @@ fn init_gpu(
             rt.state
                 .shell
                 .sync_theme_and_size(&rt.state.theme, logical);
+            rt.state.sync_fullscreen_window_to_primary();
         }
         next_output_x += logical.w;
 
@@ -806,6 +812,7 @@ fn apply_drm_display_prefs(rt: &mut DrmRuntime, mode_req: Option<(i32, i32)>) {
                 rt.state
                     .shell
                     .sync_theme_and_size(&rt.state.theme, logical);
+                rt.state.sync_fullscreen_window_to_primary();
             }
         }
     }

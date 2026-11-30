@@ -181,6 +181,11 @@ pub enum PopupAction {
     MinimizeApp(String),
     QuitApp(String),
     TogglePinApp(String),
+    TrayMenuEvent {
+        bus_name: String,
+        menu_path: String,
+        item_id: i32,
+    },
     MinimizeFocused,
     MaximizeFocused,
     CloseFocused,
@@ -294,6 +299,41 @@ impl PopupMenu {
 }
 
 #[derive(Debug, Clone)]
+pub struct TrayItem {
+    pub service: String,
+    pub bus_name: String,
+    pub object_path: String,
+    pub id: String,
+    pub title: String,
+    pub icon_pixmap: Option<PremulImage>,
+    pub menu_path: Option<String>,
+    pub item_is_menu: bool,
+}
+
+impl PartialEq for TrayItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.service == other.service
+            && self.bus_name == other.bus_name
+            && self.object_path == other.object_path
+            && self.id == other.id
+            && self.title == other.title
+            && self.menu_path == other.menu_path
+            && self.item_is_menu == other.item_is_menu
+            && self.icon_pixmap.as_ref().map(|p| (&p.width, &p.height, &p.data))
+                == other.icon_pixmap.as_ref().map(|p| (&p.width, &p.height, &p.data))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct TrayClickAction {
+    pub item: TrayItem,
+    pub x: i32,
+    pub y: i32,
+    pub anchor_x: f32,
+    pub is_right_click: bool,
+}
+
+#[derive(Debug, Clone)]
 pub struct ShellModel {
     pub clock_text: String,
     pub focused_app_name: String,
@@ -321,7 +361,7 @@ pub struct ShellModel {
     pub media_playing: bool,
     pub launcher_query: String,
     pub keyboard_layout: String,
-    pub tray_items: Vec<String>,
+    pub tray_items: Vec<TrayItem>,
     pub notif_unread_count: usize,
 }
 
@@ -460,7 +500,7 @@ struct DockBounce {
 }
 
 /// Outcome of routing a pointer click through the Shell.
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq)]
 pub struct ShellClickResult {
     pub consumed: bool,
     pub theme_changed: bool,
@@ -479,6 +519,8 @@ pub struct ShellClickResult {
     pub dnd_changed: Option<bool>,
     pub dock_auto_hide_changed: Option<bool>,
     pub dock_magnify_changed: Option<bool>,
+    pub tray_click: Option<TrayClickAction>,
+    pub tray_menu_event: Option<(String, String, i32)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1241,11 +1283,29 @@ impl ShellState {
         self.show_osd(IconKind::Settings, format!("Layout: {lbl}"), None);
     }
 
-    pub fn set_tray_items(&mut self, items: Vec<String>) {
+    pub fn set_tray_items(&mut self, items: Vec<TrayItem>) {
         if self.model.tray_items != items {
             self.model.tray_items = items;
             self.topbar_dirty = true;
         }
+    }
+
+    pub fn open_tray_menu(&mut self, tag: String, anchor_x: f32, items: Vec<PopupMenuItem>) {
+        if items.is_empty() || self.overlay != ActiveOverlay::None {
+            return;
+        }
+        let top_y = self.layout.topbar.size.h as f32 + 4.0;
+        self.open_menu = Some(PopupMenu::new(
+            tag,
+            anchor_x - 95.0,
+            top_y,
+            215.0,
+            self.output_size,
+            items,
+        ));
+        self.popup_dirty = true;
+        self.topbar_dirty = true;
+        self.ui_dirty = true;
     }
 
     pub fn show_osd(&mut self, icon: IconKind, label: impl Into<String>, value: Option<f32>) {
@@ -2615,6 +2675,38 @@ impl ShellState {
                 } else {
                     self.toggle_overlay(ActiveOverlay::NotificationCenter);
                 }
+            } else if let Some((idx, r)) = reg
+                .tray_items
+                .iter()
+                .find(|(_, r)| r.contains(px, py))
+                .copied()
+            {
+                self.overlay = ActiveOverlay::None;
+                let tag = format!("tray:{}", self.model.tray_items[idx].service);
+                if self.open_menu.as_ref().is_some_and(|m| m.tag == tag) {
+                    self.open_menu = None;
+                    self.popup_dirty = true;
+                    self.ui_dirty = true;
+                    return ShellClickResult {
+                        consumed: true,
+                        ..Default::default()
+                    };
+                }
+                self.open_menu = None;
+                self.popup_dirty = true;
+                self.ui_dirty = true;
+                let item = self.model.tray_items[idx].clone();
+                return ShellClickResult {
+                    consumed: true,
+                    tray_click: Some(TrayClickAction {
+                        item,
+                        x: px.round() as i32,
+                        y: py.round() as i32,
+                        anchor_x: r.x + r.w * 0.5,
+                        is_right_click,
+                    }),
+                    ..Default::default()
+                };
             } else if reg.tray_cluster.contains(px, py) {
                 if is_right_click {
                     self.overlay = ActiveOverlay::None;
@@ -3184,6 +3276,15 @@ impl ShellState {
                     ..Default::default()
                 }
             }
+            PopupAction::TrayMenuEvent {
+                bus_name,
+                menu_path,
+                item_id,
+            } => ShellClickResult {
+                consumed: true,
+                tray_menu_event: Some((bus_name, menu_path, item_id)),
+                ..Default::default()
+            },
             PopupAction::MinimizeFocused => ShellClickResult {
                 consumed: true,
                 minimize_focused_window: true,

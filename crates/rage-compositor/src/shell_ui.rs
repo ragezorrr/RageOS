@@ -31,7 +31,7 @@ pub struct TopBarRegions {
     pub user_btn: Rect,
     pub app_btn: Rect,
     pub menus: Vec<(String, Rect)>,
-    pub tray_items: Vec<(String, Rect)>,
+    pub tray_items: Vec<(usize, Rect)>,
     pub kbd_btn: Rect,
     pub tray_cluster: Rect,
     pub batt_icon: Rect,
@@ -94,13 +94,13 @@ impl TopBarRegions {
 
         let mut tray_items = Vec::new();
         let mut tx = kbd_btn.x - 4.0;
-        for svc in model.tray_items.iter().take(4) {
-            let badge_w = 22.0;
+        for idx in 0..model.tray_items.len().min(8) {
+            let badge_w = 24.0;
             tx -= badge_w + 2.0;
             if tx <= mx + 10.0 {
                 break;
             }
-            tray_items.push((svc.clone(), Rect::new(tx, pill_y, badge_w, pill_h)));
+            tray_items.push((idx, Rect::new(tx, pill_y, badge_w, pill_h)));
         }
 
         Self {
@@ -236,43 +236,59 @@ pub fn render_topbar_buffer(
     }
 
     // 3b. StatusNotifier Tray Items + Keyboard Layout Pill
-    for (svc, r) in &reg.tray_items {
-        draw_pill(&mut canvas, *r, false);
-        let lower = svc.to_ascii_lowercase();
-        let glyph = if lower.contains("wifi") || lower.contains("nm-") || lower.contains("network") {
-            Some(IconKind::Wifi)
-        } else if lower.contains("blue") || lower.contains("bt") {
-            Some(IconKind::Bluetooth)
-        } else if lower.contains("vol") || lower.contains("audio") || lower.contains("pulse") || lower.contains("pipewire") {
-            Some(IconKind::Volume)
-        } else if lower.contains("mic") {
-            Some(IconKind::Mic)
-        } else if lower.contains("batt") || lower.contains("power") {
-            Some(IconKind::Battery)
-        } else if lower.contains("media") || lower.contains("player") || lower.contains("spotify") {
-            Some(IconKind::Player)
-        } else {
-            None
+    for (idx, r) in &reg.tray_items {
+        let Some(item) = model.tray_items.get(*idx) else {
+            continue;
         };
-        if let Some(kind) = glyph {
-            draw_glyph_icon(&mut canvas, (r.x + r.w * 0.5).round(), cy.round(), 14.0, kind, fg);
+        let tag = format!("tray:{}", item.service);
+        draw_pill(&mut canvas, *r, menu_tag == Some(tag.as_str()));
+        if let Some(img) = &item.icon_pixmap {
+            let icon_px = 16.0_f32;
+            let ix = (r.x + (r.w - icon_px) * 0.5).round();
+            let iy = (r.y + (r.h - icon_px) * 0.5).round();
+            canvas.blit_premul_bgra(ix, iy, icon_px, icon_px, img, 1.0);
         } else {
-            let init = svc
-                .trim_start_matches(|c: char| !c.is_ascii_alphabetic())
-                .chars()
-                .next()
-                .unwrap_or('•')
-                .to_uppercase()
-                .to_string();
-            let tw = fonts.measure_width_bold(&init, 10.5);
-            canvas.draw_text_bold(
-                fonts,
-                &init,
-                r.x + (r.w - tw) * 0.5,
-                cy + 3.8,
-                10.5,
-                fg,
-            );
+            let label = if !item.title.is_empty() {
+                item.title.as_str()
+            } else {
+                item.id.as_str()
+            };
+            let lower = label.to_ascii_lowercase();
+            let glyph = if lower.contains("wifi") || lower.contains("nm-") || lower.contains("network") {
+                Some(IconKind::Wifi)
+            } else if lower.contains("blue") || lower.contains("bt") {
+                Some(IconKind::Bluetooth)
+            } else if lower.contains("vol") || lower.contains("audio") || lower.contains("pulse") || lower.contains("pipewire") {
+                Some(IconKind::Volume)
+            } else if lower.contains("mic") {
+                Some(IconKind::Mic)
+            } else if lower.contains("batt") || lower.contains("power") {
+                Some(IconKind::Battery)
+            } else if lower.contains("media") || lower.contains("player") || lower.contains("music") {
+                Some(IconKind::Player)
+            } else {
+                None
+            };
+            if let Some(kind) = glyph {
+                draw_glyph_icon(&mut canvas, (r.x + r.w * 0.5).round(), cy.round(), 14.0, kind, fg);
+            } else {
+                let init = label
+                    .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+                    .chars()
+                    .next()
+                    .unwrap_or('•')
+                    .to_uppercase()
+                    .to_string();
+                let tw = fonts.measure_width_bold(&init, 10.5);
+                canvas.draw_text_bold(
+                    fonts,
+                    &init,
+                    r.x + (r.w - tw) * 0.5,
+                    cy + 3.8,
+                    10.5,
+                    fg,
+                );
+            }
         }
     }
 

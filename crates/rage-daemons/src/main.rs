@@ -34,17 +34,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let theme = load_or_default_theme();
         let initial_theme = theme.clone();
         let polkit_bridge = Arc::new(PolkitBridge::default());
+        let watcher = StatusNotifierWatcher::default();
+        let tray_items = watcher.items_handle();
         let conn = Builder::session()?
             .name(THEME_SERVICE)?
             .serve_at(THEME_PATH, ThemeService::new(theme))?
             .serve_at(POLKIT_PATH, PolkitUiBridge::new(polkit_bridge.clone()))?
             .serve_at("/org/freedesktop/Notifications", NotificationsService::default())?
-            .serve_at("/StatusNotifierWatcher", StatusNotifierWatcher::default())?
+            .serve_at("/StatusNotifierWatcher", watcher)?
             .build()
             .await?;
 
         theme_service::emit_initial_snapshot(&conn, &initial_theme).await;
         polkit_bridge.set_session_conn(conn.clone());
+        tray_watcher::spawn_owner_cleanup(conn.clone(), tray_items);
         info!("Registered required D-Bus service: {THEME_SERVICE}");
         polkit_agent::spawn_polkit_agent(polkit_bridge);
         update_watcher::spawn_update_watcher(conn.clone());
