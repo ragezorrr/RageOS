@@ -214,14 +214,30 @@ pub fn current_clock_label() -> String {
     current_clock_label_fmt(true)
 }
 
-/// Reads primary battery capacity percentage (`0..=100`) and charging/AC-connected status from `/sys/class/power_supply`.
-pub fn read_battery_status() -> (u8, bool) {
+/// Detailed hardware battery and AC adapter snapshot from `/sys/class/power_supply`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatteryInfo {
+    pub percent: u8,
+    pub charging: bool,
+    pub ac_online: bool,
+    pub present: bool,
+    pub status: String,
+}
+
+/// Reads primary battery capacity percentage (`0..=100`), status string, and AC/charging flags.
+pub fn read_battery_info() -> BatteryInfo {
     let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
-        return (100, false);
+        return BatteryInfo {
+            percent: 100,
+            charging: false,
+            ac_online: false,
+            present: false,
+            status: "AC Power".into(),
+        };
     };
     let mut mains_online = false;
-    let mut primary: Option<(u8, bool)> = None;
-    let mut fallback: Option<(u8, bool)> = None;
+    let mut primary: Option<(u8, bool, String)> = None;
+    let mut fallback: Option<(u8, bool, String)> = None;
     for entry in entries.flatten() {
         let p = entry.path();
         let kind = fs::read_to_string(p.join("type")).unwrap_or_default();
@@ -235,22 +251,60 @@ pub fn read_battery_status() -> (u8, bool) {
         if kind != "Battery" {
             continue;
         }
+        if fs::read_to_string(p.join("present"))
+            .map(|s| s.trim() == "0")
+            .unwrap_or(false)
+        {
+            continue;
+        }
         let pct = fs::read_to_string(p.join("capacity"))
             .ok()
             .and_then(|s| s.trim().parse::<u8>().ok())
             .unwrap_or(100)
             .min(100);
-        let status = fs::read_to_string(p.join("status")).unwrap_or_default();
-        let charging = matches!(status.trim(), "Charging" | "Full");
+        let status_raw = fs::read_to_string(p.join("status")).unwrap_or_default();
+        let status_trimmed = status_raw.trim();
+        let status = if status_trimmed.is_empty() {
+            "Unknown".to_string()
+        } else {
+            status_trimmed.to_string()
+        };
+        let charging = matches!(status_trimmed, "Charging" | "Full");
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with("BAT") {
-            primary = Some((pct, charging));
+            primary = Some((pct, charging, status));
         } else if fallback.is_none() {
-            fallback = Some((pct, charging));
+            fallback = Some((pct, charging, status));
         }
     }
-    let (pct, batt_charging) = primary.or(fallback).unwrap_or((100, false));
-    (pct, batt_charging || mains_online)
+    if let Some((pct, batt_charging, mut status)) = primary.or(fallback) {
+        if mains_online && status == "Not charging" {
+            status = if pct >= 99 { "Fully Charged" } else { "Plugged In" }.into();
+        } else if status == "Full" {
+            status = "Fully Charged".into();
+        }
+        BatteryInfo {
+            percent: pct,
+            charging: batt_charging || mains_online,
+            ac_online: mains_online,
+            present: true,
+            status,
+        }
+    } else {
+        BatteryInfo {
+            percent: 100,
+            charging: mains_online,
+            ac_online: mains_online,
+            present: false,
+            status: "AC Power".into(),
+        }
+    }
+}
+
+/// Reads primary battery capacity percentage (`0..=100`) and charging/AC-connected status from `/sys/class/power_supply`.
+pub fn read_battery_status() -> (u8, bool) {
+    let info = read_battery_info();
+    (info.percent, info.charging)
 }
 
 /// Resolves current logged-in desktop username.

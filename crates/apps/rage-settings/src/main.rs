@@ -305,6 +305,20 @@ struct SettingsApp {
     kbd_layout_idx: usize,
 }
 
+fn resolve_section_tab_by_arg(name: &str) -> Option<usize> {
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_ascii_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let target = norm(name);
+    if target.is_empty() {
+        return None;
+    }
+    SECTIONS.iter().position(|sec| norm(sec.title) == target)
+}
+
 impl Default for SettingsApp {
     fn default() -> Self {
         let backlights = list_backlights();
@@ -338,7 +352,13 @@ impl Default for SettingsApp {
             });
         });
 
-        let open_updates = std::env::args().any(|a| a == "--software-update");
+        let args: Vec<String> = std::env::args().collect();
+        let open_updates = args.iter().any(|a| a == "--software-update");
+        let requested_tab = args
+            .iter()
+            .position(|a| a == "--tab")
+            .and_then(|i| args.get(i + 1))
+            .and_then(|name| resolve_section_tab_by_arg(name));
         let general_tab = SECTIONS.iter().position(|s| s.title == "General").unwrap_or(4);
         let appearance_tab = SECTIONS
             .iter()
@@ -346,6 +366,8 @@ impl Default for SettingsApp {
             .unwrap_or(5);
         let (tab, subpage) = if open_updates {
             (general_tab, Some(SubPage::SoftwareUpdate))
+        } else if let Some(t) = requested_tab {
+            (t, None)
         } else {
             (appearance_tab, None)
         };
@@ -3036,5 +3058,16 @@ mod tests {
         app.sidebar_search = "wifi".into();
         app.sync_sidebar_scroll(600.0);
         assert_eq!(app.sidebar_scroll, 0.0);
+    }
+
+    #[test]
+    fn resolves_cli_section_tabs_case_and_hyphen_insensitively() {
+        let batt = resolve_section_tab_by_arg("battery").expect("battery tab");
+        assert_eq!(SECTIONS[batt].title, "Battery");
+        let wifi = resolve_section_tab_by_arg("wifi").expect("wifi tab");
+        assert_eq!(SECTIONS[wifi].title, "Wi-Fi");
+        let bt = resolve_section_tab_by_arg("Bluetooth").expect("bt tab");
+        assert_eq!(SECTIONS[bt].title, "Bluetooth");
+        assert!(resolve_section_tab_by_arg("nonexistent").is_none());
     }
 }

@@ -17,6 +17,7 @@ pub struct DesktopEntry {
     pub comment: String,
     pub exec: String,
     pub icon: Option<String>,
+    pub startup_wm_class: Option<String>,
     pub categories: Vec<String>,
     pub terminal: bool,
     pub desktop_path: PathBuf,
@@ -68,6 +69,10 @@ pub fn parse_desktop_entry(id: &str, path: &Path, content: &str) -> Option<Deskt
     let exec = fields.get("Exec")?.to_string();
     let comment = fields.get("Comment").copied().unwrap_or("").to_string();
     let icon = fields.get("Icon").map(|s| s.to_string());
+    let startup_wm_class = fields
+        .get("StartupWMClass")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     let terminal = fields.get("Terminal").copied() == Some("true");
     let categories = fields
         .get("Categories")
@@ -85,6 +90,7 @@ pub fn parse_desktop_entry(id: &str, path: &Path, content: &str) -> Option<Deskt
         comment,
         exec,
         icon,
+        startup_wm_class,
         categories,
         terminal,
         desktop_path: path.to_path_buf(),
@@ -241,6 +247,7 @@ Name=Rage Terminal
 Comment=Fast GPU terminal
 Exec=rage-terminal --working-directory %f
 Icon=utilities-terminal
+StartupWMClass=Google-chrome
 Categories=System;TerminalEmulator;
 Terminal=false
 ";
@@ -248,6 +255,7 @@ Terminal=false
             .expect("should parse valid desktop entry");
         assert_eq!(entry.name, "Rage Terminal");
         assert_eq!(entry.clean_exec(), "rage-terminal --working-directory");
+        assert_eq!(entry.startup_wm_class.as_deref(), Some("Google-chrome"));
         assert_eq!(entry.categories, vec!["System", "TerminalEmulator"]);
     }
 

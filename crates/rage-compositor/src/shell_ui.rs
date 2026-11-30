@@ -49,10 +49,11 @@ impl TopBarRegions {
         let pill_h = (h - 8.0).max(18.0);
         let pill_y = 4.0;
 
-        let user_btn = Rect::new(8.0, pill_y, 28.0, pill_h);
+        let user_btn = Rect::new(8.0, pill_y, 30.0, pill_h);
 
-        let app_w = fonts.measure_width_bold(&model.focused_app_name, 13.0);
-        let app_btn = Rect::new(38.0, pill_y, app_w + 18.0, pill_h);
+        let app_label = fonts.elide_text(&model.focused_app_name, 200.0, 13.0, true);
+        let app_w = fonts.measure_width_bold(&app_label, 13.0);
+        let app_btn = Rect::new(40.0, pill_y, app_w + 18.0, pill_h);
 
         let mut mx = app_btn.x + app_btn.w + 4.0;
         let mut menus = Vec::new();
@@ -66,23 +67,23 @@ impl TopBarRegions {
         let clock_w = fonts.measure_width_tabular(&model.clock_text, 13.0, false);
         let clock_btn = Rect::new((w - clock_w - 20.0).max(mx + 12.0), pill_y, clock_w + 12.0, pill_h);
 
-        let cc_icon = Rect::new(clock_btn.x - 28.0, pill_y, 26.0, pill_h);
+        let cc_icon = Rect::new(clock_btn.x - 32.0, pill_y, 30.0, pill_h);
         let mut cursor_x = cc_icon.x;
         let search_icon = if model.show_search {
-            cursor_x -= 28.0;
-            Rect::new(cursor_x, pill_y, 26.0, pill_h)
+            cursor_x -= 32.0;
+            Rect::new(cursor_x, pill_y, 30.0, pill_h)
         } else {
             Rect::new(cursor_x, pill_y, 0.0, 0.0)
         };
         let wifi_icon = if model.show_wifi {
-            cursor_x -= 28.0;
-            Rect::new(cursor_x, pill_y, 26.0, pill_h)
+            cursor_x -= 32.0;
+            Rect::new(cursor_x, pill_y, 30.0, pill_h)
         } else {
             Rect::new(cursor_x, pill_y, 0.0, 0.0)
         };
         let batt_icon = if model.show_battery {
-            cursor_x -= 30.0;
-            Rect::new(cursor_x, pill_y, 28.0, pill_h)
+            cursor_x -= 34.0;
+            Rect::new(cursor_x, pill_y, 32.0, pill_h)
         } else {
             Rect::new(cursor_x, pill_y, 0.0, 0.0)
         };
@@ -96,7 +97,7 @@ impl TopBarRegions {
         let mut tray_items = Vec::new();
         let mut tx = kbd_btn.x - 4.0;
         for idx in 0..model.tray_items.len().min(8) {
-            let badge_w = 24.0;
+            let badge_w = 28.0;
             tx -= badge_w + 2.0;
             if tx <= mx + 10.0 {
                 break;
@@ -201,13 +202,13 @@ pub fn render_topbar_buffer(
         }
     };
 
-    // 1. User Avatar (16x16 circular)
+    // 1. User Avatar (19x19 circular)
     draw_pill(&mut canvas, reg.user_btn, menu_tag == Some("user"));
     let ucx = reg.user_btn.x + reg.user_btn.w * 0.5;
     if let Some(av) = user_avatar {
-        canvas.fill_image_circle(ucx, cy, 8.0, av);
+        canvas.fill_image_circle(ucx, cy, 9.5, av);
     } else {
-        canvas.fill_circle(ucx, cy, 8.0, rage_ui::auth_ui::user_fallback_color(&model.username));
+        canvas.fill_circle(ucx, cy, 9.5, rage_ui::auth_ui::user_fallback_color(&model.username));
         let init = model
             .username
             .chars()
@@ -215,16 +216,17 @@ pub fn render_topbar_buffer(
             .unwrap_or('R')
             .to_uppercase()
             .to_string();
-        let iw = fonts.measure_width_bold(&init, 9.5);
-        canvas.draw_text_bold(fonts, &init, ucx - iw * 0.5, cy + 3.2, 9.5, Color::from_rgb_hex(0xFFFFFF));
+        let iw = fonts.measure_width_bold(&init, 10.5);
+        canvas.draw_text_bold(fonts, &init, ucx - iw * 0.5, cy + 3.6, 10.5, Color::from_rgb_hex(0xFFFFFF));
     }
 
-    // 2. Bold Focused Application Name
+    // 2. Bold Focused Application Name (elided to fit cleanly next to menus)
     draw_pill(&mut canvas, reg.app_btn, menu_tag == Some("app"));
+    let app_label = fonts.elide_text(&model.focused_app_name, 200.0, 13.0, true);
     if let Some(sh) = shadow {
-        canvas.draw_text_bold(fonts, &model.focused_app_name, reg.app_btn.x + 9.0, baseline + 1.0, 13.0, sh);
+        canvas.draw_text_bold(fonts, &app_label, reg.app_btn.x + 9.0, baseline + 1.0, 13.0, sh);
     }
-    canvas.draw_text_bold(fonts, &model.focused_app_name, reg.app_btn.x + 9.0, baseline, 13.0, fg);
+    canvas.draw_text_bold(fonts, &app_label, reg.app_btn.x + 9.0, baseline, 13.0, fg);
 
     // 3. Global Menu Items
     for (label, r) in &reg.menus {
@@ -244,7 +246,7 @@ pub fn render_topbar_buffer(
         let tag = format!("tray:{}", item.service);
         draw_pill(&mut canvas, *r, menu_tag == Some(tag.as_str()));
         if let Some(img) = &item.icon_pixmap {
-            let icon_px = 16.0_f32;
+            let icon_px = 18.0_f32;
             let ix = (r.x + (r.w - icon_px) * 0.5).round();
             let iy = (r.y + (r.h - icon_px) * 0.5).round();
             canvas.blit_premul_bgra(ix, iy, icon_px, icon_px, img, 1.0);
@@ -271,7 +273,7 @@ pub fn render_topbar_buffer(
                 None
             };
             if let Some(kind) = glyph {
-                draw_glyph_icon(&mut canvas, (r.x + r.w * 0.5).round(), cy.round(), 14.0, kind, fg);
+                draw_glyph_icon(&mut canvas, (r.x + r.w * 0.5).round(), cy.round(), 17.0, kind, fg);
             } else {
                 let init = label
                     .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
@@ -337,15 +339,17 @@ pub fn render_topbar_buffer(
         IconKind::Battery
     };
     if model.show_battery {
-        draw_icon(&mut canvas, reg.batt_icon, batt_kind, 18.0, true);
+        draw_pill(&mut canvas, reg.batt_icon, menu_tag == Some("battery"));
+        draw_icon(&mut canvas, reg.batt_icon, batt_kind, 21.0, true);
     }
     if model.show_wifi {
-        draw_icon(&mut canvas, reg.wifi_icon, IconKind::Wifi, 16.0, model.wifi_enabled);
+        draw_pill(&mut canvas, reg.wifi_icon, menu_tag == Some("wifi"));
+        draw_icon(&mut canvas, reg.wifi_icon, IconKind::Wifi, 19.0, model.wifi_enabled);
     }
     if model.show_search {
-        draw_icon(&mut canvas, reg.search_icon, IconKind::Search, 16.0, true);
+        draw_icon(&mut canvas, reg.search_icon, IconKind::Search, 18.5, true);
     }
-    draw_icon(&mut canvas, reg.cc_icon, IconKind::ControlCenter, 16.0, true);
+    draw_icon(&mut canvas, reg.cc_icon, IconKind::ControlCenter, 18.5, true);
 
     // 5. Tabular Clock on far right ("Thu Nov 26  11:32")
     draw_pill(&mut canvas, reg.clock_btn, menu_tag == Some("clock"));
@@ -919,6 +923,13 @@ pub fn render_popup_menu_buffer(
             continue;
         }
         let row_r = Rect::new(5.0, y, w as f32 - 10.0, 26.0);
+        let max_lbl_w = (row_r.w - 20.0).max(40.0);
+        if item.is_header {
+            let lbl = fonts.elide_text(&item.label, max_lbl_w, 12.0, true);
+            canvas.draw_text_bold(fonts, &lbl, row_r.x + 10.0, row_r.y + 17.5, 12.0, palette.text_secondary);
+            y += 26.0;
+            continue;
+        }
         let hov = row_r.contains(lx, ly);
         if hov {
             canvas.fill_continuous_rect(row_r.x, row_r.y, row_r.w, row_r.h, 8.0, palette.accent);
@@ -930,7 +941,8 @@ pub fn render_popup_menu_buffer(
         } else {
             palette.text_primary
         };
-        canvas.draw_text(fonts, &item.label, row_r.x + 10.0, row_r.y + 17.5, 13.0, fg);
+        let lbl = fonts.elide_text(&item.label, max_lbl_w, 13.0, false);
+        canvas.draw_text(fonts, &lbl, row_r.x + 10.0, row_r.y + 17.5, 13.0, fg);
         y += 26.0;
     }
 

@@ -2,18 +2,21 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     process::Command,
-    sync::mpsc,
+    sync::{mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 
 use rage_sys::{
     audio::{get_sink_volume, set_sink_mute, set_sink_volume, set_source_mute},
-    dbus_clients::{send_mpris_command, set_bluetooth_powered_dbus, set_wifi_enabled_dbus},
+    dbus_clients::{
+        send_mpris_command, set_bluetooth_powered_dbus, set_wifi_enabled_dbus, system_bus,
+        NetworkManagerProxy,
+    },
     desktop_apps::{applications_fingerprint, scan_applications, search_applications, DesktopEntry},
     system_info::{
         current_clock_label, current_clock_label_fmt, current_date_and_time, current_username,
-        is_live_session, list_backlights, list_local_users, read_battery_status,
-        set_backlight_ratio, verify_user_password, BacklightDevice,
+        is_live_session, list_backlights, list_local_users, read_battery_info,
+        set_backlight_ratio, verify_user_password, BacklightDevice, BatteryInfo,
     },
     trash::empty_trash,
 };
@@ -187,6 +190,9 @@ pub enum PopupAction {
         menu_path: String,
         item_id: i32,
     },
+    ToggleWifi,
+    ConnectWifi(String),
+    SetPowerProfile(String),
     MinimizeFocused,
     MaximizeFocused,
     CloseFocused,
@@ -215,6 +221,7 @@ pub struct PopupMenuItem {
     pub label: String,
     pub action: PopupAction,
     pub is_separator: bool,
+    pub is_header: bool,
     pub destructive: bool,
 }
 
@@ -224,6 +231,7 @@ impl PopupMenuItem {
             label: label.into(),
             action,
             is_separator: false,
+            is_header: false,
             destructive: false,
         }
     }
@@ -233,7 +241,18 @@ impl PopupMenuItem {
             label: label.into(),
             action,
             is_separator: false,
+            is_header: false,
             destructive: true,
+        }
+    }
+
+    pub fn header(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            action: PopupAction::Noop,
+            is_separator: false,
+            is_header: true,
+            destructive: false,
         }
     }
 
@@ -242,6 +261,7 @@ impl PopupMenuItem {
             label: String::new(),
             action: PopupAction::Noop,
             is_separator: true,
+            is_header: false,
             destructive: false,
         }
     }
@@ -291,7 +311,7 @@ impl PopupMenu {
             }
             let row = Rect::new(5.0, y, self.rect.w - 10.0, 26.0);
             if row.contains(lx, ly) {
-                return Some(item);
+                return if item.is_header { None } else { Some(item) };
             }
             y += 26.0;
         }
@@ -342,6 +362,11 @@ pub struct ShellModel {
     pub username: String,
     pub battery_pct: u8,
     pub battery_charging: bool,
+    pub battery_ac_online: bool,
+    pub battery_present: bool,
+    pub battery_status_text: String,
+    pub power_profile: String,
+    pub wifi_networks: Vec<(bool, String, u8)>,
     pub top_light_fg: bool,
     pub top_gradient: bool,
     pub wifi_enabled: bool,
@@ -368,14 +393,19 @@ pub struct ShellModel {
 
 impl Default for ShellModel {
     fn default() -> Self {
-        let (battery_pct, battery_charging) = read_battery_status();
+        let batt = read_battery_info();
         Self {
             clock_text: current_clock_label(),
             focused_app_name: "RageOS".into(),
             focused_app_id: None,
             username: current_username(),
-            battery_pct,
-            battery_charging,
+            battery_pct: batt.percent,
+            battery_charging: batt.charging,
+            battery_ac_online: batt.ac_online,
+            battery_present: batt.present,
+            battery_status_text: batt.status,
+            power_profile: "balanced".into(),
+            wifi_networks: Vec::new(),
             top_light_fg: true,
             top_gradient: true,
             wifi_enabled: true,
@@ -628,9 +658,100 @@ pub struct ShellState {
     apps_tx: mpsc::Sender<(u64, Vec<DesktopEntry>)>,
     apps_rx: mpsc::Receiver<(u64, Vec<DesktopEntry>)>,
     apps_scan_in_flight: bool,
+    last_focused_raw_title: String,
+    power_rx: mpsc::Receiver<BatteryInfo>,
+    wifi_scan_tx: mpsc::Sender<(Option<bool>, Vec<(bool, String, u8)>)>,
+    wifi_scan_rx: mpsc::Receiver<(Option<bool>, Vec<(bool, String, u8)>)>,
+    wifi_scan_in_flight: bool,
+    power_profile_rx: mpsc::Receiver<String>,
     init_vol_rx: mpsc::Receiver<f32>,
     volume_tx: mpsc::Sender<(f32, Option<bool>)>,
     backlight_tx: mpsc::Sender<(BacklightDevice, f32)>,
+}
+
+fn spawn_power_watcher(initial: BatteryInfo) -> mpsc::Receiver<BatteryInfo> {
+    let (tx, rx) = mpsc::channel();
+    if cfg!(test) {
+        return rx;
+    }
+    let last_sent = Arc::new(Mutex::new(initial));
+    let push_if_changed = move |tx: &mpsc::Sender<BatteryInfo>, last: &Mutex<BatteryInfo>| {
+        let cur = read_battery_info();
+        if let Ok(mut guard) = last.lock() {
+            if *guard != cur {
+                *guard = cur.clone();
+                let _ = tx.send(cur);
+            }
+        }
+    };
+
+    let tx_dbus = tx.clone();
+    let last_dbus = Arc::clone(&last_sent);
+    std::thread::spawn(move || {
+        let _ = futures_lite::future::block_on(async move {
+            let conn = system_bus().await?;
+            let proxy = zbus::Proxy::new(
+                &conn,
+                "org.freedesktop.UPower",
+                "/org/freedesktop/UPower/devices/DisplayDevice",
+                "org.freedesktop.DBus.Properties",
+            )
+            .await?;
+            let mut stream = proxy.receive_signal("PropertiesChanged").await?;
+            push_if_changed(&tx_dbus, &last_dbus);
+            use futures_lite::StreamExt;
+            while stream.next().await.is_some() {
+                push_if_changed(&tx_dbus, &last_dbus);
+            }
+            Ok::<(), zbus::Error>(())
+        });
+    });
+
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let cur = read_battery_info();
+        if let Ok(mut guard) = last_sent.lock() {
+            if *guard != cur {
+                *guard = cur.clone();
+                if tx.send(cur).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    rx
+}
+
+fn scan_wifi_networks_nmcli() -> (Option<bool>, Vec<(bool, String, u8)>) {
+    let enabled = futures_lite::future::block_on(async {
+        let conn = system_bus().await.ok()?;
+        let proxy = NetworkManagerProxy::new(&conn).await.ok()?;
+        proxy.wireless_enabled().await.ok()
+    });
+    let mut nets: Vec<(bool, String, u8)> = Vec::new();
+    if let Ok(out) = Command::new("nmcli")
+        .args(["-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi", "list"])
+        .output()
+    {
+        if out.status.success() {
+            let mut seen = std::collections::HashSet::new();
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                let mut parts = line.splitn(3, ':');
+                let active = parts.next().is_some_and(|s| s == "yes");
+                let ssid = parts.next().unwrap_or("").trim();
+                let sig = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u8>().ok())
+                    .unwrap_or(0);
+                if !ssid.is_empty() && seen.insert(ssid.to_string()) {
+                    nets.push((active, ssid.to_string(), sig));
+                }
+            }
+            nets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
+            nets.truncate(6);
+        }
+    }
+    (enabled, nets)
 }
 
 fn spawn_volume_worker() -> mpsc::Sender<(f32, Option<bool>)> {
@@ -723,6 +844,33 @@ impl ShellState {
                 if let Some(aud) = get_sink_volume() {
                     let v = if aud.muted { 0.0 } else { aud.volume.clamp(0.0, 1.0) };
                     let _ = init_vol_tx.send(v);
+                }
+            });
+        }
+        let init_batt = BatteryInfo {
+            percent: model.battery_pct,
+            charging: model.battery_charging,
+            ac_online: model.battery_ac_online,
+            present: model.battery_present,
+            status: model.battery_status_text.clone(),
+        };
+        let power_rx = spawn_power_watcher(init_batt);
+        let (wifi_scan_tx, wifi_scan_rx) = mpsc::channel();
+        let (power_profile_tx, power_profile_rx) = mpsc::channel();
+        if !cfg!(test) {
+            let w_tx = wifi_scan_tx.clone();
+            std::thread::spawn(move || {
+                let (en, nets) = scan_wifi_networks_nmcli();
+                let _ = w_tx.send((en, nets));
+            });
+            std::thread::spawn(move || {
+                if let Ok(out) = Command::new("powerprofilesctl").arg("get").output() {
+                    if out.status.success() {
+                        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                        if !p.is_empty() {
+                            let _ = power_profile_tx.send(p);
+                        }
+                    }
                 }
             });
         }
@@ -837,6 +985,12 @@ impl ShellState {
             apps_tx,
             apps_rx,
             apps_scan_in_flight: false,
+            last_focused_raw_title: String::new(),
+            power_rx,
+            wifi_scan_tx,
+            wifi_scan_rx,
+            wifi_scan_in_flight: false,
+            power_profile_rx,
             init_vol_rx,
             volume_tx,
             backlight_tx,
@@ -1003,6 +1157,15 @@ impl ShellState {
         }
         if !fresh.is_empty() || changed_fp {
             self.apps = fresh;
+            if !self.last_focused_raw_title.is_empty() || self.model.focused_app_id.is_some() {
+                let raw = self.last_focused_raw_title.clone();
+                let id = self.model.focused_app_id.clone();
+                let resolved = resolve_focused_app_name(&raw, id.as_deref(), &self.apps);
+                if self.model.focused_app_name != resolved {
+                    self.model.focused_app_name = resolved;
+                    self.topbar_dirty = true;
+                }
+            }
             let items = self.build_launchpad_items();
             let m = LaunchpadMetrics::compute(
                 self.layout.launcher.size.w as f32,
@@ -1178,33 +1341,11 @@ impl ShellState {
     }
 
     pub fn set_focused_app_info(&mut self, name: &str, app_id: Option<&str>) -> bool {
-        let friendly = app_id.and_then(|id| {
-            let norm = id
-                .trim_end_matches(".desktop")
-                .rsplit('.')
-                .next()
-                .unwrap_or(id)
-                .trim_start_matches("rage-");
-            match norm.to_ascii_lowercase().as_str() {
-                "settings" => Some("Settings"),
-                "files" => Some("Files"),
-                "terminal" => Some("Terminal"),
-                "editor" => Some("Text Editor"),
-                "calc" | "calculator" => Some("Calculator"),
-                "calendar" => Some("Calendar"),
-                "clock" => Some("Clock"),
-                "disks" => Some("Disks"),
-                "monitor" => Some("System Monitor"),
-                "preview" => Some("Preview"),
-                "screenshot" => Some("Screenshot"),
-                "player" => Some("Media Player"),
-                _ => None,
-            }
-        });
-        let clean = friendly.unwrap_or_else(|| if name.is_empty() { "RageOS" } else { name });
+        self.last_focused_raw_title = name.to_string();
+        let clean = resolve_focused_app_name(name, app_id, &self.apps);
         let next_id = app_id.map(str::to_string);
         if self.model.focused_app_name != clean || self.model.focused_app_id != next_id {
-            self.model.focused_app_name = clean.to_string();
+            self.model.focused_app_name = clean;
             self.model.focused_app_id = next_id;
             self.topbar_dirty = true;
             return true;
@@ -1212,25 +1353,100 @@ impl ShellState {
         false
     }
 
-    pub fn tick_clock(&mut self) {
-        if self.last_clock_tick.elapsed() >= Duration::from_secs(10) {
+    fn build_battery_popup_items(&self) -> Vec<PopupMenuItem> {
+        let batt_line = if self.model.battery_present {
+            format!("Battery: {}% • {}", self.model.battery_pct, self.model.battery_status_text)
+        } else {
+            "AC Power (No Battery)".into()
+        };
+        let src_line = if self.model.battery_ac_online || !self.model.battery_present {
+            "Power Source: Power Adapter"
+        } else {
+            "Power Source: Battery"
+        };
+        let profile_item = |id: &str, label: &str| {
+            let active = self.model.power_profile.eq_ignore_ascii_case(id);
+            let txt = if active {
+                format!("✓ {label}")
+            } else {
+                format!("   {label}")
+            };
+            PopupMenuItem::item(txt, PopupAction::SetPowerProfile(id.to_string()))
+        };
+        vec![
+            PopupMenuItem::header(batt_line),
+            PopupMenuItem::header(src_line),
+            PopupMenuItem::separator(),
+            profile_item("power-saver", "Power Saver"),
+            profile_item("balanced", "Balanced"),
+            profile_item("performance", "Performance"),
+            PopupMenuItem::separator(),
+            PopupMenuItem::item(
+                "Battery Settings...",
+                PopupAction::LaunchExec("rage-settings --tab battery".into()),
+            ),
+        ]
+    }
+
+    fn build_wifi_popup_items(&self) -> Vec<PopupMenuItem> {
+        let mut items = vec![
+            PopupMenuItem::item(
+                if self.model.wifi_enabled {
+                    "Turn Wi-Fi Off"
+                } else {
+                    "Turn Wi-Fi On"
+                },
+                PopupAction::ToggleWifi,
+            ),
+            PopupMenuItem::separator(),
+        ];
+        if !self.model.wifi_enabled {
+            items.push(PopupMenuItem::header("Wi-Fi is Turned Off"));
+        } else if self.model.wifi_networks.is_empty() {
+            items.push(PopupMenuItem::header("Scanning networks..."));
+        } else {
+            for (active, ssid, sig) in &self.model.wifi_networks {
+                let prefix = if *active { "✓" } else { "  " };
+                items.push(PopupMenuItem::item(
+                    format!("{prefix} {ssid} ({sig}%)"),
+                    PopupAction::ConnectWifi(ssid.clone()),
+                ));
+            }
+        }
+        items.push(PopupMenuItem::separator());
+        items.push(PopupMenuItem::item(
+            "Wi-Fi Settings...",
+            PopupAction::LaunchExec("rage-settings --tab wifi".into()),
+        ));
+        items
+    }
+
+    fn trigger_wifi_scan_async(&mut self) {
+        if self.wifi_scan_in_flight || cfg!(test) {
+            return;
+        }
+        self.wifi_scan_in_flight = true;
+        let tx = self.wifi_scan_tx.clone();
+        std::thread::spawn(move || {
+            let res = scan_wifi_networks_nmcli();
+            let _ = tx.send(res);
+        });
+    }
+
+    pub fn tick_clock(&mut self) -> bool {
+        if self.last_clock_tick.elapsed() >= Duration::from_secs(1) {
             self.last_clock_tick = Instant::now();
             let now_lbl = current_clock_label_fmt(self.model.clock_24h);
-            let (batt, charging) = read_battery_status();
-            if self.model.clock_text != now_lbl
-                || self.model.battery_pct != batt
-                || self.model.battery_charging != charging
-            {
+            if self.model.clock_text != now_lbl {
                 self.model.clock_text = now_lbl;
-                self.model.battery_pct = batt;
-                self.model.battery_charging = charging;
                 let (date_text, time_text) = current_date_and_time();
                 self.auth_model.date_text = date_text;
                 self.auth_model.time_text = time_text;
-                self.auth_model.battery_pct = batt;
-                self.ui_dirty = true;
+                self.topbar_dirty = true;
+                return true;
             }
         }
+        false
     }
 
     /// Advances smooth Dock magnification, launch bounce, auto-hide slide, and LockScreen shake.
@@ -1361,6 +1577,93 @@ impl ShellState {
             }
         }
 
+        let mut status_changed = self.tick_clock();
+        while let Ok(batt) = self.power_rx.try_recv() {
+            if self.model.battery_pct != batt.percent
+                || self.model.battery_charging != batt.charging
+                || self.model.battery_ac_online != batt.ac_online
+                || self.model.battery_present != batt.present
+                || self.model.battery_status_text != batt.status
+            {
+                self.model.battery_pct = batt.percent;
+                self.model.battery_charging = batt.charging;
+                self.model.battery_ac_online = batt.ac_online;
+                self.model.battery_present = batt.present;
+                self.model.battery_status_text = batt.status;
+                self.auth_model.battery_pct = batt.percent;
+                self.topbar_dirty = true;
+                status_changed = true;
+                if let Some(menu) = &self.open_menu {
+                    if menu.tag == "battery" {
+                        let x = menu.rect.x;
+                        let y = menu.rect.y;
+                        let w = menu.rect.w;
+                        self.open_menu = Some(PopupMenu::new(
+                            "battery",
+                            x,
+                            y,
+                            w,
+                            self.output_size,
+                            self.build_battery_popup_items(),
+                        ));
+                        self.popup_dirty = true;
+                    }
+                }
+            }
+        }
+        while let Ok((en_opt, nets)) = self.wifi_scan_rx.try_recv() {
+            self.wifi_scan_in_flight = false;
+            if let Some(en) = en_opt {
+                if self.model.wifi_enabled != en {
+                    self.model.wifi_enabled = en;
+                    self.topbar_dirty = true;
+                    status_changed = true;
+                }
+            }
+            if self.model.wifi_networks != nets {
+                self.model.wifi_networks = nets;
+                status_changed = true;
+            }
+            if let Some(menu) = &self.open_menu {
+                if menu.tag == "wifi" {
+                    let x = menu.rect.x;
+                    let y = menu.rect.y;
+                    let w = menu.rect.w;
+                    self.open_menu = Some(PopupMenu::new(
+                        "wifi",
+                        x,
+                        y,
+                        w,
+                        self.output_size,
+                        self.build_wifi_popup_items(),
+                    ));
+                    self.popup_dirty = true;
+                }
+            }
+        }
+        while let Ok(prof) = self.power_profile_rx.try_recv() {
+            if self.model.power_profile != prof {
+                self.model.power_profile = prof;
+                status_changed = true;
+                if let Some(menu) = &self.open_menu {
+                    if menu.tag == "battery" {
+                        let x = menu.rect.x;
+                        let y = menu.rect.y;
+                        let w = menu.rect.w;
+                        self.open_menu = Some(PopupMenu::new(
+                            "battery",
+                            x,
+                            y,
+                            w,
+                            self.output_size,
+                            self.build_battery_popup_items(),
+                        ));
+                        self.popup_dirty = true;
+                    }
+                }
+            }
+        }
+
         let mut apps_changed = false;
         while let Ok((fp, fresh)) = self.apps_rx.try_recv() {
             if self.apply_scanned_apps(fp, fresh) {
@@ -1391,6 +1694,7 @@ impl ShellState {
             || osd_changed
             || apps_changed
             || vol_changed
+            || status_changed
     }
 
     pub fn mark_backdrop_dirty(&mut self) {
@@ -2679,6 +2983,7 @@ impl ShellState {
         }
 
         // Open floating PopupMenu gets priority over panels underneath
+        let mut dismissed_menu_tag: Option<String> = None;
         if let Some(menu) = self.open_menu.clone() {
             if let Some(item) = menu.item_at(px, py) {
                 let action = item.action.clone();
@@ -2689,6 +2994,7 @@ impl ShellState {
             self.open_menu = None;
             self.ui_dirty = true;
             if !menu.rect.contains(px, py) {
+                dismissed_menu_tag = Some(menu.tag);
                 // Allow clicking directly onto another TopBar/Dock item seamlessly
             } else {
                 return ShellClickResult {
@@ -2876,6 +3182,49 @@ impl ShellState {
                         PopupMenuItem::item("Take Screenshot", PopupAction::LaunchExec("rage-screenshot".into())),
                     ];
                     self.open_menu = Some(PopupMenu::new("tray_ctx", px - 180.0, top_y, 200.0, self.output_size, items));
+                } else if self.model.show_battery && reg.batt_icon.contains(px, py) {
+                    self.overlay = ActiveOverlay::None;
+                    let was_open = dismissed_menu_tag.as_deref() == Some("battery");
+                    if !was_open {
+                        let w = 232.0;
+                        let anchor_x = reg.batt_icon.x + reg.batt_icon.w - w;
+                        self.open_menu = Some(PopupMenu::new(
+                            "battery",
+                            anchor_x,
+                            top_y,
+                            w,
+                            self.output_size,
+                            self.build_battery_popup_items(),
+                        ));
+                    }
+                    self.topbar_dirty = true;
+                    self.popup_dirty = true;
+                    return ShellClickResult {
+                        consumed: true,
+                        ..Default::default()
+                    };
+                } else if self.model.show_wifi && reg.wifi_icon.contains(px, py) {
+                    self.overlay = ActiveOverlay::None;
+                    let was_open = dismissed_menu_tag.as_deref() == Some("wifi");
+                    if !was_open {
+                        let w = 240.0;
+                        let anchor_x = reg.wifi_icon.x + reg.wifi_icon.w - w;
+                        self.open_menu = Some(PopupMenu::new(
+                            "wifi",
+                            anchor_x,
+                            top_y,
+                            w,
+                            self.output_size,
+                            self.build_wifi_popup_items(),
+                        ));
+                        self.trigger_wifi_scan_async();
+                    }
+                    self.topbar_dirty = true;
+                    self.popup_dirty = true;
+                    return ShellClickResult {
+                        consumed: true,
+                        ..Default::default()
+                    };
                 } else if self.model.show_search && reg.search_icon.contains(px, py) {
                     self.open_menu = None;
                     self.toggle_overlay(ActiveOverlay::Launcher);
@@ -3103,9 +3452,15 @@ impl ShellState {
                         ControlCenterSubpanel::Main => {}
                     }
                 } else if reg.sub_open_settings.contains(lx, ly) {
+                    let tab = match self.cc_subpanel {
+                        ControlCenterSubpanel::Wifi => "wifi",
+                        ControlCenterSubpanel::Bluetooth => "bluetooth",
+                        ControlCenterSubpanel::Sound => "sound",
+                        ControlCenterSubpanel::Main => "appearance",
+                    };
                     self.overlay = ActiveOverlay::None;
                     self.cc_subpanel = ControlCenterSubpanel::Main;
-                    res.launch_exec = Some("rage-settings".into());
+                    res.launch_exec = Some(format!("rage-settings --tab {tab}"));
                 }
                 self.ui_dirty = true;
                 return res;
@@ -3437,6 +3792,60 @@ impl ShellState {
                 tray_menu_event: Some((bus_name, menu_path, item_id)),
                 ..Default::default()
             },
+            PopupAction::ToggleWifi => {
+                self.model.wifi_enabled = !self.model.wifi_enabled;
+                let en = self.model.wifi_enabled;
+                let tx = self.wifi_scan_tx.clone();
+                if !cfg!(test) {
+                    std::thread::spawn(move || {
+                        let _ = futures_lite::future::block_on(set_wifi_enabled_dbus(en));
+                        if en {
+                            std::thread::sleep(Duration::from_millis(600));
+                            let res = scan_wifi_networks_nmcli();
+                            let _ = tx.send(res);
+                        }
+                    });
+                }
+                self.topbar_dirty = true;
+                self.popup_dirty = true;
+                ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
+            PopupAction::ConnectWifi(ssid) => {
+                if !cfg!(test) {
+                    let tx = self.wifi_scan_tx.clone();
+                    std::thread::spawn(move || {
+                        let _ = Command::new("nmcli")
+                            .args(["dev", "wifi", "connect", &ssid])
+                            .output();
+                        let res = scan_wifi_networks_nmcli();
+                        let _ = tx.send(res);
+                    });
+                }
+                self.topbar_dirty = true;
+                ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
+            PopupAction::SetPowerProfile(profile) => {
+                self.model.power_profile = profile.clone();
+                if !cfg!(test) {
+                    std::thread::spawn(move || {
+                        let _ = Command::new("powerprofilesctl")
+                            .args(["set", &profile])
+                            .status();
+                    });
+                }
+                self.topbar_dirty = true;
+                self.popup_dirty = true;
+                ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
             PopupAction::MinimizeFocused => ShellClickResult {
                 consumed: true,
                 minimize_focused_window: true,
@@ -4917,6 +5326,82 @@ mod tests {
         assert!(shell.topbar_dirty);
         assert!(!shell.ui_dirty);
     }
+
+    #[test]
+    fn resolves_application_name_from_app_id_and_desktop_entry_instead_of_tab_title() {
+        let chrome_entry = DesktopEntry {
+            id: "google-chrome".into(),
+            name: "Google Chrome".into(),
+            comment: "Web Browser".into(),
+            exec: "/usr/bin/google-chrome-stable %U".into(),
+            icon: Some("google-chrome".into()),
+            startup_wm_class: Some("Google-chrome".into()),
+            categories: vec!["Network".into(), "WebBrowser".into()],
+            terminal: false,
+            desktop_path: PathBuf::from("/usr/share/applications/google-chrome.desktop"),
+        };
+        let apps = vec![chrome_entry];
+        let long_tab = "Задачи #5444841: ОТП GSM установка - WORK.BINOTEL.COM - Google Chrome";
+
+        assert_eq!(
+            resolve_focused_app_name(long_tab, Some("google-chrome"), &apps),
+            "Google Chrome"
+        );
+        assert_eq!(
+            resolve_focused_app_name(long_tab, Some("Google-chrome"), &apps),
+            "Google Chrome"
+        );
+        assert_eq!(
+            resolve_focused_app_name(long_tab, Some("google-chrome"), &[]),
+            "Google Chrome"
+        );
+        assert_eq!(
+            resolve_focused_app_name("Some Page - Mozilla Firefox", None, &apps),
+            "Mozilla Firefox"
+        );
+        assert_eq!(
+            resolve_focused_app_name("Discover", Some("org.rageos.Store"), &apps),
+            "App Store"
+        );
+    }
+
+    #[test]
+    fn topbar_battery_and_wifi_clicks_open_dedicated_popups_instead_of_control_center() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.model.show_battery = true;
+        shell.model.show_wifi = true;
+        let top_reg = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
+
+        let batt_click = shell.handle_pointer_press(
+            top_reg.batt_icon.x + top_reg.batt_icon.w * 0.5,
+            14.0,
+            false,
+            &mut theme,
+        );
+        assert!(batt_click.consumed);
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+        assert_eq!(shell.open_menu.as_ref().map(|m| m.tag.as_str()), Some("battery"));
+
+        let batt_close = shell.handle_pointer_press(
+            top_reg.batt_icon.x + top_reg.batt_icon.w * 0.5,
+            14.0,
+            false,
+            &mut theme,
+        );
+        assert!(batt_close.consumed);
+        assert!(shell.open_menu.is_none());
+
+        let wifi_click = shell.handle_pointer_press(
+            top_reg.wifi_icon.x + top_reg.wifi_icon.w * 0.5,
+            14.0,
+            false,
+            &mut theme,
+        );
+        assert!(wifi_click.consumed);
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+        assert_eq!(shell.open_menu.as_ref().map(|m| m.tag.as_str()), Some("wifi"));
+    }
 }
 
 /// Parses FreeDesktop `[key, label, ...]` action pairs, filtering blank labels.
@@ -4932,6 +5417,104 @@ fn parse_notification_actions(raw: &[String]) -> Vec<(String, String)> {
             }
         })
         .collect()
+}
+
+/// Resolves the friendly application name shown in the TopBar instead of window/tab titles.
+pub fn resolve_focused_app_name(
+    title: &str,
+    app_id: Option<&str>,
+    apps: &[DesktopEntry],
+) -> String {
+    if let Some(raw_id) = app_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let base = raw_id.trim_end_matches(".desktop");
+        let tail = base.rsplit('.').next().unwrap_or(base);
+        let rage_norm = tail.trim_start_matches("rage-");
+        match rage_norm.to_ascii_lowercase().as_str() {
+            "settings" => return "Settings".into(),
+            "files" => return "Files".into(),
+            "terminal" => return "Terminal".into(),
+            "editor" => return "Text Editor".into(),
+            "calc" | "calculator" => return "Calculator".into(),
+            "calendar" => return "Calendar".into(),
+            "clock" => return "Clock".into(),
+            "disks" => return "Disks".into(),
+            "monitor" => return "System Monitor".into(),
+            "preview" => return "Preview".into(),
+            "screenshot" => return "Screenshot".into(),
+            "player" => return "Media Player".into(),
+            "store" => return "App Store".into(),
+            _ => {}
+        }
+
+        for entry in apps {
+            let entry_base = entry.id.trim_end_matches(".desktop");
+            let entry_tail = entry_base.rsplit('.').next().unwrap_or(entry_base);
+            if entry.id.eq_ignore_ascii_case(base) || entry_tail.eq_ignore_ascii_case(tail) {
+                return entry.name.clone();
+            }
+            if entry
+                .startup_wm_class
+                .as_deref()
+                .is_some_and(|wc| wc.eq_ignore_ascii_case(raw_id) || wc.eq_ignore_ascii_case(tail))
+            {
+                return entry.name.clone();
+            }
+            if let Some(exec_bin) = entry
+                .clean_exec()
+                .split_whitespace()
+                .next()
+                .and_then(|p| p.rsplit('/').next())
+            {
+                if exec_bin.eq_ignore_ascii_case(base)
+                    || exec_bin.eq_ignore_ascii_case(tail)
+                    || exec_bin
+                        .trim_end_matches("-stable")
+                        .eq_ignore_ascii_case(tail)
+                {
+                    return entry.name.clone();
+                }
+            }
+        }
+        return humanize_app_id(raw_id);
+    }
+
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "RageOS".into();
+    }
+    for sep in [" — ", " – ", " - "] {
+        if let Some((_, suffix)) = trimmed.rsplit_once(sep) {
+            let s = suffix.trim();
+            if !s.is_empty() && s.chars().count() <= 32 {
+                return s.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn humanize_app_id(raw: &str) -> String {
+    let clean = raw.trim().trim_end_matches(".desktop");
+    let segment = if clean.contains('.') && !clean.contains(' ') {
+        clean.rsplit('.').next().unwrap_or(clean)
+    } else {
+        clean
+    };
+    let mut words = Vec::new();
+    for part in segment.split(['-', '_']).filter(|p| !p.is_empty()) {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            let mut w = String::new();
+            w.extend(first.to_uppercase());
+            w.push_str(chars.as_str());
+            words.push(w);
+        }
+    }
+    if words.is_empty() {
+        "RageOS".into()
+    } else {
+        words.join(" ")
+    }
 }
 
 /// Synchronizes shell model preferences and refreshes clock formatting when 24h mode changes.
