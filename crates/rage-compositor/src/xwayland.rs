@@ -291,7 +291,17 @@ impl XwmHandler for RageState {
         {
             let win = self.minimized_windows.remove(idx);
             let top = self.theme.shell.topbar_height + 24;
-            self.space.map_element(win.clone(), (72, top), true);
+            let restore_loc = self
+                .pre_minimize_loc
+                .remove(&window.window_id())
+                .unwrap_or_else(|| {
+                    if window.is_maximized() {
+                        self.work_area().loc
+                    } else {
+                        (72, top).into()
+                    }
+                });
+            self.space.map_element(win.clone(), restore_loc, true);
             self.activate_window(&win, SERIAL_COUNTER.next_serial());
             self.sync_shell_windows();
         }
@@ -430,6 +440,7 @@ impl RageState {
         let before_min = self.minimized_windows.len();
         if destroyed {
             self.pre_maximize_geom.remove(&x11.window_id());
+            self.pre_minimize_loc.remove(&x11.window_id());
             self.minimized_windows
                 .retain(|w| w.x11_surface() != Some(x11));
         }
@@ -441,12 +452,15 @@ impl RageState {
             self.fullscreen_window = None;
         }
         if let Some(win) = found {
-            self.space.unmap_elem(&win);
             if add_to_minimized && !destroyed && !x11.is_override_redirect() {
+                if let Some(loc) = self.space.element_location(&win) {
+                    self.pre_minimize_loc.insert(x11.window_id(), loc);
+                }
                 if !self.minimized_windows.contains(&win) {
-                    self.minimized_windows.push(win);
+                    self.minimized_windows.push(win.clone());
                 }
             }
+            self.space.unmap_elem(&win);
             self.focus_top_window(SERIAL_COUNTER.next_serial());
             self.sync_shell_windows();
         } else if self.minimized_windows.len() != before_min {

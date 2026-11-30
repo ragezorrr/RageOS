@@ -22,8 +22,8 @@ use crate::shell::{
 };
 
 /// Extra space above and around the Dock buffer reserved for magnification overhang, bounce lift, and tooltips.
-pub const DOCK_TOOLTIP_HEADROOM: i32 = 56;
-pub const DOCK_HORIZ_OVERHANG: i32 = 120;
+pub const DOCK_TOOLTIP_HEADROOM: i32 = 96;
+pub const DOCK_HORIZ_OVERHANG: i32 = 140;
 
 /// Computed hitboxes inside TopBar for user menu, active app, Global Menu items, status icons & clock.
 #[derive(Debug, Clone)]
@@ -373,8 +373,8 @@ pub fn dock_slot_magnification(
     focus_x: f32,
 ) -> Vec<(f32, f32)> {
     let pitch = icon_sz + gap;
-    let radius = 3.5 * pitch;
-    let peak = 1.40_f32;
+    let radius = 3.2 * pitch;
+    let peak = 1.52_f32.min(88.0 / icon_sz.max(36.0)).max(1.20);
     let slot_peak = (peak * icon_sz + gap) / pitch.max(1.0);
     let height = ((slot_peak - 1.0) * mag_ramp).max(0.0);
 
@@ -484,6 +484,7 @@ pub fn render_dock_buffer(
     mag_ramp: f32,
     mag_focus_x: f32,
     hovered_idx: Option<usize>,
+    pressed_idx: Option<usize>,
     bounce_lifts: &[f32],
     dock_hidden_offset: f32,
 ) -> MemoryRenderBuffer {
@@ -535,7 +536,8 @@ pub fn render_dock_buffer(
             size * (64.0 / 56.0)
         };
         let ix = cx - draw_sz * 0.5;
-        let draw_iy = iy - (draw_sz - size) * 0.5;
+        let press_shift = if pressed_idx == Some(idx) { 1.5 } else { 0.0 };
+        let draw_iy = iy + press_shift - (draw_sz - size) * 0.5;
         if let Some(desk_icon) = slot.desktop_icon.as_deref() {
             draw_desktop_app_icon(
                 &mut canvas,
@@ -546,6 +548,16 @@ pub fn render_dock_buffer(
             );
         } else {
             draw_squircle_icon(&mut canvas, Rect::new(ix, draw_iy, draw_sz, draw_sz), slot.icon);
+        }
+        if pressed_idx == Some(idx) {
+            canvas.fill_continuous_rect(
+                cx - size * 0.5,
+                iy + press_shift,
+                size,
+                size,
+                (size * 0.225).max(4.0),
+                Color::from_rgba8(0, 0, 0, 58),
+            );
         }
 
         if slot.running && dock_hidden_offset < 18.0 {

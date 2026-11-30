@@ -2640,7 +2640,11 @@ impl RageApp for SettingsApp {
                 self.theme.shell.dock_auto_hide = v;
                 push_theme_bool("SetDockAutoHide", v);
             }
-            ("dock_magnify", ActionValue::Bool(v)) => self.dock_magnify = v,
+            ("dock_magnify", ActionValue::Bool(v)) => {
+                self.dock_magnify = v;
+                self.theme.shell.dock_magnify = v;
+                push_theme_bool("SetDockMagnify", v);
+            }
             ("dock_size", ActionValue::Float(v)) => {
                 self.dock_icon_size = 36.0 + v.clamp(0.0, 1.0) * 36.0;
                 let sz = self.dock_icon_size.round() as u16;
@@ -2858,6 +2862,7 @@ impl RageApp for SettingsApp {
     fn on_theme_sync(&mut self, snap: ThemeSnapshot) {
         apply_theme_snapshot(&mut self.theme, &snap);
         self.dock_auto_hide = snap.dock_auto_hide;
+        self.dock_magnify = snap.dock_magnify;
         if snap.dock_icon_size >= 36 {
             self.dock_icon_size = snap.dock_icon_size as f32;
         }

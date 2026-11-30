@@ -120,6 +120,9 @@ impl XdgShellHandler for RageState {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
+        let sid = surface.wl_surface().id().protocol_id();
+        self.pre_maximize_geom.remove(&sid);
+        self.pre_minimize_loc.remove(&sid);
         let found = self
             .space
             .elements()
@@ -290,7 +293,11 @@ impl XdgShellHandler for RageState {
     fn maximize_request(&mut self, surface: ToplevelSurface) {
         let out_size = self.shell.output_size;
         let top = self.theme.shell.topbar_height;
-        let bottom = self.theme.shell.dock_height + self.theme.shell.dock_bottom_margin + 8;
+        let bottom = if self.shell.dock_auto_hide {
+            0
+        } else {
+            self.theme.shell.dock_height + self.theme.shell.dock_bottom_margin + 8
+        };
         let max_h = (out_size.h - top - bottom).max(200);
         let found = self
             .space
@@ -298,6 +305,7 @@ impl XdgShellHandler for RageState {
             .find(|w| w.toplevel().is_some_and(|t| t == &surface))
             .cloned();
         if let Some(window) = found {
+            self.window_open_anims.retain(|(w, _, _)| w != &window);
             let sid = surface.wl_surface().id().protocol_id();
             let cur_loc = self.space.element_location(&window).unwrap_or((72, top + 24).into());
             let cur_sz = window.geometry().size;
@@ -402,6 +410,12 @@ impl XdgShellHandler for RageState {
             {
                 self.fullscreen_window = None;
             }
+            if let Some(loc) = self.space.element_location(&window) {
+                self.pre_minimize_loc
+                    .insert(surface.wl_surface().id().protocol_id(), loc);
+            }
+            window.set_activated(false);
+            surface.send_configure();
             self.space.unmap_elem(&window);
             self.window_open_anims.retain(|(w, _, _)| w != &window);
             self.minimized_windows.push(window);
@@ -738,13 +752,31 @@ impl RageState {
             }
         }
         self.minimized_windows = remaining;
-        let top_offset = self.theme.shell.topbar_height + 24;
+        let top = self.theme.shell.topbar_height;
+        let top_offset = top + 24;
         for w in restored {
+            let key = window_key(&w);
+            let is_max = w
+                .toplevel()
+                .map(|tl| {
+                    tl.with_pending_state(|s| s.states.contains(xdg_toplevel::State::Maximized))
+                })
+                .or_else(|| w.x11_surface().map(|x| x.is_maximized()))
+                .unwrap_or(false);
+            let restore_loc = key
+                .and_then(|k| self.pre_minimize_loc.remove(&k))
+                .unwrap_or_else(|| {
+                    if is_max {
+                        (0, top).into()
+                    } else {
+                        (72, top_offset).into()
+                    }
+                });
             if let Some(x11) = w.x11_surface() {
                 let _ = x11.set_suspended(false);
                 let _ = x11.set_mapped(true);
             }
-            self.space.map_element(w, (72, top_offset), true);
+            self.space.map_element(w, restore_loc, true);
         }
 
         let target = self
@@ -760,6 +792,85 @@ impl RageState {
         };
         self.activate_window(&window, serial);
         self.sync_shell_windows();
+        true
+    }
+
+    /// Minimizes all mapped windows belonging to `app_id`.
+    pub fn minimize_app_by_id(&mut self, app_id: &str) {
+        let matching: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| {
+                let (_, id) = window_title_and_app_id(w);
+                matches_app_id(id.as_deref(), app_id)
+            })
+            .cloned()
+            .collect();
+        for w in matching {
+            if let Some(tl) = w.toplevel().cloned() {
+                self.minimize_request(tl);
+            } else if let Some(x11) = w.x11_surface().cloned() {
+                use smithay::xwayland::XwmHandler;
+                if let Some(id) = x11.xwm_id() {
+                    XwmHandler::minimize_request(self, id, x11);
+                }
+            }
+        }
+    }
+
+    /// Handles a classic Dock icon click for `app_id`:
+    /// restores minimized windows -> brings app windows to front if unfocused -> cycles windows if multiple -> minimizes if single focused window.
+    pub fn handle_dock_app_click(&mut self, app_id: &str, serial: Serial) -> bool {
+        let has_minimized = self.minimized_windows.iter().any(|w| {
+            let (_, id) = window_title_and_app_id(w);
+            matches_app_id(id.as_deref(), app_id)
+        });
+        if has_minimized {
+            return self.focus_app_by_id(app_id, serial);
+        }
+
+        let matching: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| {
+                let (_, id) = window_title_and_app_id(w);
+                matches_app_id(id.as_deref(), app_id)
+            })
+            .cloned()
+            .collect();
+        if matching.is_empty() {
+            return false;
+        }
+
+        let is_focused = self.focused_window().is_some_and(|fw| {
+            let (_, id) = window_title_and_app_id(&fw);
+            matches_app_id(id.as_deref(), app_id)
+        });
+
+        if !is_focused {
+            for w in &matching {
+                self.space.raise_element(w, false);
+            }
+            if let Some(top) = matching.last() {
+                self.activate_window(top, serial);
+            }
+            self.sync_shell_windows();
+            return true;
+        }
+
+        if matching.len() > 1 {
+            self.activate_window(&matching[0], serial);
+            self.sync_shell_windows();
+        } else if let Some(w) = matching.into_iter().next() {
+            if let Some(tl) = w.toplevel().cloned() {
+                self.minimize_request(tl);
+            } else if let Some(x11) = w.x11_surface().cloned() {
+                use smithay::xwayland::XwmHandler;
+                if let Some(id) = x11.xwm_id() {
+                    XwmHandler::minimize_request(self, id, x11);
+                }
+            }
+        }
         true
     }
 
@@ -796,6 +907,12 @@ impl RageState {
         if let Some(dnd) = click.dnd_changed {
             self.push_theme_bool_dbus("SetDndEnabled", dnd);
         }
+        if let Some(auto_hide) = click.dock_auto_hide_changed {
+            self.push_theme_bool_dbus("SetDockAutoHide", auto_hide);
+        }
+        if let Some(magnify) = click.dock_magnify_changed {
+            self.push_theme_bool_dbus("SetDockMagnify", magnify);
+        }
         if click.close_focused_window {
             self.close_focused_window();
         }
@@ -805,11 +922,16 @@ impl RageState {
         if click.maximize_focused_window {
             self.toggle_maximize_focused_window();
         }
+        if let Some(app_id) = click.minimize_app_id {
+            self.minimize_app_by_id(&app_id);
+        }
         if let Some(app_id) = click.quit_app_id {
             self.quit_app_by_id(&app_id);
         }
         let mut focused_existing = false;
-        if let Some(app_id) = click.focus_app_id {
+        if let Some(app_id) = click.dock_click_app_id {
+            focused_existing = self.handle_dock_app_click(&app_id, serial);
+        } else if let Some(app_id) = click.focus_app_id {
             focused_existing = self.focus_app_by_id(&app_id, serial);
         }
         if !focused_existing {
@@ -1301,19 +1423,52 @@ pub(crate) fn window_title_and_app_id(w: &Window) -> (Option<String>, Option<Str
     out
 }
 
-pub(crate) fn matches_app_id(actual: Option<&str>, target: &str) -> bool {
-    let Some(actual) = actual else {
+fn window_key(w: &Window) -> Option<u32> {
+    if let Some(tl) = w.toplevel() {
+        Some(tl.wl_surface().id().protocol_id())
+    } else {
+        w.x11_surface().map(|x| x.window_id())
+    }
+}
+
+pub(crate) fn canonical_app_token(s: &str) -> String {
+    let base = s
+        .trim()
+        .trim_end_matches(".desktop")
+        .rsplit('.')
+        .next()
+        .unwrap_or(s)
+        .to_ascii_lowercase();
+    let stripped = base
+        .strip_prefix("rage-")
+        .or_else(|| base.strip_prefix("rage_"))
+        .unwrap_or(&base);
+    match stripped {
+        "calc" | "calculator" => "calculator".to_string(),
+        "chrome" | "google-chrome" | "google-chrome-stable" | "google_chrome" => {
+            "googlechrome".to_string()
+        }
+        other => other
+            .chars()
+            .filter(|c| *c != '-' && *c != '_' && !c.is_ascii_whitespace())
+            .collect(),
+    }
+}
+
+pub(crate) fn app_ids_match(a: &str, b: &str) -> bool {
+    if a.trim().is_empty() || b.trim().is_empty() {
         return false;
-    };
-    let norm = |s: &str| {
-        s.trim()
-            .trim_end_matches(".desktop")
-            .rsplit('.')
-            .next()
-            .unwrap_or(s)
-            .to_ascii_lowercase()
-    };
-    actual.eq_ignore_ascii_case(target) || norm(actual) == norm(target)
+    }
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let ca = canonical_app_token(a);
+    let cb = canonical_app_token(b);
+    !ca.is_empty() && ca == cb
+}
+
+pub(crate) fn matches_app_id(actual: Option<&str>, target: &str) -> bool {
+    actual.is_some_and(|a| app_ids_match(a, target))
 }
 
 impl IdleInhibitHandler for RageState {
@@ -1511,3 +1666,22 @@ delegate_primary_selection!(RageState);
 delegate_cursor_shape!(RageState);
 delegate_idle_inhibit!(RageState);
 delegate_output!(RageState);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_app_ids_across_desktop_prefixes_and_aliases() {
+        assert!(matches_app_id(Some("org.rageos.Files"), "rage-files"));
+        assert!(matches_app_id(Some("org.rageos.Terminal"), "rage-terminal"));
+        assert!(matches_app_id(Some("org.rageos.Calculator"), "rage-calc"));
+        assert!(matches_app_id(Some("Google-chrome"), "google-chrome"));
+        assert!(matches_app_id(
+            Some("google-chrome"),
+            "google-chrome-stable.desktop"
+        ));
+        assert!(!matches_app_id(Some("org.rageos.Files"), "rage-terminal"));
+        assert!(!matches_app_id(None, "rage-files"));
+    }
+}

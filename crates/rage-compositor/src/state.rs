@@ -103,6 +103,7 @@ pub struct RageState {
     pub greeter_child: Option<std::process::Child>,
     pub fullscreen_window: Option<(Window, Point<i32, Logical>, smithay::utils::Size<i32, Logical>)>,
     pub pre_maximize_geom: std::collections::HashMap<u32, (Point<i32, Logical>, smithay::utils::Size<i32, Logical>)>,
+    pub pre_minimize_loc: std::collections::HashMap<u32, Point<i32, Logical>>,
     pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
     pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
     pub xwm: Option<smithay::xwayland::X11Wm>,
@@ -224,6 +225,10 @@ impl RageState {
         let polkit_rx = spawn_polkit_sync();
         let (polkit_result_tx, polkit_result_rx) = mpsc::channel();
 
+        if !cfg!(test) {
+            sync_csd_button_layout(&theme);
+        }
+
         Self {
             display_handle,
             space: Space::default(),
@@ -261,6 +266,7 @@ impl RageState {
             greeter_child: None,
             fullscreen_window: None,
             pre_maximize_geom: std::collections::HashMap::new(),
+            pre_minimize_loc: std::collections::HashMap::new(),
             dmabuf_state,
             xwayland_shell_state,
             xwm: None,
@@ -305,15 +311,21 @@ impl RageState {
             };
             self.theme.shell.dock_auto_hide = snap.dock_auto_hide;
             self.shell.dock_auto_hide = snap.dock_auto_hide;
+            self.theme.shell.dock_magnify = snap.dock_magnify;
+            self.shell.dock_magnify = snap.dock_magnify;
             if snap.dock_icon_size >= 36 {
                 self.theme.shell.dock_icon_size = (snap.dock_icon_size as i32).clamp(36, 72);
                 self.theme.shell.dock_height = self.theme.shell.dock_icon_size + 32;
             }
+            let prev_buttons_side = self.theme.shell.buttons_side;
             self.theme.shell.buttons_side = if snap.buttons_left {
                 WindowButtonsSide::Left
             } else {
                 WindowButtonsSide::Right
             };
+            if self.theme.shell.buttons_side != prev_buttons_side && !cfg!(test) {
+                sync_csd_button_layout(&self.theme);
+            }
             self.theme.geometry.colored_window_controls = snap.colored_window_controls;
             if !snap.wallpaper_path.is_empty() {
                 self.theme.wallpaper_path = snap.wallpaper_path;
@@ -813,6 +825,42 @@ pub fn scaled_logical_size(
         ((phys_w as f64) / s).round() as i32,
         ((phys_h as f64) / s).round() as i32,
     ))
+}
+
+fn sync_csd_button_layout(theme: &RageTheme) {
+    let dark = matches!(theme.mode, ThemeMode::Dark);
+    let layout = if matches!(theme.shell.buttons_side, WindowButtonsSide::Left) {
+        "close,minimize,maximize:"
+    } else {
+        ":minimize,maximize,close"
+    };
+    if let Some(cfg_root) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
+    {
+        let ini = format!(
+            "[Settings]\ngtk-application-prefer-dark-theme={}\ngtk-icon-theme-name=RageOS\ngtk-decoration-layout={}\n",
+            if dark { 1 } else { 0 },
+            layout
+        );
+        for dir in ["gtk-3.0", "gtk-4.0"] {
+            let p = cfg_root.join(dir);
+            if std::fs::create_dir_all(&p).is_ok() {
+                let _ = std::fs::write(p.join("settings.ini"), &ini);
+            }
+        }
+    }
+    let layout_arg = layout.to_string();
+    std::thread::spawn(move || {
+        let _ = std::process::Command::new("gsettings")
+            .args([
+                "set",
+                "org.gnome.desktop.wm.preferences",
+                "button-layout",
+                &layout_arg,
+            ])
+            .status();
+    });
 }
 
 fn spawn_theme_sync() -> mpsc::Receiver<ThemeSnapshot> {

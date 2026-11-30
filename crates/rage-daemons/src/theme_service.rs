@@ -16,6 +16,9 @@ pub struct ThemeService {
 
 impl ThemeService {
     pub fn new(initial: RageTheme) -> Self {
+        if !cfg!(test) {
+            sync_gtk_and_portal_theme(&initial);
+        }
         Self {
             theme: Arc::new(Mutex::new(initial)),
         }
@@ -136,6 +139,17 @@ impl ThemeService {
     ) -> zbus::fdo::Result<()> {
         self.update_and_emit(&ctxt, |g| {
             g.shell.dock_auto_hide = auto_hide;
+        })
+        .await
+    }
+
+    async fn set_dock_magnify(
+        &self,
+        magnify: bool,
+        #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.update_and_emit(&ctxt, |g| {
+            g.shell.dock_magnify = magnify;
         })
         .await
     }
@@ -277,10 +291,15 @@ pub fn save_theme(theme: &RageTheme) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Syncs RageOS Light/Dark preference to GTK3, GTK4, and `gsettings` (`color-scheme`)
-/// so Firefox, Electron, GTK4/libadwaita, and Qt apps match the desktop appearance automatically.
+/// Syncs RageOS Light/Dark preference and window control button layout to GTK3, GTK4, and `gsettings`
+/// so browsers, Electron, GTK4, and Qt apps match desktop appearance and show Minimize/Maximize/Close buttons.
 fn sync_gtk_and_portal_theme(theme: &RageTheme) {
     let dark = matches!(theme.mode, ThemeMode::Dark);
+    let decoration_layout = if matches!(theme.shell.buttons_side, WindowButtonsSide::Left) {
+        "close,minimize,maximize:"
+    } else {
+        ":minimize,maximize,close"
+    };
     let Some(cfg_root) = std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
@@ -288,8 +307,9 @@ fn sync_gtk_and_portal_theme(theme: &RageTheme) {
         return;
     };
     let ini = format!(
-        "[Settings]\ngtk-application-prefer-dark-theme={}\ngtk-icon-theme-name=RageOS\n",
-        if dark { 1 } else { 0 }
+        "[Settings]\ngtk-application-prefer-dark-theme={}\ngtk-icon-theme-name=RageOS\ngtk-decoration-layout={}\n",
+        if dark { 1 } else { 0 },
+        decoration_layout
     );
     for dir in ["gtk-3.0", "gtk-4.0"] {
         let p = cfg_root.join(dir);
@@ -298,9 +318,13 @@ fn sync_gtk_and_portal_theme(theme: &RageTheme) {
         }
     }
     let scheme = if dark { "prefer-dark" } else { "default" };
+    let layout = decoration_layout.to_string();
     std::thread::spawn(move || {
         let _ = std::process::Command::new("gsettings")
             .args(["set", "org.gnome.desktop.interface", "color-scheme", scheme])
+            .status();
+        let _ = std::process::Command::new("gsettings")
+            .args(["set", "org.gnome.desktop.wm.preferences", "button-layout", &layout])
             .status();
     });
 }

@@ -79,13 +79,18 @@ impl CursorShape {
     /// Logical hotspot offset `(x, y)` in the 24x24 logical coordinate space.
     pub fn hotspot(self) -> (f64, f64) {
         match self {
-            Self::Default | Self::Wait => (4.0, 2.5),
-            Self::Pointer => (9.0, 2.5),
-            Self::Text | Self::Crosshair | Self::Move | Self::Grabbing | Self::NotAllowed => {
-                (12.0, 12.0)
-            }
-            Self::Grab => (12.0, 11.0),
-            Self::ResizeEW | Self::ResizeNS | Self::ResizeNWSE | Self::ResizeNESW => (12.0, 12.0),
+            Self::Default | Self::NotAllowed => (4.5, 2.0),
+            Self::Pointer => (9.5, 2.5),
+            Self::Grab => (12.0, 11.5),
+            Self::Text
+            | Self::Crosshair
+            | Self::Move
+            | Self::Grabbing
+            | Self::ResizeEW
+            | Self::ResizeNS
+            | Self::ResizeNWSE
+            | Self::ResizeNESW
+            | Self::Wait => (12.0, 12.0),
         }
     }
 

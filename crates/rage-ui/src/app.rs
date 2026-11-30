@@ -176,6 +176,7 @@ pub fn apply_theme_snapshot(theme: &mut RageTheme, snap: &ThemeSnapshot) {
         DockStyle::FullPanel
     };
     theme.shell.dock_auto_hide = snap.dock_auto_hide;
+    theme.shell.dock_magnify = snap.dock_magnify;
     if snap.dock_icon_size >= 36 {
         theme.shell.dock_icon_size = (snap.dock_icon_size as i32).clamp(36, 72);
         theme.shell.dock_height = theme.shell.dock_icon_size + 32;

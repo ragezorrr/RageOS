@@ -238,6 +238,7 @@ pub struct ShellMetrics {
     pub dock_padding_x: i32,
     pub dock_style: DockStyle,
     pub dock_auto_hide: bool,
+    pub dock_magnify: bool,
     pub buttons_side: WindowButtonsSide,
 }
 
@@ -251,6 +252,7 @@ impl Default for ShellMetrics {
             dock_padding_x: 16,
             dock_style: DockStyle::Floating,
             dock_auto_hide: false,
+            dock_magnify: true,
             buttons_side: WindowButtonsSide::Left,
         }
     }
@@ -343,11 +345,12 @@ pub fn theme_config_path() -> Option<std::path::PathBuf> {
 /// Serializes `RageTheme` into the canonical key=value `theme.conf` format.
 pub fn serialize_theme_conf(theme: &RageTheme) -> String {
     format!(
-        "dark_mode={}\naccent={}\ndock_floating={}\ndock_auto_hide={}\ndock_icon_size={}\nbuttons_left={}\ncolored_window_controls={}\nwallpaper={}\nshow_battery={}\nshow_wifi={}\nshow_search={}\nclock_24h={}\ndnd_enabled={}\nnotif_banners={}\nnotif_lockscreen={}\nnight_color={}\nnatural_scroll={}\ntap_to_click={}\npointer_speed={}\ndisplay_scale_pct={}\n",
+        "dark_mode={}\naccent={}\ndock_floating={}\ndock_auto_hide={}\ndock_magnify={}\ndock_icon_size={}\nbuttons_left={}\ncolored_window_controls={}\nwallpaper={}\nshow_battery={}\nshow_wifi={}\nshow_search={}\nclock_24h={}\ndnd_enabled={}\nnotif_banners={}\nnotif_lockscreen={}\nnight_color={}\nnatural_scroll={}\ntap_to_click={}\npointer_speed={}\ndisplay_scale_pct={}\n",
         matches!(theme.mode, ThemeMode::Dark),
         theme.accent as u8,
         matches!(theme.shell.dock_style, DockStyle::Floating),
         theme.shell.dock_auto_hide,
+        theme.shell.dock_magnify,
         theme.shell.dock_icon_size,
         matches!(theme.shell.buttons_side, WindowButtonsSide::Left),
         theme.geometry.colored_window_controls,
@@ -396,6 +399,7 @@ pub fn parse_theme_conf(raw: &str) -> RageTheme {
                 };
             }
             "dock_auto_hide" => theme.shell.dock_auto_hide = val == "true",
+            "dock_magnify" => theme.shell.dock_magnify = val == "true",
             "dock_icon_size" => {
                 if let Ok(sz) = val.parse::<i32>() {
                     let sz = sz.clamp(36, 72);
@@ -472,10 +476,12 @@ mod tests {
         theme.shell.dock_icon_size = 36;
         theme.shell.dock_height = 68;
         theme.shell.dock_auto_hide = true;
+        theme.shell.dock_magnify = false;
         let encoded = serialize_theme_conf(&theme);
         let decoded = parse_theme_conf(&encoded);
         assert_eq!(decoded.shell.dock_icon_size, 36);
         assert_eq!(decoded.shell.dock_height, 68);
         assert!(decoded.shell.dock_auto_hide);
+        assert!(!decoded.shell.dock_magnify);
     }
 }

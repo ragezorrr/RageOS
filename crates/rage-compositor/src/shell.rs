@@ -1,5 +1,6 @@
 use std::{
     collections::HashMap,
+    path::PathBuf,
     process::Command,
     time::{Duration, Instant},
 };
@@ -177,12 +178,15 @@ pub struct DockSlot {
 pub enum PopupAction {
     LaunchExec(String),
     FocusApp(String),
+    MinimizeApp(String),
     QuitApp(String),
+    TogglePinApp(String),
     MinimizeFocused,
     MaximizeFocused,
     CloseFocused,
     ToggleLauncher,
     ToggleDockAutoHide,
+    ToggleDockMagnify,
     ToggleDarkMode,
     EmptyTrash,
     LockScreen,
@@ -372,19 +376,30 @@ pub struct ShellLayout {
 
 impl ShellLayout {
     pub fn compute(theme: &RageTheme, output_size: Size<i32, Logical>, dock_icon_count: usize) -> Self {
+        Self::compute_with_dividers(theme, output_size, dock_icon_count, 1)
+    }
+
+    pub fn compute_with_dividers(
+        theme: &RageTheme,
+        output_size: Size<i32, Logical>,
+        dock_icon_count: usize,
+        divider_count: usize,
+    ) -> Self {
         let w = output_size.w.max(1);
         let h = output_size.h.max(1);
 
         let fullscreen = Rectangle::from_size((w, h).into());
         let topbar = Rectangle::from_size((w, theme.shell.topbar_height).into());
 
-        // Dynamic Dock width strictly sized to its icon slots + divider + padding (DockMetrics scale)
+        // Dynamic Dock width strictly sized to its icon slots + dividers + padding (DockMetrics scale)
         let icon_sz = theme.shell.dock_icon_size;
         let gap = ((icon_sz as f32 * 16.0 / 54.0).round() as i32).max(8);
         let divider_w = ((gap as f32 * 1.5).round() as i32).max(16);
         let pad_x = theme.shell.dock_padding_x;
         let icons = dock_icon_count.max(1) as i32;
-        let natural_dock_w = icons * icon_sz + (icons - 2).max(0) * gap + divider_w + pad_x * 2;
+        let dividers = (divider_count as i32).clamp(1, icons.max(1));
+        let gaps = (icons - 1 - dividers).max(0);
+        let natural_dock_w = icons * icon_sz + gaps * gap + dividers * divider_w + pad_x * 2;
 
         let (dock_w, dock_x, dock_margin, dock_radius) = match theme.shell.dock_style {
             DockStyle::Floating => {
@@ -437,13 +452,22 @@ impl ShellLayout {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DockBounce {
+    started: Instant,
+    launching: bool,
+    stop_at: Option<f32>,
+}
+
 /// Outcome of routing a pointer click through the Shell.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ShellClickResult {
     pub consumed: bool,
     pub theme_changed: bool,
     pub launch_exec: Option<String>,
+    pub dock_click_app_id: Option<String>,
     pub focus_app_id: Option<String>,
+    pub minimize_app_id: Option<String>,
     pub quit_app_id: Option<String>,
     pub close_focused_window: bool,
     pub minimize_focused_window: bool,
@@ -453,6 +477,8 @@ pub struct ShellClickResult {
     pub logout: bool,
     pub lock_changed: Option<bool>,
     pub dnd_changed: Option<bool>,
+    pub dock_auto_hide_changed: Option<bool>,
+    pub dock_magnify_changed: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -481,6 +507,8 @@ pub struct ShellState {
     pub launchpad_page: usize,
     pub launchpad_folder_open: Option<usize>,
     pub dock_auto_hide: bool,
+    pub dock_magnify: bool,
+    pub pinned_apps: Vec<String>,
     backlights: Vec<BacklightDevice>,
     fonts: FontCache,
     shaders: Option<ShellShaders>,
@@ -540,7 +568,9 @@ pub struct ShellState {
     dock_mag_target_x: f32,
     dock_hide_offset: f32,
     dock_last_tick: Instant,
-    dock_bounces: HashMap<String, Instant>,
+    dock_leave_at: Option<Instant>,
+    dock_pressed_idx: Option<usize>,
+    dock_bounces: HashMap<String, DockBounce>,
     ui_dirty: bool,
     topbar_dirty: bool,
     dock_dirty: bool,
@@ -629,6 +659,8 @@ impl ShellState {
             launchpad_page: 0,
             launchpad_folder_open: None,
             dock_auto_hide: theme.shell.dock_auto_hide,
+            dock_magnify: theme.shell.dock_magnify,
+            pinned_apps: load_pinned_apps(),
             backlights,
             fonts: FontCache::new(),
             shaders: None,
@@ -688,6 +720,8 @@ impl ShellState {
             dock_mag_target_x: layout.dock.size.w as f32 * 0.5,
             dock_hide_offset: 0.0,
             dock_last_tick: now,
+            dock_leave_at: None,
+            dock_pressed_idx: None,
             dock_bounces: HashMap::new(),
             ui_dirty: true,
             topbar_dirty: true,
@@ -1050,22 +1084,20 @@ impl ShellState {
         let mut overlay_changed = false;
         let mut toasts_changed = false;
 
-        let ramp_step = (dt / 0.14).max(0.01);
-        if (self.dock_mag_ramp - self.dock_mag_target).abs() > 0.005 {
-            if self.dock_mag_ramp < self.dock_mag_target {
-                self.dock_mag_ramp = (self.dock_mag_ramp + ramp_step).min(self.dock_mag_target);
-            } else {
-                self.dock_mag_ramp = (self.dock_mag_ramp - ramp_step).max(self.dock_mag_target);
-            }
+        let ramp_target = self.dock_mag_target;
+        let ramp_diff = ramp_target - self.dock_mag_ramp;
+        if ramp_diff.abs() > 0.002 {
+            let alpha = 1.0 - (-dt / 0.065).exp();
+            self.dock_mag_ramp += ramp_diff * alpha.clamp(0.05, 1.0);
             dock_changed = true;
-        } else if (self.dock_mag_ramp - self.dock_mag_target).abs() > 0.0 {
-            self.dock_mag_ramp = self.dock_mag_target;
+        } else if ramp_diff.abs() > 0.0 {
+            self.dock_mag_ramp = ramp_target;
             dock_changed = true;
         }
 
         let focus_diff = self.dock_mag_target_x - self.dock_mag_focus_x;
-        if focus_diff.abs() > 0.4 {
-            let alpha = 1.0 - (-dt / 0.032).exp();
+        if focus_diff.abs() > 0.3 {
+            let alpha = 1.0 - (-dt / 0.024).exp();
             self.dock_mag_focus_x += focus_diff * alpha.clamp(0.15, 1.0);
             dock_changed = true;
         } else if focus_diff.abs() > 0.0 {
@@ -1073,39 +1105,59 @@ impl ShellState {
             dock_changed = true;
         }
 
-        let dock_bottom_band = (self.output_size.h as f32 - 6.0).max(0.0);
-        let in_dock_zone = self.ui.pointer_y >= (self.layout.dock.loc.y as f32 - 14.0)
-            && self.ui.pointer_x >= self.layout.dock.loc.x as f32
-            && self.ui.pointer_x <= (self.layout.dock.loc.x + self.layout.dock.size.w) as f32;
-        let want_hidden = self.dock_auto_hide
-            && self.overlay == ActiveOverlay::None
-            && !in_dock_zone
-            && self.ui.pointer_y < dock_bottom_band
-            && !self
-                .open_menu
-                .as_ref()
-                .is_some_and(|m| m.tag.starts_with("dock:"));
-        let hide_target = if want_hidden {
-            (self.layout.dock.size.h + 10) as f32
-        } else {
-            0.0
-        };
-        let hide_step = (dt / 0.20) * (self.layout.dock.size.h + 10) as f32;
-        if (self.dock_hide_offset - hide_target).abs() > 0.5 {
-            if self.dock_hide_offset < hide_target {
-                self.dock_hide_offset = (self.dock_hide_offset + hide_step).min(hide_target);
+        let full_hide = (self.layout.dock.size.h as f32 + 20.0).max(24.0);
+        let at_bottom_edge = self.ui.pointer_y >= (self.output_size.h as f32 - 3.0).max(0.0);
+        let top_pad = if self.dock_mag_ramp > 0.05 { 28.0 } else { 14.0 };
+        let in_dock_zone = self.ui.pointer_y >= (self.layout.dock.loc.y as f32 - top_pad)
+            && self.ui.pointer_x >= self.layout.dock.loc.x as f32 - 24.0
+            && self.ui.pointer_x <= (self.layout.dock.loc.x + self.layout.dock.size.w) as f32 + 24.0;
+        let menu_open = self
+            .open_menu
+            .as_ref()
+            .is_some_and(|m| m.tag.starts_with("dock:"));
+        let mut waiting_dwell = false;
+        let want_hidden = if !self.dock_auto_hide || self.overlay != ActiveOverlay::None {
+            self.dock_leave_at = None;
+            false
+        } else if menu_open || at_bottom_edge {
+            self.dock_leave_at = None;
+            false
+        } else if self.dock_hide_offset <= 10.0 && in_dock_zone {
+            self.dock_leave_at = None;
+            false
+        } else if self.dock_hide_offset <= 10.0 {
+            let leave_at = *self.dock_leave_at.get_or_insert(now);
+            if now.duration_since(leave_at) >= Duration::from_millis(260) {
+                true
             } else {
-                self.dock_hide_offset = (self.dock_hide_offset - hide_step).max(hide_target);
+                waiting_dwell = true;
+                false
             }
+        } else {
+            self.dock_leave_at = None;
+            true
+        };
+        let hide_target = if want_hidden { full_hide } else { 0.0 };
+        let hide_diff = hide_target - self.dock_hide_offset;
+        if hide_diff.abs() > 0.4 {
+            let tau = if hide_target < self.dock_hide_offset { 0.075 } else { 0.085 };
+            let alpha = 1.0 - (-dt / tau).exp();
+            self.dock_hide_offset += hide_diff * alpha.clamp(0.05, 1.0);
             dock_changed = true;
-        } else if (self.dock_hide_offset - hide_target).abs() > 0.0 {
+        } else if hide_diff.abs() > 0.0 {
             self.dock_hide_offset = hide_target;
             dock_changed = true;
         }
 
         let prev_bounces = self.dock_bounces.len();
-        self.dock_bounces
-            .retain(|_, started| now.duration_since(*started).as_secs_f32() < 0.72);
+        self.dock_bounces.retain(|_, b| {
+            let elapsed = now.duration_since(b.started).as_secs_f32();
+            if b.launching {
+                elapsed < 1.92
+            } else {
+                elapsed < b.stop_at.unwrap_or(0.64)
+            }
+        });
         if !self.dock_bounces.is_empty() || self.dock_bounces.len() != prev_bounces {
             dock_changed = true;
         }
@@ -1162,7 +1214,7 @@ impl ShellState {
         if osd_changed {
             self.osd_dirty = true;
         }
-        dock_changed || overlay_changed || toasts_changed || osd_changed || apps_changed
+        dock_changed || waiting_dwell || overlay_changed || toasts_changed || osd_changed || apps_changed
     }
 
     pub fn mark_backdrop_dirty(&mut self) {
@@ -1557,72 +1609,84 @@ impl ShellState {
             .iter()
             .map(|slot| {
                 let key = dock_slot_key(slot);
-                let Some(started) = key.and_then(|k| self.dock_bounces.get(&k)) else {
+                let Some(bounce) = key.and_then(|k| self.dock_bounces.get(&k)) else {
                     return 0.0;
                 };
-                let t = now.duration_since(*started).as_secs_f32();
-                if t >= 0.67 {
+                let t = now.duration_since(bounce.started).as_secs_f32();
+                let end_t = if bounce.launching {
+                    1.92
+                } else {
+                    bounce.stop_at.unwrap_or(0.64)
+                };
+                if t >= end_t {
                     return 0.0;
                 }
-                if t < 0.30 {
-                    let u = 1.0 - (1.0 - (t / 0.30)).powi(3);
-                    20.0 * u
-                } else {
-                    let u = (t - 0.30) / 0.37;
-                    20.0 * (1.0 - u * u)
-                }
+                let hop_idx = (t / 0.64).floor() as i32;
+                let u = (t % 0.64) / 0.64;
+                let amp = match hop_idx {
+                    0 => 22.0,
+                    1 => 19.0,
+                    _ => 16.0,
+                };
+                amp * (std::f32::consts::PI * u).sin().powf(0.85)
             })
             .collect()
     }
 
+    pub fn is_app_pinned(&self, app_id: &str) -> bool {
+        self.pinned_apps
+            .iter()
+            .any(|p| dock_app_matches(app_id, p))
+    }
+
+    pub fn toggle_pin_app(&mut self, app_id: &str, theme: &RageTheme) {
+        if let Some(pos) = self
+            .pinned_apps
+            .iter()
+            .position(|p| dock_app_matches(app_id, p))
+        {
+            self.pinned_apps.remove(pos);
+        } else {
+            self.pinned_apps.push(app_id.to_string());
+        }
+        save_pinned_apps(&self.pinned_apps);
+        let running = self.last_running_app_ids.clone();
+        self.rebuild_dock_slots(theme, &running);
+    }
+
     pub fn rebuild_dock_slots(&mut self, theme: &RageTheme, running_app_ids: &[String]) {
         self.last_running_app_ids = running_app_ids.to_vec();
+        let now = Instant::now();
+        for (key, b) in self.dock_bounces.iter_mut() {
+            if b.launching && running_app_ids.iter().any(|r| dock_app_matches(r, key)) {
+                b.launching = false;
+                let elapsed = now.duration_since(b.started).as_secs_f32();
+                b.stop_at = Some(((elapsed / 0.64).floor() + 1.0) * 0.64);
+            }
+        }
+
         let icon_sz = theme.shell.dock_icon_size as f32;
         let gap = (icon_sz * 16.0 / 54.0).round().max(8.0);
         let divider_w = (gap * 1.5).round().max(16.0);
-        let pinned = [
-            ("rage-files", "Files", IconKind::Files),
-            ("rage-store", "App Store", IconKind::Store),
-            ("rage-terminal", "Terminal", IconKind::Terminal),
-            ("rage-settings", "Settings", IconKind::Settings),
-            ("rage-editor", "Text Editor", IconKind::Editor),
-            ("rage-preview", "Preview", IconKind::Preview),
-            ("rage-calc", "Calculator", IconKind::Calculator),
-            ("rage-monitor", "System Monitor", IconKind::Monitor),
-            ("rage-screenshot", "Screenshot", IconKind::Screenshot),
-        ];
 
-        let dock_matches = |running_id: &str, pinned_id: &str| -> bool {
-            let norm_r = running_id
-                .trim_end_matches(".desktop")
-                .rsplit('.')
-                .next()
-                .unwrap_or(running_id)
-                .trim_start_matches("rage-");
-            let norm_p = pinned_id
-                .trim_end_matches(".desktop")
-                .rsplit('.')
-                .next()
-                .unwrap_or(pinned_id)
-                .trim_start_matches("rage-");
-            running_id.eq_ignore_ascii_case(pinned_id) || norm_r.eq_ignore_ascii_case(norm_p)
-        };
-
-        // Collect dynamic unpinned running applications so any open app shows in the Dock
+        let pinned_ids = self.pinned_apps.clone();
         let mut unpinned: Vec<String> = Vec::new();
         for rid in running_app_ids {
-            let is_pinned = pinned.iter().any(|(pid, _, _)| dock_matches(rid, pid));
-            if !is_pinned && !unpinned.iter().any(|u| u.eq_ignore_ascii_case(rid)) {
+            let is_pinned = pinned_ids.iter().any(|pid| dock_app_matches(rid, pid));
+            if !is_pinned && !unpinned.iter().any(|u| dock_app_matches(u, rid)) {
                 unpinned.push(rid.clone());
             }
         }
 
-        let icon_count = 1 + pinned.len() + unpinned.len() + 1;
-        self.layout = ShellLayout::compute(theme, self.output_size, icon_count);
+        let divider_count = if unpinned.is_empty() { 1 } else { 2 };
+        let icon_count = 1 + pinned_ids.len() + unpinned.len() + 1;
+        self.layout =
+            ShellLayout::compute_with_dividers(theme, self.output_size, icon_count, divider_count);
 
-        let total_slots = icon_count + 1; // +1 divider
+        let total_slots = icon_count + divider_count;
+        let gaps_count = icon_count.saturating_sub(1 + divider_count) as f32;
         let content_w =
-            icon_count as f32 * icon_sz + (icon_count.saturating_sub(2) as f32) * gap + divider_w;
+            icon_count as f32 * icon_sz + gaps_count * gap + divider_count as f32 * divider_w;
         let mut x =
             self.layout.dock.loc.x as f32 + (self.layout.dock.size.w as f32 - content_w) * 0.5;
         let y = self.layout.dock.loc.y as f32
@@ -1638,73 +1702,110 @@ impl ShellState {
             is_divider: false,
             action: DockAction::ToggleLauncher,
         });
-        x += icon_sz + gap;
-
-        let total_app_slots = pinned.len() + unpinned.len();
-        for (i, (id, tooltip, icon)) in pinned.into_iter().enumerate() {
-            let running = running_app_ids.iter().any(|r| dock_matches(r, id));
-            let exec = self
-                .apps
-                .iter()
-                .find(|a| a.id.eq_ignore_ascii_case(id))
-                .map(|a| a.clean_exec())
-                .unwrap_or_else(|| id.to_string());
-            slots.push(DockSlot {
-                rect: Rect::new(x, y, icon_sz, icon_sz),
-                icon,
-                desktop_icon: None,
-                tooltip: tooltip.into(),
-                running,
-                is_divider: false,
-                action: DockAction::LaunchOrFocus {
-                    app_id: id.into(),
-                    exec,
-                },
-            });
-            x += icon_sz;
-            if i + 1 < total_app_slots {
-                x += gap;
-            }
+        x += icon_sz;
+        if !pinned_ids.is_empty() || !unpinned.is_empty() {
+            x += gap;
         }
 
-        for (j, rid) in unpinned.into_iter().enumerate() {
+        for (i, id) in pinned_ids.iter().enumerate() {
+            let running = running_app_ids.iter().any(|r| dock_app_matches(r, id));
             let matched_app = self.apps.iter().find(|a| {
-                a.id.eq_ignore_ascii_case(&rid)
-                    || a.id.eq_ignore_ascii_case(rid.trim_end_matches(".desktop"))
+                dock_app_matches(&a.id, id)
                     || a.clean_exec()
                         .split_whitespace()
                         .next()
-                        .is_some_and(|bin| bin.eq_ignore_ascii_case(&rid))
+                        .is_some_and(|bin| dock_app_matches(bin, id))
             });
-            let label = matched_app
-                .map(|a| a.name.clone())
-                .unwrap_or_else(|| {
-                    rid.trim_end_matches(".desktop")
-                        .rsplit('.')
-                        .next()
-                        .unwrap_or(&rid)
-                        .to_string()
-                });
-            let desktop_icon = matched_app.and_then(|a| a.icon.clone());
+            let (tooltip, icon, desktop_icon) = if let Some((name, curated_icon)) = curated_dock_meta(id) {
+                (name.to_string(), curated_icon, None)
+            } else {
+                let label = matched_app
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| {
+                        id.trim_end_matches(".desktop")
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(id)
+                            .to_string()
+                    });
+                (
+                    label,
+                    IconKind::from_app_id(id),
+                    matched_app.and_then(|a| a.icon.clone()),
+                )
+            };
             let exec = matched_app
                 .map(|a| a.clean_exec())
-                .unwrap_or_else(|| rid.clone());
-            let icon = IconKind::from_app_id(&rid);
+                .unwrap_or_else(|| id.clone());
             slots.push(DockSlot {
                 rect: Rect::new(x, y, icon_sz, icon_sz),
                 icon,
                 desktop_icon,
-                tooltip: label,
-                running: true,
+                tooltip,
+                running,
                 is_divider: false,
                 action: DockAction::LaunchOrFocus {
-                    app_id: rid,
+                    app_id: id.clone(),
                     exec,
                 },
             });
             x += icon_sz;
-            if pinned.len() + j + 1 < total_app_slots {
+            if i + 1 < pinned_ids.len() {
                 x += gap;
+            }
+        }
+
+        if !unpinned.is_empty() {
+            if !pinned_ids.is_empty() {
+                slots.push(DockSlot {
+                    rect: Rect::new(x, y, divider_w, icon_sz),
+                    icon: IconKind::Trash,
+                    desktop_icon: None,
+                    tooltip: String::new(),
+                    running: false,
+                    is_divider: true,
+                    action: DockAction::Divider,
+                });
+                x += divider_w;
+            }
+            for (j, rid) in unpinned.iter().enumerate() {
+                let matched_app = self.apps.iter().find(|a| {
+                    dock_app_matches(&a.id, rid)
+                        || a.clean_exec()
+                            .split_whitespace()
+                            .next()
+                            .is_some_and(|bin| dock_app_matches(bin, rid))
+                });
+                let label = matched_app
+                    .map(|a| a.name.clone())
+                    .unwrap_or_else(|| {
+                        rid.trim_end_matches(".desktop")
+                            .rsplit('.')
+                            .next()
+                            .unwrap_or(rid)
+                            .to_string()
+                    });
+                let desktop_icon = matched_app.and_then(|a| a.icon.clone());
+                let exec = matched_app
+                    .map(|a| a.clean_exec())
+                    .unwrap_or_else(|| rid.clone());
+                let icon = IconKind::from_app_id(rid);
+                slots.push(DockSlot {
+                    rect: Rect::new(x, y, icon_sz, icon_sz),
+                    icon,
+                    desktop_icon,
+                    tooltip: label,
+                    running: true,
+                    is_divider: false,
+                    action: DockAction::LaunchOrFocus {
+                        app_id: rid.clone(),
+                        exec,
+                    },
+                });
+                x += icon_sz;
+                if j + 1 < unpinned.len() {
+                    x += gap;
+                }
             }
         }
 
@@ -1730,6 +1831,7 @@ impl ShellState {
         });
 
         self.dock_slots = slots;
+        self.dock_dirty = true;
         self.ui_dirty = true;
     }
 
@@ -1809,6 +1911,14 @@ impl ShellState {
 
     pub fn sync_theme_and_size(&mut self, theme: &RageTheme, output_size: Size<i32, Logical>) {
         self.output_size = output_size;
+        self.dock_auto_hide = theme.shell.dock_auto_hide;
+        self.dock_magnify = theme.shell.dock_magnify;
+        if !self.dock_magnify {
+            self.dock_mag_target = 0.0;
+        }
+        if !self.dock_auto_hide {
+            self.dock_leave_at = None;
+        }
         apply_theme_prefs_to_model(&mut self.model, theme);
         let running = self.last_running_app_ids.clone();
         self.rebuild_dock_slots(theme, &running);
@@ -2071,11 +2181,21 @@ impl ShellState {
         self.ui.pointer_x = px;
         self.ui.pointer_y = py;
 
-        if !panels_hidden && now_in_dock && self.overlay == ActiveOverlay::None {
+        if !panels_hidden && self.dock_magnify && now_in_dock && self.dock_hide_offset < 12.0 && self.overlay == ActiveOverlay::None {
             self.dock_mag_target = 1.0;
             self.dock_mag_target_x = px - self.layout.dock.loc.x as f32;
         } else {
             self.dock_mag_target = 0.0;
+        }
+        let at_bottom_edge = py >= (self.output_size.h as f32 - 3.0).max(0.0);
+        let menu_open = self
+            .open_menu
+            .as_ref()
+            .is_some_and(|m| m.tag.starts_with("dock:"));
+        if !self.dock_auto_hide || now_in_dock || at_bottom_edge || menu_open {
+            self.dock_leave_at = None;
+        } else if self.dock_hide_offset < 12.0 && self.dock_leave_at.is_none() {
+            self.dock_leave_at = Some(Instant::now());
         }
 
         if !panels_hidden && (was_in_top || now_in_top) {
@@ -2152,6 +2272,9 @@ impl ShellState {
                 }
             }
             return;
+        }
+        if self.dock_pressed_idx.take().is_some() {
+            self.dock_dirty = true;
         }
         if self.ui.pressed_id.is_some() || self.ui.active_slider_id.is_some() {
             self.ui.pressed_id = None;
@@ -2539,23 +2662,49 @@ impl ShellState {
             self.layout.dock.size.h as f32 + 26.0,
         );
         if !panels_hidden && self.dock_hide_offset < 18.0 && dock_hit_rect.contains(px, py) {
-            if let Some((_, slot)) = self.dock_slot_at(theme, px, py) {
+            if let Some((slot_idx, slot)) = self.dock_slot_at(theme, px, py) {
                 let slot_clone = slot.clone();
                 if is_right_click {
                     self.overlay = ActiveOverlay::None;
                     let mut items = Vec::new();
                     match &slot_clone.action {
                         DockAction::ToggleLauncher => {
-                            items.push(PopupMenuItem::item("Open Launchpad", PopupAction::ToggleLauncher));
+                            items.push(PopupMenuItem::item("Open Launcher", PopupAction::ToggleLauncher));
                         }
                         DockAction::LaunchOrFocus { app_id, exec } => {
-                            items.push(PopupMenuItem::item(
-                                format!("Open {}", slot_clone.tooltip),
-                                PopupAction::LaunchExec(exec.clone()),
-                            ));
+                            let is_pinned = self.is_app_pinned(app_id);
                             if slot_clone.running {
-                                items.push(PopupMenuItem::item("Focus Window", PopupAction::FocusApp(app_id.clone())));
-                                items.push(PopupMenuItem::destructive("Quit", PopupAction::QuitApp(app_id.clone())));
+                                items.push(PopupMenuItem::item(
+                                    "New Window",
+                                    PopupAction::LaunchExec(exec.clone()),
+                                ));
+                                items.push(PopupMenuItem::item(
+                                    "Show",
+                                    PopupAction::FocusApp(app_id.clone()),
+                                ));
+                                items.push(PopupMenuItem::item(
+                                    "Hide",
+                                    PopupAction::MinimizeApp(app_id.clone()),
+                                ));
+                                items.push(PopupMenuItem::separator());
+                                items.push(PopupMenuItem::item(
+                                    if is_pinned { "Remove from Dock" } else { "Keep in Dock" },
+                                    PopupAction::TogglePinApp(app_id.clone()),
+                                ));
+                                items.push(PopupMenuItem::separator());
+                                items.push(PopupMenuItem::destructive(
+                                    "Quit",
+                                    PopupAction::QuitApp(app_id.clone()),
+                                ));
+                            } else {
+                                items.push(PopupMenuItem::item(
+                                    "Open",
+                                    PopupAction::LaunchExec(exec.clone()),
+                                ));
+                                items.push(PopupMenuItem::item(
+                                    "Remove from Dock",
+                                    PopupAction::TogglePinApp(app_id.clone()),
+                                ));
                             }
                         }
                         DockAction::OpenTrash => {
@@ -2566,20 +2715,25 @@ impl ShellState {
                     }
                     items.push(PopupMenuItem::separator());
                     items.push(PopupMenuItem::item(
-                        if self.dock_auto_hide { "Disable Dock Auto-Hide" } else { "Enable Dock Auto-Hide" },
+                        if self.dock_auto_hide { "Turn Hiding Off" } else { "Turn Hiding On" },
                         PopupAction::ToggleDockAutoHide,
                     ));
+                    items.push(PopupMenuItem::item(
+                        if self.dock_magnify { "Turn Magnification Off" } else { "Turn Magnification On" },
+                        PopupAction::ToggleDockMagnify,
+                    ));
                     let est_h: f32 = 12.0 + items.iter().map(|it| if it.is_separator { 10.0 } else { 26.0 }).sum::<f32>();
-                    let mx = slot_clone.rect.x + slot_clone.rect.w * 0.5 - 92.5;
+                    let mx = slot_clone.rect.x + slot_clone.rect.w * 0.5 - 95.0;
                     let my = dock_y_eff - 12.0 - est_h;
                     self.open_menu = Some(PopupMenu::new(
                         format!("dock:{}", slot_clone.tooltip),
                         mx,
                         my,
-                        185.0,
+                        190.0,
                         self.output_size,
                         items,
                     ));
+                    self.popup_dirty = true;
                     self.ui_dirty = true;
                     return ShellClickResult {
                         consumed: true,
@@ -2587,8 +2741,20 @@ impl ShellState {
                     };
                 }
 
+                self.dock_pressed_idx = Some(slot_idx);
+                self.dock_dirty = true;
                 if let Some(key) = dock_slot_key(&slot_clone) {
-                    self.dock_bounces.insert(key, Instant::now());
+                    let launching = matches!(slot_clone.action, DockAction::LaunchOrFocus { .. }) && !slot_clone.running;
+                    if launching || !matches!(slot_clone.action, DockAction::LaunchOrFocus { .. }) {
+                        self.dock_bounces.insert(
+                            key,
+                            DockBounce {
+                                started: Instant::now(),
+                                launching,
+                                stop_at: if launching { None } else { Some(0.54) },
+                            },
+                        );
+                    }
                 }
                 match slot_clone.action {
                     DockAction::ToggleLauncher => self.toggle_overlay(ActiveOverlay::Launcher),
@@ -2597,7 +2763,7 @@ impl ShellState {
                         self.ui_dirty = true;
                         return ShellClickResult {
                             consumed: true,
-                            focus_app_id: Some(app_id),
+                            dock_click_app_id: Some(app_id),
                             launch_exec: Some(exec),
                             ..Default::default()
                         };
@@ -2613,6 +2779,35 @@ impl ShellState {
                     }
                     DockAction::Divider => {}
                 }
+            } else if is_right_click {
+                self.overlay = ActiveOverlay::None;
+                let items = vec![
+                    PopupMenuItem::item(
+                        if self.dock_auto_hide { "Turn Hiding Off" } else { "Turn Hiding On" },
+                        PopupAction::ToggleDockAutoHide,
+                    ),
+                    PopupMenuItem::item(
+                        if self.dock_magnify { "Turn Magnification Off" } else { "Turn Magnification On" },
+                        PopupAction::ToggleDockMagnify,
+                    ),
+                    PopupMenuItem::separator(),
+                    PopupMenuItem::item("Dock Settings...", PopupAction::LaunchExec("rage-settings".into())),
+                ];
+                let est_h: f32 = 12.0 + items.iter().map(|it| if it.is_separator { 10.0 } else { 26.0 }).sum::<f32>();
+                self.open_menu = Some(PopupMenu::new(
+                    "dock:options",
+                    px - 95.0,
+                    dock_y_eff - 12.0 - est_h,
+                    190.0,
+                    self.output_size,
+                    items,
+                ));
+                self.popup_dirty = true;
+                self.ui_dirty = true;
+                return ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                };
             }
             return ShellClickResult {
                 consumed: true,
@@ -2972,11 +3167,23 @@ impl ShellState {
                 focus_app_id: Some(app_id),
                 ..Default::default()
             },
+            PopupAction::MinimizeApp(app_id) => ShellClickResult {
+                consumed: true,
+                minimize_app_id: Some(app_id),
+                ..Default::default()
+            },
             PopupAction::QuitApp(app_id) => ShellClickResult {
                 consumed: true,
                 quit_app_id: Some(app_id),
                 ..Default::default()
             },
+            PopupAction::TogglePinApp(app_id) => {
+                self.toggle_pin_app(&app_id, theme);
+                ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
             PopupAction::MinimizeFocused => ShellClickResult {
                 consumed: true,
                 minimize_focused_window: true,
@@ -3001,9 +3208,29 @@ impl ShellState {
             }
             PopupAction::ToggleDockAutoHide => {
                 self.dock_auto_hide = !self.dock_auto_hide;
+                theme.shell.dock_auto_hide = self.dock_auto_hide;
+                if !self.dock_auto_hide {
+                    self.dock_leave_at = None;
+                }
+                self.dock_dirty = true;
                 self.ui_dirty = true;
                 ShellClickResult {
                     consumed: true,
+                    dock_auto_hide_changed: Some(self.dock_auto_hide),
+                    ..Default::default()
+                }
+            }
+            PopupAction::ToggleDockMagnify => {
+                self.dock_magnify = !self.dock_magnify;
+                theme.shell.dock_magnify = self.dock_magnify;
+                if !self.dock_magnify {
+                    self.dock_mag_target = 0.0;
+                }
+                self.dock_dirty = true;
+                self.ui_dirty = true;
+                ShellClickResult {
+                    consumed: true,
+                    dock_magnify_changed: Some(self.dock_magnify),
                     ..Default::default()
                 }
             }
@@ -3235,6 +3462,7 @@ impl ShellState {
                 self.dock_mag_ramp,
                 self.dock_mag_focus_x,
                 hovered_dock_idx,
+                self.dock_pressed_idx,
                 &bounce_lifts,
                 self.dock_hide_offset,
             ));
@@ -3628,7 +3856,9 @@ impl ShellState {
         }
 
         // Dock UI (with headroom/overhang + dynamic expanding Liquid Glass pill + Drop Shadow)
-        if self.overlay != ActiveOverlay::Launcher {
+        if self.overlay != ActiveOverlay::Launcher
+            && self.dock_hide_offset < (self.layout.dock.size.h as f32 + 18.0)
+        {
             let hide_y = self.dock_hide_offset.round() as i32;
             if let Some(buf) = &self.dock_ui_buf {
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
@@ -3853,6 +4083,101 @@ impl ShellState {
     }
 }
 
+fn default_pinned_apps() -> Vec<String> {
+    [
+        "rage-files",
+        "rage-store",
+        "rage-terminal",
+        "rage-settings",
+        "rage-editor",
+        "rage-preview",
+        "rage-calc",
+        "rage-monitor",
+        "rage-screenshot",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect()
+}
+
+fn curated_dock_meta(id: &str) -> Option<(&'static str, IconKind)> {
+    match id {
+        "rage-files" => Some(("Files", IconKind::Files)),
+        "rage-store" => Some(("App Store", IconKind::Store)),
+        "rage-terminal" => Some(("Terminal", IconKind::Terminal)),
+        "rage-settings" => Some(("Settings", IconKind::Settings)),
+        "rage-editor" => Some(("Text Editor", IconKind::Editor)),
+        "rage-preview" => Some(("Preview", IconKind::Preview)),
+        "rage-calc" => Some(("Calculator", IconKind::Calculator)),
+        "rage-monitor" => Some(("System Monitor", IconKind::Monitor)),
+        "rage-screenshot" => Some(("Screenshot", IconKind::Screenshot)),
+        _ => None,
+    }
+}
+
+fn dock_app_matches(a: &str, b: &str) -> bool {
+    crate::handlers::app_ids_match(a, b)
+}
+
+pub fn dock_config_path() -> Option<PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
+    Some(base.join("rageos").join("dock.conf"))
+}
+
+pub fn parse_pinned_apps(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+pub fn serialize_pinned_apps(apps: &[String]) -> String {
+    let mut out = String::from("# RageOS Dock pinned apps\n");
+    for id in apps {
+        let trimmed = id.trim();
+        if !trimmed.is_empty() {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+fn load_pinned_apps() -> Vec<String> {
+    if cfg!(test) {
+        return default_pinned_apps();
+    }
+    let Some(path) = dock_config_path() else {
+        return default_pinned_apps();
+    };
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return default_pinned_apps();
+    };
+    parse_pinned_apps(&raw)
+}
+
+fn save_pinned_apps(apps: &[String]) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(path) = dock_config_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(path, serialize_pinned_apps(apps));
+}
+
 fn dock_slot_key(slot: &DockSlot) -> Option<String> {
     match &slot.action {
         DockAction::ToggleLauncher => Some("launcher".into()),
@@ -4054,6 +4379,90 @@ mod tests {
                 "divider off-center (focus={focus_idx}, ramp={ramp}): left_gap={left_gap}, right_gap={right_gap}"
             );
         }
+    }
+
+    #[test]
+    fn dock_magnify_disabled_keeps_target_zero_on_hover() {
+        let mut theme = RageTheme::default();
+        theme.shell.dock_magnify = false;
+        let mut shell = ShellState::new(&theme);
+        assert!(!shell.dock_magnify);
+        let slot = &shell.dock_slots[1];
+        shell.handle_pointer_motion(
+            slot.rect.x + slot.rect.w * 0.5,
+            slot.rect.y + slot.rect.h * 0.5,
+            &theme,
+            false,
+        );
+        assert_eq!(shell.dock_mag_target, 0.0);
+    }
+
+    #[test]
+    fn dock_pinned_apps_roundtrip_and_dual_divider_for_unpinned_running() {
+        let sample = ["rage-files".to_string(), "org.example.App".to_string()];
+        let encoded = serialize_pinned_apps(&sample);
+        assert_eq!(parse_pinned_apps(&encoded), sample);
+
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        assert_eq!(shell.dock_slots.iter().filter(|s| s.is_divider).count(), 1);
+
+        shell.rebuild_dock_slots(&theme, &["firefox".to_string()]);
+        assert_eq!(shell.dock_slots.iter().filter(|s| s.is_divider).count(), 2);
+
+        shell.toggle_pin_app("firefox", &theme);
+        assert!(shell.is_app_pinned("firefox"));
+        assert_eq!(shell.dock_slots.iter().filter(|s| s.is_divider).count(), 1);
+    }
+
+    #[test]
+    fn dock_autohide_respects_grace_dwell_and_edge_reveal() {
+        let mut theme = RageTheme::default();
+        theme.shell.dock_auto_hide = true;
+        let mut shell = ShellState::new(&theme);
+        shell.dock_last_tick = Instant::now() - Duration::from_millis(16);
+        shell.handle_pointer_motion(400.0, 120.0, &theme, false);
+        assert!(shell.dock_leave_at.is_some());
+
+        // Within 260ms grace dwell, Dock does not immediately slide away
+        shell.tick_animations();
+        assert_eq!(shell.dock_hide_offset, 0.0);
+
+        // After dwell expires, Dock begins hiding smoothly
+        shell.dock_leave_at = Some(Instant::now() - Duration::from_millis(300));
+        shell.dock_last_tick = Instant::now() - Duration::from_millis(20);
+        shell.tick_animations();
+        assert!(shell.dock_hide_offset > 0.0);
+
+        // Moving pointer to bottom 2px edge reveals Dock cleanly
+        shell.dock_hide_offset = 80.0;
+        shell.handle_pointer_motion(400.0, (shell.output_size.h - 1) as f32, &theme, false);
+        shell.dock_last_tick = Instant::now() - Duration::from_millis(20);
+        shell.tick_animations();
+        assert!(shell.dock_hide_offset < 80.0);
+    }
+
+    #[test]
+    fn dock_launch_bounce_only_triggers_for_unrunning_apps_and_stops_on_map() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        let slot = shell.dock_slots[1].clone();
+        let cx = slot.rect.x + slot.rect.w * 0.5;
+        let cy = slot.rect.y + slot.rect.h * 0.5;
+
+        let click = shell.handle_pointer_press(cx, cy, false, &mut theme);
+        assert_eq!(click.dock_click_app_id.as_deref(), Some("rage-files"));
+        assert!(shell.dock_bounces.get("rage-files").is_some_and(|b| b.launching));
+
+        // When window maps, rebuild stops launch flag cleanly to finish current hop
+        shell.rebuild_dock_slots(&theme, &["rage-files".to_string()]);
+        assert!(shell.dock_bounces.get("rage-files").is_some_and(|b| !b.launching));
+
+        // Clicking an already-running app does not re-trigger launch bounce
+        shell.dock_bounces.clear();
+        let click2 = shell.handle_pointer_press(cx, cy, false, &mut theme);
+        assert_eq!(click2.dock_click_app_id.as_deref(), Some("rage-files"));
+        assert!(!shell.dock_bounces.contains_key("rage-files"));
     }
 
     #[test]
