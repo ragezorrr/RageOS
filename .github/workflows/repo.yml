@@ -10,6 +10,15 @@ on:
         description: 'Optional PKGBUILD pkgver override (defaults to PKGBUILD value)'
         required: false
         default: ''
+      packages:
+        description: 'Optional space/comma-separated packages to rebuild (blank = auto-detect)'
+        required: false
+        default: ''
+      rebuild_all:
+        description: 'Force rebuild of all 20 packages'
+        type: boolean
+        required: false
+        default: false
 
 permissions:
   contents: write
@@ -21,6 +30,8 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Derive package version from tag or input
         id: ver
@@ -38,10 +49,85 @@ jobs:
           echo "pkgrel=${PKGREL}" >> "$GITHUB_OUTPUT"
           echo "Building RageOS ${RESOLVED}-${PKGREL}"
 
-      - name: Build split packages and pacman index in Arch Linux container
+      - name: Fetch existing [rageos] repository index and detect affected packages
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          REPO_DIR="packaging/arch/repo/x86_64"
+          mkdir -p "$REPO_DIR"
+          REBUILD_ALL="${{ github.event.inputs.rebuild_all == true }}"
+          HAS_DB=0
+          if [[ "$REBUILD_ALL" != "true" ]] && gh release view repo-x86_64 >/dev/null 2>&1; then
+            if gh release download repo-x86_64 \
+              -p 'rageos.db.tar.zst' \
+              -p 'rageos.files.tar.zst' \
+              -D "$REPO_DIR" --clobber >/dev/null 2>&1; then
+              if [[ -s "$REPO_DIR/rageos.db.tar.zst" ]]; then
+                HAS_DB=1
+              fi
+            fi
+          fi
+
+          DETECT_ARGS=()
+          if [[ "$REBUILD_ALL" == "true" || "$HAS_DB" -eq 0 ]]; then
+            DETECT_ARGS+=(--force-all)
+          elif [[ -n "${{ github.event.inputs.packages }}" ]]; then
+            DETECT_ARGS+=(--packages "${{ github.event.inputs.packages }}")
+          else
+            DETECT_ARGS+=(--existing-db "$REPO_DIR/rageos.db.tar.zst")
+          fi
+
+          SELECTED="$(python3 packaging/arch/detect-changed-pkgs.py "${DETECT_ARGS[@]}")"
+          if [[ -z "$SELECTED" ]]; then
+            echo "No package-affecting changes detected; skipping publish."
+            echo "has_pkgs=false" >> "$GITHUB_OUTPUT"
+            echo "needs_rust=false" >> "$GITHUB_OUTPUT"
+            echo "use_incremental=false" >> "$GITHUB_OUTPUT"
+            echo "packages=" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          NEEDS_RUST=false
+          for p in $SELECTED; do
+            case "$p" in
+              rage-assets|rage-apps|rage-desktop|yay-bin) ;;
+              *) NEEDS_RUST=true; break ;;
+            esac
+          done
+
+          USE_INCREMENTAL=false
+          if [[ "$REBUILD_ALL" != "true" && "$HAS_DB" -eq 1 ]]; then
+            USE_INCREMENTAL=true
+          fi
+
+          echo "has_pkgs=true" >> "$GITHUB_OUTPUT"
+          echo "needs_rust=${NEEDS_RUST}" >> "$GITHUB_OUTPUT"
+          echo "use_incremental=${USE_INCREMENTAL}" >> "$GITHUB_OUTPUT"
+          echo "packages=${SELECTED}" >> "$GITHUB_OUTPUT"
+          echo "Selected packages: ${SELECTED} (incremental=${USE_INCREMENTAL}, rust=${NEEDS_RUST})"
+
+      - name: Restore Cargo cache
+        if: steps.plan.outputs.has_pkgs == 'true' && steps.plan.outputs.needs_rust == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rageos-repo-cache
+          key: rageos-repo-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            rageos-repo-cargo-
+
+      - name: Build affected packages and update pacman index in Arch Linux container
+        if: steps.plan.outputs.has_pkgs == 'true'
+        env:
+          SELECTED_PKGS: ${{ steps.plan.outputs.packages }}
+          USE_INCREMENTAL: ${{ steps.plan.outputs.use_incremental }}
+        run: |
+          mkdir -p "${{ runner.temp }}/rageos-repo-cache/home" "${{ runner.temp }}/rageos-repo-cache/target"
           docker run --rm \
+            -e SELECTED_PKGS \
+            -e USE_INCREMENTAL \
             -v "$PWD:/work" \
+            -v "${{ runner.temp }}/rageos-repo-cache:/cargo-cache" \
             -w /work \
             archlinux:base-devel \
             bash -euo pipefail -c '
@@ -52,8 +138,15 @@ jobs:
               HOST_GID="$(stat -c %g /work)"
               useradd -m builder
               cp -a /work /tmp/rageos-src
-              chown -R builder:builder /tmp/rageos-src
-              su - builder -c "cd /tmp/rageos-src && ./packaging/arch/build-repo.sh"
+              chown -R builder:builder /tmp/rageos-src /cargo-cache
+
+              if [[ "$USE_INCREMENTAL" == "true" ]]; then
+                BUILD_CMD="CARGO_HOME=/cargo-cache/home CARGO_TARGET_DIR=/cargo-cache/target CARGO_INCREMENTAL=0 ./packaging/arch/build-repo.sh --incremental ${SELECTED_PKGS}"
+              else
+                BUILD_CMD="CARGO_HOME=/cargo-cache/home CARGO_TARGET_DIR=/cargo-cache/target CARGO_INCREMENTAL=0 ./packaging/arch/build-repo.sh"
+              fi
+              su - builder -c "cd /tmp/rageos-src && ${BUILD_CMD}"
+
               mkdir -p /work/packaging/arch/repo/x86_64
               cp -a /tmp/rageos-src/packaging/arch/repo/x86_64/. /work/packaging/arch/repo/x86_64/
               # GitHub Releases does not preserve symlinks; pacman fetches rageos.db and rageos.files directly.
@@ -61,15 +154,26 @@ jobs:
               rm -f rageos.db rageos.files
               cp rageos.db.tar.zst rageos.db
               cp rageos.files.tar.zst rageos.files
-              chown -R "${HOST_UID}:${HOST_GID}" /work/packaging/arch/repo
+              chown -R "${HOST_UID}:${HOST_GID}" /work/packaging/arch/repo /cargo-cache
               ls -lh
             '
 
       - name: Publish [rageos] rolling pacman repository release (repo-x86_64)
+        if: steps.plan.outputs.has_pkgs == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          USE_INCREMENTAL: ${{ steps.plan.outputs.use_incremental }}
+          SELECTED_PKGS: ${{ steps.plan.outputs.packages }}
         run: |
-          NOTES="Rolling Arch Linux \`[rageos]\` pacman repository (x86_64) — version **${{ steps.ver.outputs.pkgver }}-${{ steps.ver.outputs.pkgrel }}**.
+          REPO_DIR="packaging/arch/repo/x86_64"
+          mapfile -t BUILT_PKGS < "$REPO_DIR/.built-pkgs.txt"
+          if [[ "${#BUILT_PKGS[@]}" -eq 0 ]]; then
+            echo "ERROR: .built-pkgs.txt is empty" >&2
+            exit 1
+          fi
+
+          NOTES="Rolling Arch Linux \`[rageos]\` pacman repository (x86_64) — latest update **${{ steps.ver.outputs.pkgver }}-${{ steps.ver.outputs.pkgrel }}**.
+          Updated packages in this release: \`${SELECTED_PKGS}\`
 
           Add to \`/etc/pacman.conf\`:
           \`\`\`ini
@@ -78,29 +182,57 @@ jobs:
           Server = https://github.com/${{ github.repository }}/releases/download/repo-\$arch
           \`\`\`"
 
+          UPLOAD_FILES=()
+          for f in "${BUILT_PKGS[@]}"; do
+            UPLOAD_FILES+=("$REPO_DIR/$f")
+          done
+          UPLOAD_FILES+=(
+            "$REPO_DIR/rageos.db"
+            "$REPO_DIR/rageos.db.tar.zst"
+            "$REPO_DIR/rageos.files"
+            "$REPO_DIR/rageos.files.tar.zst"
+          )
+
           if gh release view repo-x86_64 >/dev/null 2>&1; then
-            # Remove outdated package versions before uploading the fresh index and packages
-            for asset in $(gh release view repo-x86_64 --json assets --jq '.assets[].name'); do
-              gh release delete-asset repo-x86_64 "$asset" --yes || true
-            done
+            EXISTING_ASSETS="$(gh release view repo-x86_64 --json assets --jq '.assets[].name')"
+            if [[ "$USE_INCREMENTAL" == "true" ]]; then
+              for new_file in "${BUILT_PKGS[@]}"; do
+                pkg_name="$(sed -E 's/^(.+)-[^-]+-[^-]+-(x86_64|any)\.pkg\.tar\.zst$/\1/' <<< "$new_file")"
+                for asset in $EXISTING_ASSETS; do
+                  if [[ "$asset" =~ ^${pkg_name}-[^-]+-[^-]+-(x86_64|any)\.pkg\.tar\.zst$ && "$asset" != "$new_file" ]]; then
+                    gh release delete-asset repo-x86_64 "$asset" --yes || true
+                  fi
+                done
+              done
+            else
+              for asset in $EXISTING_ASSETS; do
+                gh release delete-asset repo-x86_64 "$asset" --yes || true
+              done
+            fi
             gh release edit repo-x86_64 --title "RageOS Arch Repository (x86_64)" --notes "$NOTES"
-            gh release upload repo-x86_64 packaging/arch/repo/x86_64/* --clobber
+            gh release upload repo-x86_64 "${UPLOAD_FILES[@]}" --clobber
           else
-            gh release create repo-x86_64 packaging/arch/repo/x86_64/* \
+            gh release create repo-x86_64 "${UPLOAD_FILES[@]}" \
               --title "RageOS Arch Repository (x86_64)" \
               --notes "$NOTES" \
               --latest=false
           fi
 
       - name: Attach packages to versioned GitHub Release (on v* tag)
-        if: github.ref_type == 'tag'
+        if: github.ref_type == 'tag' && steps.plan.outputs.has_pkgs == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
+          REPO_DIR="packaging/arch/repo/x86_64"
+          mapfile -t BUILT_PKGS < "$REPO_DIR/.built-pkgs.txt"
+          TAG_FILES=()
+          for f in "${BUILT_PKGS[@]}"; do
+            TAG_FILES+=("$REPO_DIR/$f")
+          done
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" packaging/arch/repo/x86_64/*.pkg.tar.zst --clobber
+            gh release upload "${GITHUB_REF_NAME}" "${TAG_FILES[@]}" --clobber
           else
-            gh release create "${GITHUB_REF_NAME}" packaging/arch/repo/x86_64/*.pkg.tar.zst \
+            gh release create "${GITHUB_REF_NAME}" "${TAG_FILES[@]}" \
               --title "RageOS ${GITHUB_REF_NAME}" \
               --generate-notes
           fi

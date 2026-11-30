@@ -1,14 +1,53 @@
 # Maintainer: RageOS <https://github.com/ragezorrr/RageOS>
 pkgbase=rageos
-pkgname=(
+_all_rage_pkgs=(
     'rage-compositor'
     'rage-session'
-    'rage-apps'
     'rage-assets'
     'rage-installer'
+    'rage-files'
+    'rage-store'
+    'rage-terminal'
+    'rage-settings'
+    'rage-editor'
+    'rage-calc'
+    'rage-calendar'
+    'rage-monitor'
+    'rage-preview'
+    'rage-screenshot'
+    'rage-player'
+    'rage-clock'
+    'rage-disks'
+    'rage-apps'
     'rage-desktop'
 )
-pkgver=0.1.5
+
+if [[ -n "${RAGEOS_PKGS:-}" ]]; then
+    read -ra _req_pkgs <<< "${RAGEOS_PKGS//,/ }"
+    pkgname=()
+    for _p in "${_req_pkgs[@]}"; do
+        [[ -z "$_p" ]] && continue
+        _valid=0
+        for _allowed in "${_all_rage_pkgs[@]}"; do
+            if [[ "$_p" == "$_allowed" ]]; then
+                _valid=1
+                break
+            fi
+        done
+        if [[ "$_valid" -ne 1 ]]; then
+            echo "ERROR: Unknown RageOS package in RAGEOS_PKGS: $_p" >&2
+            exit 1
+        fi
+        pkgname+=("$_p")
+    done
+    if [[ "${#pkgname[@]}" -eq 0 ]]; then
+        pkgname=("${_all_rage_pkgs[@]}")
+    fi
+else
+    pkgname=("${_all_rage_pkgs[@]}")
+fi
+
+pkgver=0.1.6
 pkgrel=1
 pkgdesc='Pure-Rust Wayland desktop environment and apps for Arch Linux'
 arch=('x86_64')
@@ -25,7 +64,40 @@ _src_root() {
     fi
 }
 
+_selected_cargo_crates() {
+    local -A seen=()
+    local -a crates=()
+    local p c
+    for p in "${pkgname[@]}"; do
+        case "$p" in
+            rage-compositor)
+                for c in rage-compositor; do
+                    if [[ -z "${seen[$c]:-}" ]]; then seen["$c"]=1; crates+=("$c"); fi
+                done
+                ;;
+            rage-session)
+                for c in rage-session rage-daemons rage-greeter; do
+                    if [[ -z "${seen[$c]:-}" ]]; then seen["$c"]=1; crates+=("$c"); fi
+                done
+                ;;
+            rage-installer|rage-files|rage-store|rage-terminal|rage-settings|rage-editor|rage-calc|rage-calendar|rage-monitor|rage-preview|rage-screenshot|rage-player|rage-clock|rage-disks)
+                if [[ -z "${seen[$p]:-}" ]]; then seen["$p"]=1; crates+=("$p"); fi
+                ;;
+            rage-assets|rage-apps|rage-desktop)
+                ;;
+        esac
+    done
+    if [[ "${#crates[@]}" -gt 0 ]]; then
+        printf '%s\n' "${crates[@]}"
+    fi
+}
+
 prepare() {
+    local -a crates=()
+    mapfile -t crates < <(_selected_cargo_crates)
+    if [[ "${#crates[@]}" -eq 0 ]]; then
+        return 0
+    fi
     local root
     root="$(_src_root)"
     cd "$root"
@@ -34,21 +106,74 @@ prepare() {
 }
 
 build() {
+    local -a crates=()
+    mapfile -t crates < <(_selected_cargo_crates)
+    if [[ "${#crates[@]}" -eq 0 ]]; then
+        return 0
+    fi
     local root
     root="$(_src_root)"
     cd "$root"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
-    cargo build --release --workspace --frozen || cargo build --release --workspace
+    if [[ -n "${RAGEOS_PKGS:-}" ]]; then
+        local -a p_args=()
+        local c
+        for c in "${crates[@]}"; do
+            p_args+=(-p "$c")
+        done
+        cargo build --release --frozen "${p_args[@]}" || cargo build --release "${p_args[@]}"
+    else
+        cargo build --release --workspace --frozen || cargo build --release --workspace
+    fi
 }
 
 check() {
+    local -a crates=()
+    mapfile -t crates < <(_selected_cargo_crates)
+    if [[ "${#crates[@]}" -eq 0 ]]; then
+        return 0
+    fi
     local root
     root="$(_src_root)"
     cd "$root"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-$srcdir/target}"
-    cargo test --workspace --frozen || cargo test --workspace
+    if [[ -n "${RAGEOS_PKGS:-}" ]]; then
+        local -a p_args=()
+        local c
+        for c in "${crates[@]}"; do
+            p_args+=(-p "$c")
+        done
+        cargo test --frozen "${p_args[@]}" || cargo test "${p_args[@]}"
+    else
+        cargo test --workspace --frozen || cargo test --workspace
+    fi
+}
+
+_install_rage_app() {
+    local bin="$1"
+    local name="$2"
+    local comment="$3"
+    local icon="$4"
+    local cats="$5"
+    local target_bin app_dir
+    target_bin="${CARGO_TARGET_DIR:-$srcdir/target}/release"
+    app_dir="$pkgdir/usr/share/applications"
+
+    install -Dm755 "$target_bin/$bin" "$pkgdir/usr/bin/$bin"
+    install -dm755 "$app_dir"
+    cat > "$app_dir/${bin}.desktop" <<EOF
+[Desktop Entry]
+Type=Application
+Name=$name
+Comment=$comment
+Exec=$bin
+Icon=$icon
+Categories=$cats
+Terminal=false
+EOF
+    chmod 644 "$app_dir/${bin}.desktop"
 }
 
 package_rage-compositor() {
@@ -105,51 +230,120 @@ package_rage-session() {
         "$pkgdir/usr/share/polkit-1/actions/org.rageos.pkexec.policy"
 }
 
+package_rage-files() {
+    pkgdesc='Native Wayland file manager for RageOS'
+    depends=('wayland' 'rage-assets')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-files" "Files" "File Manager" "rage-files" "System;FileManager;"
+}
+
+package_rage-store() {
+    pkgdesc='Native RageOS App Store for Arch, RageOS, and AUR packages'
+    depends=('wayland' 'rage-assets' 'curl' 'polkit' 'pacman-contrib')
+    optdepends=('yay-bin: AUR package search, installation, and updates')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-store" "App Store" "Arch, RageOS & AUR Software Center" "rage-store" "System;PackageManager;"
+}
+
+package_rage-terminal() {
+    pkgdesc='Native Wayland PTY terminal emulator for RageOS'
+    depends=('wayland' 'rage-assets')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-terminal" "Terminal" "Terminal Emulator" "rage-terminal" "System;TerminalEmulator;"
+}
+
+package_rage-settings() {
+    pkgdesc='Native System Settings application for RageOS'
+    depends=('wayland' 'rage-assets' 'pipewire' 'wireplumber' 'networkmanager' 'bluez' 'upower' 'polkit' 'pacman-contrib')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-settings" "Settings" "System Settings" "rage-settings" "Settings;System;"
+}
+
+package_rage-editor() {
+    pkgdesc='Native Wayland text and code editor for RageOS'
+    depends=('wayland' 'rage-assets')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-editor" "Editor" "Text Editor" "rage-editor" "Utility;TextEditor;"
+}
+
+package_rage-calc() {
+    pkgdesc='Native Wayland expression calculator for RageOS'
+    depends=('wayland' 'rage-assets')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-calc" "Calculator" "Calculator" "rage-calc" "Utility;Calculator;"
+}
+
+package_rage-calendar() {
+    pkgdesc='Native Wayland calendar application for RageOS'
+    depends=('wayland' 'rage-assets')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-calendar" "Calendar" "Calendar" "rage-calendar" "Office;Calendar;"
+}
+
+package_rage-monitor() {
+    pkgdesc='Native Wayland process and resource monitor for RageOS'
+    depends=('wayland' 'rage-assets')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-monitor" "System Monitor" "Process and Resource Monitor" "rage-monitor" "System;Monitor;"
+}
+
+package_rage-preview() {
+    pkgdesc='Native Wayland image and document viewer for RageOS'
+    depends=('wayland' 'rage-assets')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-preview" "Preview" "Image and Document Viewer" "rage-preview" "Graphics;Viewer;"
+}
+
+package_rage-screenshot() {
+    pkgdesc='Native Wayland screen capture utility for RageOS'
+    depends=('wayland' 'rage-assets')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-screenshot" "Screenshot" "Screen Capture Utility" "rage-screenshot" "Utility;Graphics;"
+}
+
+package_rage-player() {
+    pkgdesc='Native Wayland audio and video player for RageOS'
+    depends=('wayland' 'rage-assets' 'pipewire')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-player" "Media Player" "Audio and Video Player" "rage-player" "AudioVideo;Player;"
+}
+
+package_rage-clock() {
+    pkgdesc='Native Wayland world clock, stopwatch, and timer for RageOS'
+    depends=('wayland' 'rage-assets')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-clock" "Clock" "World Clock, Stopwatch and Timer" "rage-clock" "Utility;Clock;"
+}
+
+package_rage-disks() {
+    pkgdesc='Native Wayland disk and partition utility for RageOS'
+    depends=('wayland' 'rage-assets' 'util-linux')
+    conflicts=('rage-apps<0.1.6')
+    _install_rage_app "rage-disks" "Disks" "Disk and Partition Utility" "rage-disks" "System;HardwareSettings;"
+}
+
 package_rage-apps() {
-    pkgdesc='Native Wayland desktop application suite for RageOS'
-    depends=('wayland' 'rage-assets' 'pipewire' 'wireplumber' 'networkmanager' 'bluez' 'upower' 'curl' 'polkit')
-
-    local target_bin app_dir
-    target_bin="${CARGO_TARGET_DIR:-$srcdir/target}/release"
-    app_dir="$pkgdir/usr/share/applications"
-    install -dm755 "$app_dir"
-
-    local entries=(
-        "rage-files|Files|File Manager|rage-files|System;FileManager;"
-        "rage-store|App Store|Arch, RageOS & AUR Software Center|rage-store|System;PackageManager;"
-        "rage-terminal|Terminal|Terminal Emulator|rage-terminal|System;TerminalEmulator;"
-        "rage-settings|Settings|System Settings|rage-settings|Settings;System;"
-        "rage-editor|Editor|Text Editor|rage-editor|Utility;TextEditor;"
-        "rage-calc|Calculator|Calculator|rage-calc|Utility;Calculator;"
-        "rage-calendar|Calendar|Calendar|rage-calendar|Office;Calendar;"
-        "rage-monitor|System Monitor|Process and Resource Monitor|rage-monitor|System;Monitor;"
-        "rage-preview|Preview|Image and Document Viewer|rage-preview|Graphics;Viewer;"
-        "rage-screenshot|Screenshot|Screen Capture Utility|rage-screenshot|Utility;Graphics;"
-        "rage-player|Media Player|Audio and Video Player|rage-player|AudioVideo;Player;"
-        "rage-clock|Clock|World Clock, Stopwatch and Timer|rage-clock|Utility;Clock;"
-        "rage-disks|Disks|Disk and Partition Utility|rage-disks|System;HardwareSettings;"
+    pkgdesc='Native Wayland application suite meta-package for RageOS'
+    arch=('any')
+    depends=(
+        'rage-files'
+        'rage-store'
+        'rage-terminal'
+        'rage-settings'
+        'rage-editor'
+        'rage-calc'
+        'rage-calendar'
+        'rage-monitor'
+        'rage-preview'
+        'rage-screenshot'
+        'rage-player'
+        'rage-clock'
+        'rage-disks'
     )
-
-    local entry bin name comment icon cats
-    for entry in "${entries[@]}"; do
-        IFS='|' read -r bin name comment icon cats <<< "$entry"
-        install -Dm755 "$target_bin/$bin" "$pkgdir/usr/bin/$bin"
-        cat > "$app_dir/${bin}.desktop" <<EOF
-[Desktop Entry]
-Type=Application
-Name=$name
-Comment=$comment
-Exec=$bin
-Icon=$icon
-Categories=$cats
-Terminal=false
-EOF
-        chmod 644 "$app_dir/${bin}.desktop"
-    done
 }
 
 package_rage-assets() {
-    pkgdesc='RageOS icons, wallpapers, user avatars, and Plymouth boot splash theme'
+    pkgdesc='RageOS icons, cursors, wallpapers, user avatars, and Plymouth boot splash theme'
     arch=('any')
 
     local root

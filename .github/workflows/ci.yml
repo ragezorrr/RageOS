@@ -15,15 +15,31 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Restore Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/rageos-ci-cache
+          key: rageos-ci-cargo-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            rageos-ci-cargo-
+
       - name: Build and run workspace tests in Arch Linux container
         run: |
+          mkdir -p "${{ runner.temp }}/rageos-ci-cache/home" "${{ runner.temp }}/rageos-ci-cache/target"
           docker run --rm \
             -v "$PWD:/work" \
+            -v "${{ runner.temp }}/rageos-ci-cache:/cargo-cache" \
             -w /work \
             archlinux:base-devel \
             bash -euo pipefail -c '
               pacman -Syu --noconfirm --needed \
                 rust pkgconf libdrm mesa libinput seatd systemd-libs \
                 libxkbcommon glib2 wayland noto-fonts
-              CARGO_TARGET_DIR=/tmp/target cargo test --workspace --locked
+              HOST_UID="$(stat -c %u /work)"
+              HOST_GID="$(stat -c %g /work)"
+              export CARGO_HOME=/cargo-cache/home
+              export CARGO_TARGET_DIR=/cargo-cache/target
+              export CARGO_INCREMENTAL=0
+              cargo test --workspace --locked
+              chown -R "${HOST_UID}:${HOST_GID}" /cargo-cache
             '

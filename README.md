@@ -162,7 +162,7 @@ cargo run -p rage-installer -- --preview=partition --dark
 
 ## Packaging & Bootable Live ISO
 
-RageOS includes split Arch Linux packaging (`packaging/arch/PKGBUILD`) producing `rage-compositor`, `rage-session`, `rage-apps`, `rage-assets`, `rage-installer`, and `rage-desktop`, along with an `archiso` Live ISO profile:
+RageOS includes split Arch Linux packaging (`packaging/arch/PKGBUILD`) producing per-component packages (`rage-compositor`, `rage-session`, `rage-assets`, `rage-installer`, individual `rage-*` apps, plus `rage-apps` and `rage-desktop` meta-packages), along with an `archiso` Live ISO profile:
 
 ```bash
 # 1. Build split packages and index the local [rageos] repository
@@ -181,8 +181,8 @@ sudo ./packaging/arch/build-iso.sh
 
 Continuous delivery is powered by GitHub Actions:
 
-- **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))** builds and tests the entire 21-crate workspace inside an Arch Linux container on every push and pull request.
-- **Arch Repository ([`.github/workflows/repo.yml`](.github/workflows/repo.yml))** runs on version tags (`v*`) or manual dispatch, builds all split `.pkg.tar.zst` packages via `makepkg`, indexes `rageos.db` via `repo-add`, and updates the rolling `repo-x86_64` GitHub Release.
+- **CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml))** builds and tests the entire 22-crate workspace inside an Arch Linux container with Cargo caching on every push and pull request.
+- **Arch Repository ([`.github/workflows/repo.yml`](.github/workflows/repo.yml))** runs on version tags (`v*`) or manual dispatch, detects only affected packages via `git diff` and the Cargo dependency graph (`packaging/arch/detect-changed-pkgs.py`), rebuilds them incrementally via `makepkg`, updates `rageos.db` via `repo-add -R`, and updates only changed packages in the rolling `repo-x86_64` GitHub Release.
 - Every system installed via `rage-installer` is preconfigured with the online `[rageos]` repository, so pushing a new release tag automatically delivers updates to users through **Settings → General → Software Update** and `pacman -Syu`.
 
 ---
