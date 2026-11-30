@@ -1327,6 +1327,7 @@ impl ShellState {
         let prev_fp = self.apps_fingerprint;
         let tx = self.apps_tx.clone();
         std::thread::spawn(move || {
+            rage_sys::scheduler::apply_background_priority_current_thread();
             let fp = applications_fingerprint();
             if force || fp != prev_fp {
                 rage_ui::invalidate_missing_icons();
@@ -6181,11 +6182,10 @@ pub fn spawn_app_command(exec: &str, wayland_socket: &str) {
         return;
     };
     let args: Vec<&str> = parts.collect();
-    match Command::new(cmd)
-        .args(args)
-        .env("WAYLAND_DISPLAY", wayland_socket)
-        .spawn()
-    {
+    let mut command = Command::new(cmd);
+    command.args(args).env("WAYLAND_DISPLAY", wayland_socket);
+    rage_sys::scheduler::configure_child_normal_priority(&mut command);
+    match command.spawn() {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();

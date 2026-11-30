@@ -65,6 +65,7 @@ pub fn spawn_update_watcher(conn: Connection) {
 
     // Periodic checkupdates runner
     std::thread::spawn(move || {
+        rage_sys::scheduler::apply_background_priority_current_thread();
         std::thread::sleep(CHECK_INITIAL_DELAY);
         let mut last_signature = String::new();
         loop {

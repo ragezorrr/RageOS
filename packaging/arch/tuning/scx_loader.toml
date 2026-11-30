@@ -1,0 +1,3 @@
+# Default BPF sched_ext scheduler for responsive multitasking on RageOS
+default_sched = "scx_lavd"
+default_mode = "Auto"

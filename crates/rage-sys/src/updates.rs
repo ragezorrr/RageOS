@@ -78,6 +78,7 @@ pub fn check_system_updates() -> Result<Vec<PendingPackageUpdate>, String> {
     if let Some(ref guard) = temp_db {
         cmd.env("CHECKUPDATES_DB", guard.path());
     }
+    crate::scheduler::configure_child_background_priority(&mut cmd);
     match cmd.output() {
         Ok(out) => {
             // `checkupdates` exits 0 when updates exist, 2 when already up-to-date.

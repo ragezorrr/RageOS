@@ -277,6 +277,9 @@ def detect_packages(
         elif norm.startswith("packaging/arch/session/"):
             selected.add("rage-compositor")
             reasons.append(f"{norm} -> ['rage-compositor']")
+        elif norm.startswith("packaging/arch/tuning/"):
+            selected.add("rage-desktop")
+            reasons.append(f"{norm} -> ['rage-desktop']")
         elif norm in ("Cargo.toml", "Cargo.lock"):
             selected.update(RUST_BINARY_PKGS)
             reasons.append(f"{norm} -> all Rust binary packages")
@@ -329,6 +332,10 @@ def run_self_test(root: Path) -> None:
     # 4. Assets only -> only rage-assets
     pkgs_assets, _ = detect_packages(root, ["assets/cursors/default.svg"])
     assert pkgs_assets == ["rage-assets"], pkgs_assets
+
+    # 4b. System tuning only -> only rage-desktop
+    pkgs_tune, _ = detect_packages(root, ["packaging/arch/tuning/scx_loader.toml"])
+    assert pkgs_tune == ["rage-desktop"], pkgs_tune
 
     # 5. Version-only PKGBUILD bump + README.md -> empty
     pkgs_noop, _ = detect_packages(

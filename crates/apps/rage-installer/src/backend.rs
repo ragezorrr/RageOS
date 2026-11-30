@@ -375,6 +375,7 @@ fi
     }
 
     script.push_str("arch-chroot /mnt systemctl enable greetd seatd NetworkManager bluetooth systemd-timesyncd\n");
+    script.push_str("if [[ -e /mnt/usr/lib/systemd/system/scx_loader.service ]]; then arch-chroot /mnt systemctl enable scx_loader || true; fi\n");
     script.push_str(
         r#"mkdir -p /mnt/etc/plymouth /mnt/etc/mkinitcpio.conf.d
 printf '[Daemon]\nTheme=rageos\nShowDelay=0\nDeviceTimeout=5\n' > /mnt/etc/plymouth/plymouthd.conf
@@ -530,6 +531,7 @@ mod tests {
         assert!(script.contains("--efi-directory=/boot/efi --bootloader-id=RageOS"));
         assert!(script.contains("useradd -m -G \"$USER_GROUPS\" -c 'Alex User' 'alex'"));
         assert!(script.contains("systemctl enable greetd seatd NetworkManager bluetooth systemd-timesyncd"));
+        assert!(script.contains("systemctl enable scx_loader"));
         assert!(script.contains("Theme=rageos"));
         assert!(script.contains("sd-vconsole plymouth block filesystems fsck"));
         assert!(script.contains("quiet splash loglevel=3 rd.udev.log_level=3 vt.global_cursor_default=0"));

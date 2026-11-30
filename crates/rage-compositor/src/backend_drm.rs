@@ -266,6 +266,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut force_render = true;
     let mut prev_animated = false;
     let mut last_pointer_location = runtime.state.pointer_location;
+    let sched_mode = rage_sys::scheduler::elevate_compositor_thread();
+    info!(sched_mode, "Configured compositor main thread scheduling");
 
     loop {
         let any_vblank_pending = runtime

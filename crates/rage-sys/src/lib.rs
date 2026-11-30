@@ -4,6 +4,7 @@ pub mod archive;
 pub mod audio;
 pub mod dbus_clients;
 pub mod desktop_apps;
+pub mod scheduler;
 pub mod system_info;
 pub mod trash;
 pub mod updates;

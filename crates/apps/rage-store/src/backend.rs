@@ -874,13 +874,14 @@ pub fn spawn_package_task(kind: TaskKind, yay_available: bool) -> mpsc::Receiver
 
         let _ = tx.send(TaskMessage::LogLine(format!("$ {bin} {}", args.join(" "))));
 
-        let mut child = match Command::new(&bin)
-            .args(&args)
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
             .env("LC_ALL", "C")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
+            .stderr(Stdio::piped());
+        rage_sys::scheduler::configure_child_background_priority(&mut cmd);
+        let mut child = match cmd.spawn()
         {
             Ok(c) => c,
             Err(e) => {

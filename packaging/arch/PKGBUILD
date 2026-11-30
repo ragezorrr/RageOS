@@ -47,7 +47,7 @@ else
     pkgname=("${_all_rage_pkgs[@]}")
 fi
 
-pkgver=0.1.18
+pkgver=0.1.19
 pkgrel=1
 pkgdesc='Pure-Rust Wayland desktop environment and apps for Arch Linux'
 arch=('x86_64')
@@ -417,6 +417,10 @@ package_rage-desktop() {
         'pipewire-pulse'
         'pipewire-alsa'
         'wireplumber'
+        'rtkit'
+        'zram-generator'
+        'scx-scheds'
+        'scx-tools'
         'mesa'
         'wl-clipboard'
         'xdg-user-dirs'
@@ -428,4 +432,19 @@ package_rage-desktop() {
         'noto-fonts'
         'noto-fonts-emoji'
     )
+    backup=(
+        'etc/security/limits.d/99-rageos-realtime.conf'
+        'etc/scx_loader/config.toml'
+    )
+
+    local root tune_dir
+    root="$(_src_root)"
+    tune_dir="$root/packaging/arch/tuning"
+
+    install -Dm644 "$tune_dir/99-rageos-desktop.conf" "$pkgdir/usr/lib/sysctl.d/99-rageos-desktop.conf"
+    install -Dm644 "$tune_dir/60-rageos-iosched.rules" "$pkgdir/usr/lib/udev/rules.d/60-rageos-iosched.rules"
+    install -Dm644 "$tune_dir/zram-generator.conf" "$pkgdir/usr/lib/systemd/zram-generator.conf.d/rageos.conf"
+    install -Dm644 "$tune_dir/99-rageos-realtime.conf" "$pkgdir/etc/security/limits.d/99-rageos-realtime.conf"
+    install -Dm644 "$tune_dir/scx_loader.toml" "$pkgdir/etc/scx_loader/config.toml"
+    install -Dm644 "$tune_dir/90-rageos.preset" "$pkgdir/usr/lib/systemd/system-preset/90-rageos.preset"
 }

@@ -122,6 +122,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_frame = Instant::now() - Duration::from_secs(1);
     let mut force_render = true;
     let mut last_pointer_location = state.pointer_location;
+    let sched_mode = rage_sys::scheduler::elevate_compositor_thread();
+    info!(sched_mode, "Configured winit compositor main thread scheduling");
 
     loop {
         state.poll_theme_sync();
