@@ -346,11 +346,7 @@ impl Widget {
                 split_sidebar,
             } => {
                 if split_sidebar.is_none() {
-                    let tb_bg = if is_dark {
-                        Color::from_rgb_hex(0x2C2C2D)
-                    } else {
-                        Color::from_rgb_hex(0xFFFFFF)
-                    };
+                    let tb_bg = palette.surface_bg;
                     fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, geom.window_radius, tb_bg);
                     canvas.fill_rounded_rect(
                         rect.x,
@@ -398,7 +394,7 @@ impl Widget {
                         canvas.fill_circle(cx, cy, dot_r, fill);
                         canvas.stroke_circle(cx, cy, dot_r, 0.5, Color::from_rgba8(0, 0, 0, 31));
                         if any_hovered {
-                            draw_glyph_icon(canvas, cx, cy, 12.0, glyph, Color::from_rgba8(0, 0, 0, 153));
+                            draw_glyph_icon(canvas, cx, cy, 8.5, glyph, Color::from_rgba8(0, 0, 0, 165));
                         }
                     } else {
                         canvas.fill_glass_circle(cx, cy, r_hit, is_dark, hovered, false);
@@ -730,39 +726,22 @@ impl Widget {
                     || placeholder.to_lowercase().contains("filter");
                 let radius = if is_search { rect.h * 0.5 } else { geom.control_radius };
                 let fill = if is_search { palette.surface_bg } else { palette.alt_surface_bg };
-                if is_search {
-                    canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, fill);
-                } else {
-                    fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, radius, fill);
-                }
+                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, radius, fill);
 
                 if focused {
-                    if is_search {
-                        canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, 1.2, palette.accent);
-                        canvas.stroke_rounded_rect(
-                            rect.x - 2.0,
-                            rect.y - 2.0,
-                            rect.w + 4.0,
-                            rect.h + 4.0,
-                            radius + 2.0,
-                            2.0,
-                            palette.accent.with_alpha(0.25),
-                        );
-                    } else {
-                        stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, radius, 1.2, palette.accent);
-                        stroke_shape(
-                            canvas,
-                            rect.x - 2.0,
-                            rect.y - 2.0,
-                            rect.w + 4.0,
-                            rect.h + 4.0,
-                            radius + 2.0,
-                            2.0,
-                            palette.accent.with_alpha(0.25),
-                        );
-                    }
+                    stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, radius, 1.2, palette.accent);
+                    stroke_shape(
+                        canvas,
+                        rect.x - 2.0,
+                        rect.y - 2.0,
+                        rect.w + 4.0,
+                        rect.h + 4.0,
+                        radius + 2.0,
+                        2.0,
+                        palette.accent.with_alpha(0.25),
+                    );
                 } else if is_search {
-                    canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, 1.0, palette.separator);
+                    stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, radius, 1.0, palette.separator);
                 }
 
                 let col = if text.is_empty() {
@@ -1063,12 +1042,8 @@ impl Widget {
                     return;
                 }
                 let r = rect.h * 0.5;
-                let track_col = if is_dark {
-                    Color::from_rgba8(255, 255, 255, 16)
-                } else {
-                    Color::from_rgba8(0, 0, 0, 12)
-                };
-                canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, track_col);
+                let track_col = palette.control_bg;
+                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, track_col);
                 let count = items.len();
                 let seg_w = (rect.w - 4.0) / count as f32;
                 let sel_idx = (*selected).min(count - 1);
@@ -1078,11 +1053,12 @@ impl Widget {
                 let plate_y = rect.y + 2.0;
                 let plate_h = (rect.h - 4.0).max(8.0);
                 let plate_col = if is_dark {
-                    Color::from_rgb_hex(0x58585A)
+                    palette.alt_surface_bg
                 } else {
-                    Color::from_rgb_hex(0xFFFFFF)
+                    palette.surface_bg
                 };
-                canvas.fill_rounded_rect(
+                fill_shape(
+                    canvas,
                     plate_x,
                     plate_y + 1.0,
                     seg_w,
@@ -1090,7 +1066,7 @@ impl Widget {
                     plate_h * 0.5,
                     Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 30 }),
                 );
-                canvas.fill_rounded_rect(plate_x, plate_y, seg_w, plate_h, plate_h * 0.5, plate_col);
+                fill_shape(canvas, plate_x, plate_y, seg_w, plate_h, plate_h * 0.5, plate_col);
 
                 for (i, label) in items.iter().enumerate() {
                     let sx = rect.x + 2.0 + i as f32 * seg_w;
@@ -1202,8 +1178,8 @@ impl Widget {
             } => {
                 let r = rect.h * 0.5;
                 let bg = palette.alt_surface_bg;
-                canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, bg);
-                canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, 0.75, palette.separator);
+                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, bg);
+                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, 0.75, palette.separator);
                 let half = rect.w * 0.5;
                 canvas.fill_rounded_rect(rect.x + half - 0.5, rect.y + 6.0, 1.0, (rect.h - 12.0).max(4.0), 0.5, palette.separator);
                 let c_back = if *can_back { palette.text_primary } else { palette.text_secondary.with_alpha(0.35) };
@@ -1215,10 +1191,10 @@ impl Widget {
                 let h = 6.0_f32.min(rect.h);
                 let y = rect.y + (rect.h - h) * 0.5;
                 let r = h * 0.5;
-                canvas.fill_rounded_rect(rect.x, y, rect.w, h, r, palette.alt_surface_bg);
+                fill_shape(canvas, rect.x, y, rect.w, h, r, palette.alt_surface_bg);
                 let fill_w = (rect.w * value.clamp(0.0, 1.0)).max(h);
                 if *value > 0.01 {
-                    canvas.fill_rounded_rect(rect.x, y, fill_w.min(rect.w), h, r, palette.accent);
+                    fill_shape(canvas, rect.x, y, fill_w.min(rect.w), h, r, palette.accent);
                 }
             }
             Self::Toast { rect, text } => {

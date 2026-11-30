@@ -2233,7 +2233,7 @@ impl RageApp for SettingsApp {
     }
 
     fn split_sidebar_width(&self) -> Option<f32> {
-        Some(216.0)
+        Some(220.0)
     }
 
     fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
@@ -2251,7 +2251,7 @@ impl RageApp for SettingsApp {
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
         self.drain_bg_updates();
 
-        let sidebar_w = 216.0;
+        let sidebar_w = 220.0;
         self.sync_sidebar_scroll(ctx.height);
         let top = ctx.titlebar_height + 12.0;
         let content_x = sidebar_w + 24.0;
@@ -2312,7 +2312,7 @@ impl RageApp for SettingsApp {
         self.maybe_load_wallpaper_thumbs_async();
         let palette = self.theme.palette();
         let is_dark = matches!(self.theme.mode, ThemeMode::Dark);
-        let sidebar_w = 216.0;
+        let sidebar_w = 220.0;
         self.pointer_in_sidebar = ui.pointer_x < sidebar_w;
         self.sync_sidebar_scroll(height);
         let (headers, rows) = self.filtered_sidebar_rows();
@@ -2498,7 +2498,7 @@ impl RageApp for SettingsApp {
     }
 
     fn on_viewport_press(&mut self, px: f32, py: f32, _button: u32, width: f32, height: f32) -> bool {
-        let sidebar_w = 216.0;
+        let sidebar_w = 220.0;
         if px < sidebar_w {
             if py < 78.0 || py > height - 6.0 {
                 return false;
@@ -2561,7 +2561,7 @@ impl RageApp for SettingsApp {
     }
 
     fn on_scroll_at(&mut self, delta_y: f64, px: f32, _py: f32) {
-        self.pointer_in_sidebar = px < 216.0;
+        self.pointer_in_sidebar = px < 220.0;
         self.on_scroll(delta_y);
     }
 

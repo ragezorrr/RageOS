@@ -126,7 +126,12 @@ pub struct Palette {
     pub header_separator: Color,
     pub accent: Color,
     pub destructive: Color,
+    pub success: Color,
+    pub warning: Color,
+    pub control_bg: Color,
+    pub control_hover: Color,
     pub control_border: Color,
+    pub text_muted: Color,
     pub desktop_fallback_bg: Color,
 }
 
@@ -150,7 +155,12 @@ impl Palette {
                 header_separator: Color::from_rgba8(50, 50, 56, 36),
                 accent: accent_color,
                 destructive: Color::from_rgb_hex(0xD92D20),
+                success: Color::from_rgb_hex(0x28A745),
+                warning: Color::from_rgb_hex(0xD97706),
+                control_bg: Color::from_rgba8(50, 50, 56, 15),
+                control_hover: Color::from_rgba8(50, 50, 56, 28),
                 control_border: Color::from_rgba8(50, 50, 56, 51),
+                text_muted: Color::from_rgb_hex(0x888A96),
                 desktop_fallback_bg: Color::from_rgb_hex(0x2B8ADA),
             },
             ThemeMode::Dark => Self {
@@ -169,7 +179,12 @@ impl Palette {
                 header_separator: Color::from_rgba8(255, 255, 255, 31),
                 accent: accent_color,
                 destructive: Color::from_rgb_hex(0xFF453A),
+                success: Color::from_rgb_hex(0x35BF56),
+                warning: Color::from_rgb_hex(0xFEA042),
+                control_bg: Color::from_rgba8(255, 255, 255, 18),
+                control_hover: Color::from_rgba8(255, 255, 255, 30),
                 control_border: Color::from_rgba8(255, 255, 255, 71),
+                text_muted: Color::from_rgb_hex(0x7C808D),
                 desktop_fallback_bg: Color::from_rgb_hex(0x162238),
             },
         }
@@ -180,11 +195,13 @@ impl Palette {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Geometry {
     pub window_radius: f32,
+    pub overlay_radius: f32,
     pub huge_radius: f32,
     pub card_radius: f32,
     pub medium_radius: f32,
     pub control_radius: f32,
     pub dock_radius: f32,
+    pub sidebar_width: f32,
     pub titlebar_height: f32,
     pub window_button_size: f32,
     pub blur_radius: f32,
@@ -197,17 +214,37 @@ impl Default for Geometry {
     fn default() -> Self {
         Self {
             window_radius: 14.0,
+            overlay_radius: 16.0,
             huge_radius: 14.0,
             card_radius: 12.0,
             medium_radius: 10.0,
             control_radius: 8.0,
             dock_radius: 28.0,
+            sidebar_width: 220.0,
             titlebar_height: 40.0,
             window_button_size: 22.0,
             blur_radius: 30.0,
             border_width: 1.0,
             continuous_corners: true,
             colored_window_controls: false,
+        }
+    }
+}
+
+/// Standardized logical spacing scale shared across Shell overlays and `rage-ui` views.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Spacing {
+    pub small: f32,
+    pub medium: f32,
+    pub large: f32,
+}
+
+impl Default for Spacing {
+    fn default() -> Self {
+        Self {
+            small: 6.0,
+            medium: 9.0,
+            large: 12.0,
         }
     }
 }
@@ -453,6 +490,30 @@ pub fn load_or_default_theme() -> RageTheme {
     parse_theme_conf(&raw)
 }
 
+/// Loads system-wide or user `theme.conf` for the login greeter, falling back to `RageTheme::default()`.
+pub fn load_greeter_theme() -> RageTheme {
+    let etc_path = std::path::Path::new("/etc/rageos/theme.conf");
+    if let Ok(raw) = std::fs::read_to_string(etc_path) {
+        return parse_theme_conf(&raw);
+    }
+    if let Some(path) = theme_config_path() {
+        if let Ok(raw) = std::fs::read_to_string(path) {
+            return parse_theme_conf(&raw);
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir("/home") {
+        let mut homes: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        homes.sort();
+        for home in homes {
+            let conf = home.join(".config").join("rageos").join("theme.conf");
+            if let Ok(raw) = std::fs::read_to_string(conf) {
+                return parse_theme_conf(&raw);
+            }
+        }
+    }
+    RageTheme::default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +544,25 @@ mod tests {
         assert_eq!(decoded.shell.dock_height, 68);
         assert!(decoded.shell.dock_auto_hide);
         assert!(!decoded.shell.dock_magnify);
+    }
+
+    #[test]
+    fn semantic_tokens_and_spacing_defaults_align() {
+        let light = Palette::resolve(ThemeMode::Light, AccentPreset::Blue);
+        let dark = Palette::resolve(ThemeMode::Dark, AccentPreset::Blue);
+        assert_ne!(light.control_bg, dark.control_bg);
+        assert_ne!(light.control_hover, dark.control_hover);
+        assert_ne!(light.text_muted, dark.text_muted);
+        assert_ne!(light.success, light.destructive);
+        assert_ne!(dark.warning, dark.destructive);
+
+        let geom = Geometry::default();
+        assert_eq!(geom.sidebar_width, 220.0);
+        assert_eq!(geom.overlay_radius, 16.0);
+
+        let spacing = Spacing::default();
+        assert_eq!((spacing.small, spacing.medium, spacing.large), (6.0, 9.0, 12.0));
+
+        let _ = load_greeter_theme();
     }
 }

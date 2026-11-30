@@ -142,7 +142,7 @@ pub enum AuthClickAction {
 
 impl AuthHitRegions {
     pub fn layout_pill_rect(width: f32) -> Rect {
-        Rect::new((width - 148.0).max(8.0), 5.0, 36.0, 22.0)
+        Rect::new((width - 154.0).max(8.0), 5.0, 36.0, 22.0)
     }
 
     pub fn compute(width: f32, height: f32, model: &AuthModel) -> Self {
@@ -256,18 +256,18 @@ pub fn render_auth_screen(
     let shadow = Color::from_rgba8(0, 0, 0, 76);
     let regions = AuthHitRegions::compute(width, height, model);
 
-    // 1. Top-right status bar (Keyboard layout + Wifi + Battery % inside top 32px)
+    // 1. Top-right status bar (Keyboard layout + Wifi + Battery % inside top 32px, aligned with TopBar)
     let lp = regions.layout_pill;
     let lp_hov = lp.contains(pointer_x, pointer_y);
-    canvas.fill_rounded_rect(
+    canvas.fill_continuous_rect(
         lp.x,
         lp.y,
         lp.w,
         lp.h,
-        6.0,
+        7.0,
         white.with_alpha(if lp_hov { 0.30 } else { 0.16 }),
     );
-    canvas.stroke_rounded_rect(lp.x, lp.y, lp.w, lp.h, 6.0, 1.0, white.with_alpha(0.30));
+    canvas.stroke_continuous_rect(lp.x, lp.y, lp.w, lp.h, 7.0, 1.0, white.with_alpha(0.30));
     let kw = fonts.measure_width_bold(&model.keyboard_layout, 11.5);
     let kx = lp.x + (lp.w - kw) * 0.5;
     let ky = lp.y + 15.0;
@@ -280,11 +280,11 @@ pub fn render_auth_screen(
     let batt_txt_x = width - 16.0 - bw;
     canvas.draw_text_tabular(fonts, &batt_label, batt_txt_x, 20.5 + 1.0, 12.5, shadow, true);
     canvas.draw_text_tabular(fonts, &batt_label, batt_txt_x, 20.5, 12.5, white, true);
-    draw_glyph_icon(canvas, batt_txt_x - 16.0, bar_cy + 1.0, 15.0, IconKind::Battery, shadow);
-    draw_glyph_icon(canvas, batt_txt_x - 16.0, bar_cy, 15.0, IconKind::Battery, white);
+    draw_glyph_icon(canvas, batt_txt_x - 18.0, bar_cy + 1.0, 18.0, IconKind::Battery, shadow);
+    draw_glyph_icon(canvas, batt_txt_x - 18.0, bar_cy, 18.0, IconKind::Battery, white);
     if model.wifi_on {
-        draw_glyph_icon(canvas, batt_txt_x - 42.0, bar_cy + 1.0, 14.0, IconKind::Wifi, shadow);
-        draw_glyph_icon(canvas, batt_txt_x - 42.0, bar_cy, 14.0, IconKind::Wifi, white);
+        draw_glyph_icon(canvas, batt_txt_x - 46.0, bar_cy + 1.0, 17.0, IconKind::Wifi, shadow);
+        draw_glyph_icon(canvas, batt_txt_x - 46.0, bar_cy, 17.0, IconKind::Wifi, white);
     }
 
     // 2. Large top clock & date (Date 20px @ y=56, Time 84px below)
@@ -355,8 +355,8 @@ pub fn render_auth_screen(
         regions.password_pill.w,
         regions.password_pill.h,
     );
-    canvas.fill_rounded_rect(pr.x, pr.y, pr.w, pr.h, 16.0, white.with_alpha(0.24));
-    canvas.stroke_rounded_rect(pr.x, pr.y, pr.w, pr.h, 16.0, 1.0, white.with_alpha(0.45));
+    canvas.fill_continuous_rect(pr.x, pr.y, pr.w, pr.h, 16.0, white.with_alpha(0.24));
+    canvas.stroke_continuous_rect(pr.x, pr.y, pr.w, pr.h, 16.0, 1.0, white.with_alpha(0.45));
 
     if model.password.is_empty() {
         canvas.draw_text(
@@ -410,12 +410,12 @@ pub fn render_auth_screen(
     if model.is_greeter {
         if model.show_session_pill {
             let sw = fonts.measure_width(&model.session_name, 12.5) + 28.0;
-            canvas.fill_rounded_rect(18.0, height - 42.0, sw, 26.0, 13.0, white.with_alpha(0.18));
+            canvas.fill_continuous_rect(18.0, height - 42.0, sw, 26.0, 13.0, white.with_alpha(0.18));
             canvas.draw_text(fonts, &model.session_name, 32.0, height - 24.5, 12.5, white);
         }
         for (rect, label) in [(regions.restart_btn, "Restart"), (regions.power_btn, "Shut Down")] {
             let hov = rect.contains(pointer_x, pointer_y);
-            canvas.fill_rounded_rect(
+            canvas.fill_continuous_rect(
                 rect.x,
                 rect.y,
                 rect.w,

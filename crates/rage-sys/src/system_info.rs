@@ -421,6 +421,26 @@ pub fn sample_disk_mounts() -> Vec<DiskMountInfo> {
     disks
 }
 
+/// Checks `/sys/class/net` synchronously for an active (`operstate == "up"`) wireless interface.
+pub fn is_wifi_connected() -> bool {
+    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if p.join("wireless").exists() || name_str.starts_with("wl") {
+            if let Ok(state) = std::fs::read_to_string(p.join("operstate")) {
+                if state.trim().eq_ignore_ascii_case("up") {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Returns the current local `(year, month, day, hour, minute, second)` via `localtime_r`.
 pub fn current_local_ymd_hms() -> (i32, u32, u32, u32, u32, u32) {
     let mut now: libc::time_t = 0;

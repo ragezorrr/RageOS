@@ -438,12 +438,8 @@ impl RageApp for EditorApp {
         let palette = self.theme.palette();
         let top = self.theme.geometry.titlebar_height + 44.0;
         let area = Rect::new(14.0, top, (width - 28.0).max(200.0), (height - top - 34.0).max(120.0));
-        let bg = if dark { Color::from_rgb_hex(0x18191C) } else { palette.elevated_bg };
-        let gutter_bg = if dark {
-            Color::from_rgb_hex(0x202126)
-        } else {
-            palette.alt_surface_bg
-        };
+        let bg = palette.surface_bg;
+        let gutter_bg = palette.alt_surface_bg;
 
         canvas.fill_continuous_rect(area.x, area.y, area.w, area.h, 12.0, bg);
         canvas.fill_continuous_rect(area.x, area.y, 48.0, area.h, 10.0, gutter_bg);

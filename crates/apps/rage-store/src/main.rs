@@ -596,11 +596,7 @@ fn render_offscreen_png(path: &str, view_name: &str, dark: bool) {
     let pal = app.theme.palette();
     let r = app.theme.geometry.window_radius;
     canvas.fill_continuous_rect(0.0, 0.0, w as f32, h as f32, r, pal.window_bg);
-    let sb_bg = if dark {
-        rage_theme::Color::from_rgb_hex(0x18181A)
-    } else {
-        rage_theme::Color::from_rgb_hex(0xEDEEF3)
-    };
+    let sb_bg = if dark { pal.surface_bg } else { pal.alt_surface_bg };
     canvas.fill_continuous_rect(0.0, 0.0, SIDEBAR_WIDTH, h as f32, r, sb_bg);
     canvas.fill_rounded_rect(SIDEBAR_WIDTH - 24.0, 0.0, 24.0, h as f32, 0.0, sb_bg);
     canvas.fill_rounded_rect(SIDEBAR_WIDTH, 0.0, 1.0, h as f32, 0.0, pal.separator);

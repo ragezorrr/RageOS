@@ -322,11 +322,11 @@ impl RageApp for CalendarApp {
     }
 
     fn split_sidebar_width(&self) -> Option<f32> {
-        Some(236.0)
+        Some(220.0)
     }
 
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
-        let sb_w = 236.0;
+        let sb_w = 220.0;
         let right_margin = ctx.titlebar_right_inset.max(16.0);
         let today_x = (ctx.width - 76.0 - right_margin).max(sb_w + 306.0);
         let nav_x = today_x - 62.0;
@@ -387,7 +387,7 @@ impl RageApp for CalendarApp {
         height: f32,
     ) {
         let palette = self.theme.palette();
-        let sb_w = 236.0;
+        let sb_w = 220.0;
         let white = Color::from_rgb_hex(0xFFFFFF);
 
         // Sidebar Mini-Month Card
@@ -616,7 +616,7 @@ impl RageApp for CalendarApp {
     }
 
     fn on_viewport_press(&mut self, px: f32, py: f32, _button: u32, width: f32, height: f32) -> bool {
-        let sb_w = 236.0;
+        let sb_w = 220.0;
         let cal_y = self.theme.geometry.titlebar_height + 44.0 + 188.0 + 16.0;
         let cal_card = Rect::new(12.0, cal_y + 10.0, sb_w - 24.0, self.cals.len() as f32 * 32.0 + 10.0);
         if cal_card.contains(px, py) {

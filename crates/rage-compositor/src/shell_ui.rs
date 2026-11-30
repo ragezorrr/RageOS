@@ -1397,8 +1397,8 @@ pub fn render_overlay_buffer(
             // Search Pill (reference white @ 0.18 / 0.28 focused)
             let sr = m.search_rect;
             let fill_a = if model.launcher_query.is_empty() { 0.18 } else { 0.28 };
-            canvas.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, sr.h * 0.5, white.with_alpha(fill_a));
-            canvas.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, sr.h * 0.5, 1.0, white.with_alpha(0.30));
+            canvas.fill_continuous_rect(sr.x, sr.y, sr.w, sr.h, sr.h * 0.5, white.with_alpha(fill_a));
+            canvas.stroke_continuous_rect(sr.x, sr.y, sr.w, sr.h, sr.h * 0.5, 1.0, white.with_alpha(0.30));
             draw_glyph_icon(&mut canvas, sr.x + 18.0, sr.y + sr.h * 0.5, 15.0, IconKind::Search, white.with_alpha(0.85));
             let (disp, dcol) = if model.launcher_query.is_empty() {
                 ("Search", white.with_alpha(0.68))

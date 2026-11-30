@@ -8,13 +8,14 @@ use std::{
 };
 
 use rage_sys::system_info::{
-    current_date_and_time, current_username, list_local_users, read_battery_status,
+    current_date_and_time, current_username, is_wifi_connected, list_local_users,
+    read_battery_status,
 };
-use rage_theme::{Color, RageTheme};
+use rage_theme::{load_greeter_theme, Color, RageTheme};
 use rage_ui::{
-    load_image_file, render_auth_screen, resolve_asset_path, run_app, AuthClickAction,
-    AuthHitRegions, AuthModel, Canvas, FontCache, KeyInput, PremulImage, RageApp, UiContext,
-    UiInteraction, Widget, WidgetAction,
+    apply_theme_snapshot, load_image_file, render_auth_screen, resolve_asset_path, run_app,
+    AuthClickAction, AuthHitRegions, AuthModel, Canvas, FontCache, KeyInput, PremulImage, RageApp,
+    ThemeSnapshot, UiContext, UiInteraction, Widget, WidgetAction,
 };
 use tracing::{info, warn};
 
@@ -44,9 +45,10 @@ impl Default for GreeterApp {
         auth.date_text = date;
         auth.time_text = time;
         auth.battery_pct = batt;
+        auth.wifi_on = is_wifi_connected();
         let now = Instant::now();
         Self {
-            theme: RageTheme::default(),
+            theme: load_greeter_theme(),
             auth,
             session_cmd: "rage-session".into(),
             wallpaper: None,
@@ -111,6 +113,14 @@ impl RageApp for GreeterApp {
         &self.theme
     }
 
+    fn on_theme_sync(&mut self, snap: ThemeSnapshot) {
+        let prev_wp = self.theme.wallpaper_path.clone();
+        apply_theme_snapshot(&mut self.theme, &snap);
+        if self.theme.wallpaper_path != prev_wp {
+            self.cached_size = (0, 0);
+        }
+    }
+
     fn frameless_fullscreen(&self) -> bool {
         true
     }
@@ -157,8 +167,10 @@ impl RageApp for GreeterApp {
         if now.duration_since(self.last_batt_poll) >= Duration::from_secs(15) {
             self.last_batt_poll = now;
             let (batt, _) = read_battery_status();
-            if self.auth.battery_pct != batt {
+            let wifi = is_wifi_connected();
+            if self.auth.battery_pct != batt || self.auth.wifi_on != wifi {
                 self.auth.battery_pct = batt;
+                self.auth.wifi_on = wifi;
                 changed = true;
             }
         }

@@ -755,7 +755,7 @@ impl FilesApp {
     }
 
     fn current_max_scroll(&self, width: f32, height: f32) -> usize {
-        let sidebar_w = 190.0;
+        let sidebar_w = 220.0;
         let top = self.theme.geometry.titlebar_height + 6.0;
         let content_x = sidebar_w + 16.0;
         let content_w = (width - content_x - 16.0).max(240.0);
@@ -771,7 +771,7 @@ impl FilesApp {
     }
 
     fn hit_item_at(&self, px: f32, py: f32, width: f32, height: f32) -> Option<usize> {
-        let sidebar_w = 190.0;
+        let sidebar_w = 220.0;
         let top = self.theme.geometry.titlebar_height + 6.0;
         let content_x = sidebar_w + 16.0;
         let content_w = (width - content_x - 16.0).max(240.0);
@@ -890,7 +890,7 @@ impl RageApp for FilesApp {
     }
 
     fn split_sidebar_width(&self) -> Option<f32> {
-        Some(190.0)
+        Some(220.0)
     }
 
     fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
@@ -908,7 +908,7 @@ impl RageApp for FilesApp {
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
         self.poll_archive_job();
         self.last_view_size = (ctx.width, ctx.height);
-        let sidebar_w = 190.0;
+        let sidebar_w = 220.0;
         let top = ctx.titlebar_height + 6.0;
         let content_x = sidebar_w + 16.0;
         let content_w = (ctx.width - content_x - 16.0).max(240.0);
@@ -1148,7 +1148,7 @@ impl RageApp for FilesApp {
             return;
         }
         let palette = self.theme.palette();
-        let sidebar_w = 190.0;
+        let sidebar_w = 220.0;
         let top = self.theme.geometry.titlebar_height + 6.0;
         let content_x = sidebar_w + 16.0;
         let content_w = (width - content_x - 16.0).max(240.0) - 10.0;
@@ -1249,7 +1249,7 @@ impl RageApp for FilesApp {
     }
 
     fn on_viewport_press(&mut self, px: f32, py: f32, button: u32, width: f32, height: f32) -> bool {
-        let sidebar_w = 190.0;
+        let sidebar_w = 220.0;
         let top = self.theme.geometry.titlebar_height + 6.0;
         let content_x = sidebar_w + 16.0;
         let content_w = (width - content_x - 16.0).max(240.0);
@@ -1720,8 +1720,8 @@ mod tests {
 
         // Right-clicking tile #1 selects tile #1 even if tile #0 was selected
         app.selected_idx = Some(0);
-        // Content starts at x=206, y=84; tile 1 in a 5-col 828x520 grid sits at x~340, y~120
-        assert!(app.on_viewport_press(340.0, 120.0, 0x111, 828.0, 520.0));
+        // Content starts at x=236, y=84; tile 1 in an 828x520 grid sits at x~410, y~120
+        assert!(app.on_viewport_press(410.0, 120.0, 0x111, 828.0, 520.0));
         assert_eq!(app.selected_idx, Some(1));
         assert!(app.context_menu.is_some());
 

@@ -240,7 +240,7 @@ impl RageApp for MonitorApp {
     }
 
     fn split_sidebar_width(&self) -> Option<f32> {
-        Some(236.0)
+        Some(220.0)
     }
 
     fn custom_animating(&self) -> bool {
@@ -251,7 +251,7 @@ impl RageApp for MonitorApp {
         if self.last_refresh.elapsed() >= std::time::Duration::from_millis(1200) {
             self.refresh();
         }
-        let sb_w = 236.0;
+        let sb_w = 220.0;
         let top = ctx.titlebar_height + 10.0;
         let cx = sb_w + 18.0;
         let cw = (ctx.width - cx - 18.0).max(240.0);
@@ -418,7 +418,7 @@ impl RageApp for MonitorApp {
     ) {
         let palette = self.theme.palette();
         let dark = matches!(self.theme.mode, ThemeMode::Dark);
-        let sb_w = 236.0;
+        let sb_w = 220.0;
         let blue = Color::from_rgb_hex(0x3385FF);
         let purple = Color::from_rgb_hex(0x8266FF);
         let green = Color::from_rgb_hex(0x35BF56);
@@ -616,7 +616,7 @@ impl RageApp for MonitorApp {
     }
 
     fn on_viewport_press(&mut self, px: f32, py: f32, _button: u32, width: f32, height: f32) -> bool {
-        let sb_w = 236.0;
+        let sb_w = 220.0;
         if px < sb_w {
             for (i, p) in MonitorPage::ALL.iter().enumerate() {
                 let r = Rect::new(12.0, 54.0 + i as f32 * 88.0, sb_w - 24.0, 76.0);

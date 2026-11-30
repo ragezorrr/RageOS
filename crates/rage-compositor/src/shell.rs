@@ -5459,7 +5459,7 @@ impl ShellState {
                     area,
                     cc_tint,
                     no_border,
-                    18.0,
+                    theme.geometry.overlay_radius,
                     0.0,
                     cc_optics,
                     BackdropTier::Medium,
@@ -5474,7 +5474,7 @@ impl ShellState {
                         None,
                         1.0,
                         vec![
-                            Uniform::new("u_radius", 18.0_f32),
+                            Uniform::new("u_radius", theme.geometry.overlay_radius),
                             Uniform::new("u_spread", 20.0_f32),
                             Uniform::new("u_opacity", 0.36_f32),
                             Uniform::new("u_contact", 0.65_f32),
@@ -5648,7 +5648,7 @@ impl ShellState {
                             folder_rect,
                             [0.95, 0.97, 1.0, 0.22],
                             no_border,
-                            22.0,
+                            20.0,
                             0.0,
                             [16.0, 28.0, 1.32, 1.0],
                             BackdropTier::Medium,
@@ -5659,12 +5659,12 @@ impl ShellState {
                         if let Some(shaders) = &self.shaders {
                             out.push(ShellRenderElement::Glass(PixelShaderElement::new(
                                 shaders.drop_shadow.clone(),
-                                expand_rect(folder_rect, 22, 6),
+                                expand_rect(folder_rect, 20, 6),
                                 None,
                                 1.0,
                                 vec![
-                                    Uniform::new("u_radius", 22.0_f32),
-                                    Uniform::new("u_spread", 22.0_f32),
+                                    Uniform::new("u_radius", 20.0_f32),
+                                    Uniform::new("u_spread", 20.0_f32),
                                     Uniform::new("u_opacity", 0.38_f32),
                                     Uniform::new("u_contact", 0.65_f32),
                                 ],

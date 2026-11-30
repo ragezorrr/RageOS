@@ -11,7 +11,7 @@ use crate::{
     i18n::{tr, Lang},
 };
 
-pub const SIDEBAR_WIDTH: f32 = 232.0;
+pub const SIDEBAR_WIDTH: f32 = 220.0;
 const WHITE: Color = Color::from_rgba8(255, 255, 255, 255);
 
 #[inline]
@@ -132,47 +132,30 @@ struct StorePalette {
 impl StorePalette {
     fn from_theme(theme: &RageTheme) -> Self {
         let dark = matches!(theme.mode, ThemeMode::Dark);
-        let accent = theme.accent.color();
-        if dark {
-            Self {
-                dark: true,
-                card_bg: Color::from_rgba8(255, 255, 255, 16),
-                card_hover: Color::from_rgba8(255, 255, 255, 26),
-                card_border: Color::from_rgba8(255, 255, 255, 26),
-                pill_bg: Color::from_rgba8(255, 255, 255, 22),
-                text: Color::from_rgb_hex(0xF5F6FA),
-                text_sec: Color::from_rgb_hex(0xA8AEBC),
-                text_muted: Color::from_rgb_hex(0x767D8D),
-                accent,
-                accent_soft: accent.with_alpha(0.19),
-                nav_selected: accent.with_alpha(0.25),
-                danger: Color::from_rgb_hex(0xFF5C6C),
-                danger_bg: Color::from_rgba8(255, 69, 58, 36),
-                success: Color::from_rgb_hex(0x32D74B),
-                warning_bg: Color::from_rgba8(255, 159, 10, 36),
-                warning_text: Color::from_rgb_hex(0xFFD07A),
-                log_bg: Color::from_rgb_hex(0x111318),
-            }
-        } else {
-            Self {
-                dark: false,
-                card_bg: Color::from_rgba8(255, 255, 255, 232),
-                card_hover: Color::from_rgba8(255, 255, 255, 255),
-                card_border: Color::from_rgba8(15, 23, 42, 22),
-                pill_bg: Color::from_rgba8(15, 23, 42, 14),
-                text: Color::from_rgb_hex(0x14171F),
-                text_sec: Color::from_rgb_hex(0x525B6C),
-                text_muted: Color::from_rgb_hex(0x848C9C),
-                accent,
-                accent_soft: accent.with_alpha(0.12),
-                nav_selected: accent.with_alpha(0.15),
-                danger: Color::from_rgb_hex(0xDC2626),
-                danger_bg: Color::from_rgba8(220, 38, 38, 22),
-                success: Color::from_rgb_hex(0x16A34A),
-                warning_bg: Color::from_rgba8(245, 158, 11, 28),
-                warning_text: Color::from_rgb_hex(0x92400E),
-                log_bg: Color::from_rgb_hex(0x171A21),
-            }
+        let palette = theme.palette();
+        let accent = palette.accent;
+        Self {
+            dark,
+            card_bg: palette.surface_bg.with_alpha(if dark { 0.55 } else { 0.92 }),
+            card_hover: if dark {
+                palette.alt_surface_bg
+            } else {
+                palette.surface_bg
+            },
+            card_border: palette.shell_border,
+            pill_bg: palette.control_bg,
+            text: palette.text_primary,
+            text_sec: palette.text_secondary,
+            text_muted: palette.text_muted,
+            accent,
+            accent_soft: accent.with_alpha(if dark { 0.19 } else { 0.12 }),
+            nav_selected: accent.with_alpha(if dark { 0.25 } else { 0.15 }),
+            danger: palette.destructive,
+            danger_bg: palette.destructive.with_alpha(if dark { 0.16 } else { 0.10 }),
+            success: palette.success,
+            warning_bg: palette.warning.with_alpha(0.16),
+            warning_text: palette.warning,
+            log_bg: Color::from_rgb_hex(0x16181F),
         }
     }
 }

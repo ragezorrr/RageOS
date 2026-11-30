@@ -126,7 +126,7 @@ pub fn render_switcher_buffer(
             canvas.fill_continuous_rect(lx, ly, card.w, card.h, 14.0, accent.with_alpha(0.26));
             canvas.stroke_continuous_rect(lx, ly, card.w, card.h, 14.0, 1.5, accent.with_alpha(0.92));
         } else if is_hov {
-            canvas.fill_continuous_rect(lx, ly, card.w, card.h, 14.0, palette.alt_surface_bg);
+            canvas.fill_continuous_rect(lx, ly, card.w, card.h, 14.0, palette.control_hover);
         }
 
         let icon_sz = 54.0;
@@ -153,7 +153,7 @@ pub fn render_switcher_buffer(
             lx + (card.w - lw) * 0.5,
             iy + icon_sz + 18.0,
             11.5,
-            if entry.minimized { palette.placeholder_text } else { palette.text_primary },
+            if entry.minimized { palette.text_muted } else { palette.text_primary },
         );
     }
 
@@ -362,11 +362,11 @@ pub fn render_overview_buffer(
 
             // Close button
             let close_bg = if hov_close {
-                rage_theme::Color::from_rgb_hex(0xFF453A)
+                palette.destructive
             } else if hov_card {
-                palette.control_border
+                palette.control_hover
             } else {
-                palette.alt_surface_bg
+                palette.control_bg
             };
             canvas.fill_circle(
                 close_r.x + close_r.w * 0.5,
@@ -403,7 +403,7 @@ pub fn render_overview_buffer(
                 card_r.x + (card_r.w - sw) * 0.5,
                 card_r.y + card_r.h - 16.0,
                 12.0,
-                if item.minimized { palette.placeholder_text } else { palette.text_secondary },
+                if item.minimized { palette.text_muted } else { palette.text_secondary },
             );
         }
     }
@@ -487,7 +487,7 @@ pub fn render_clipboard_buffer(
         cr.w,
         cr.h,
         8.0,
-        if clear_hov { palette.control_border } else { palette.alt_surface_bg },
+        if clear_hov { palette.control_hover } else { palette.control_bg },
     );
     let cw = fonts.measure_width("Clear", 12.0);
     canvas.draw_text(
@@ -508,7 +508,7 @@ pub fn render_clipboard_buffer(
             ((w as f32 - ew) * 0.5).max(16.0),
             98.0,
             13.0,
-            palette.placeholder_text,
+            palette.text_muted,
         );
     } else {
         for (idx, row_r) in layout.item_rects.iter().enumerate() {
@@ -522,9 +522,9 @@ pub fn render_clipboard_buffer(
             let bg = if is_sel {
                 accent.with_alpha(0.20)
             } else if is_hov {
-                palette.control_border
+                palette.control_hover
             } else {
-                palette.alt_surface_bg
+                palette.control_bg
             };
             canvas.fill_continuous_rect(lx, ly, row_r.w, row_r.h, 10.0, bg);
             if is_sel {
@@ -541,7 +541,7 @@ pub fn render_clipboard_buffer(
                 lx + row_r.w - bw - 10.0,
                 ly + 24.0,
                 11.0,
-                palette.placeholder_text,
+                palette.text_muted,
             );
         }
     }
@@ -609,7 +609,7 @@ pub fn render_not_responding_buffer(
         wr.w,
         wr.h,
         10.0,
-        if hovered_btn == Some(1) { palette.control_border } else { palette.alt_surface_bg },
+        if hovered_btn == Some(1) { palette.control_hover } else { palette.control_bg },
     );
     let wlbl = fonts.measure_width_bold("Wait", 13.0);
     canvas.draw_text_bold(
@@ -623,9 +623,9 @@ pub fn render_not_responding_buffer(
 
     let fr = layout.force_quit_btn;
     let red = if hovered_btn == Some(2) {
-        rage_theme::Color::from_rgb_hex(0xFF5A50)
+        palette.destructive.with_alpha(0.88)
     } else {
-        rage_theme::Color::from_rgb_hex(0xFF3B30)
+        palette.destructive
     };
     canvas.fill_continuous_rect(fr.x - r.x, fr.y - r.y, fr.w, fr.h, 10.0, red);
     let flbl = fonts.measure_width_bold("Force Quit", 13.0);

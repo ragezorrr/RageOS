@@ -313,32 +313,16 @@ impl RageApp for CalcApp {
             let hovered = dist <= rad;
 
             let (fill, rim, fg) = match kind {
-                KeyKind::Digit => {
-                    let base = if dark {
-                        Color::from_rgb_hex(0x5A5A5A)
-                    } else {
-                        Color::from_rgb_hex(0xF7F7F7)
-                    };
-                    let rim = if dark {
-                        Color::from_rgb_hex(0x7A7A7A)
-                    } else {
-                        Color::from_rgb_hex(0xFFFFFF)
-                    };
-                    (base, rim, palette.text_primary)
-                }
-                KeyKind::Operator => {
-                    let base = if dark {
-                        Color::from_rgb_hex(0x2B2B2E)
-                    } else {
-                        Color::from_rgb_hex(0xEBEBEB)
-                    };
-                    let rim = if dark {
-                        Color::from_rgb_hex(0x3E3E42)
-                    } else {
-                        Color::from_rgb_hex(0xF5F5F5)
-                    };
-                    (base, rim, palette.text_primary)
-                }
+                KeyKind::Digit => (
+                    palette.surface_bg,
+                    palette.control_border,
+                    palette.text_primary,
+                ),
+                KeyKind::Operator => (
+                    if dark { palette.alt_surface_bg } else { palette.control_bg },
+                    palette.control_border,
+                    palette.text_primary,
+                ),
                 KeyKind::Accent => (
                     palette.accent,
                     palette.accent.with_alpha(0.6),
