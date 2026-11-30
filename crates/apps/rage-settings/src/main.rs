@@ -245,6 +245,8 @@ struct SettingsApp {
     update_status: String,
     update_installing: bool,
     update_reboot_required: bool,
+    updates_remote_checked: bool,
+    updates_checking: bool,
 
     wifi_on: bool,
     bt_on: bool,
@@ -332,26 +334,6 @@ impl Default for SettingsApp {
         let battery_pct = if sys_pct > 0 { sys_pct as f64 } else { 100.0 };
         let username = current_username();
         let local_users = list_local_users();
-        let (bg_tx, bg_rx) = mpsc::channel();
-        let init_tx = bg_tx.clone();
-        std::thread::spawn(move || {
-            let (vol, muted) = rage_sys::audio::get_sink_volume()
-                .map(|a| (a.volume, a.muted))
-                .unwrap_or((0.65, false));
-            let _ = init_tx.send(BgUpdate::Volume(vol, muted));
-            let _ = init_tx.send(BgUpdate::Avatar(load_user_avatar()));
-            let (wifi_on, bt_on, upower_pct) = probe_system_states();
-            let _ = init_tx.send(BgUpdate::SystemProbe(wifi_on, bt_on, upower_pct));
-            let _ = init_tx.send(BgUpdate::Wifi(scan_wifi_networks()));
-            let _ = init_tx.send(BgUpdate::Bluetooth(scan_bt_devices()));
-            let _ = init_tx.send(BgUpdate::Net(scan_net_interfaces()));
-            let _ = init_tx.send(BgUpdate::Audio(scan_audio_sinks()));
-            let _ = init_tx.send(BgUpdate::Updates {
-                items: Ok(check_local_updates()),
-                from_manual_check: false,
-            });
-        });
-
         let args: Vec<String> = std::env::args().collect();
         let open_updates = args.iter().any(|a| a == "--software-update");
         let requested_tab = args
@@ -371,6 +353,31 @@ impl Default for SettingsApp {
         } else {
             (appearance_tab, None)
         };
+
+        let (bg_tx, bg_rx) = mpsc::channel();
+        let init_tx = bg_tx.clone();
+        std::thread::spawn(move || {
+            let (vol, muted) = rage_sys::audio::get_sink_volume()
+                .map(|a| (a.volume, a.muted))
+                .unwrap_or((0.65, false));
+            let _ = init_tx.send(BgUpdate::Volume(vol, muted));
+            let _ = init_tx.send(BgUpdate::Avatar(load_user_avatar()));
+            let (wifi_on, bt_on, upower_pct) = probe_system_states();
+            let _ = init_tx.send(BgUpdate::SystemProbe(wifi_on, bt_on, upower_pct));
+            let _ = init_tx.send(BgUpdate::Wifi(scan_wifi_networks()));
+            let _ = init_tx.send(BgUpdate::Bluetooth(scan_bt_devices()));
+            let _ = init_tx.send(BgUpdate::Net(scan_net_interfaces()));
+            let _ = init_tx.send(BgUpdate::Audio(scan_audio_sinks()));
+            let items = if open_updates {
+                check_system_updates()
+            } else {
+                Ok(check_local_updates())
+            };
+            let _ = init_tx.send(BgUpdate::Updates {
+                items,
+                from_manual_check: open_updates,
+            });
+        });
 
         Self {
             theme: RageTheme::default(),
@@ -405,6 +412,8 @@ impl Default for SettingsApp {
             update_status: "Checking system packages...".into(),
             update_installing: false,
             update_reboot_required: false,
+            updates_remote_checked: open_updates,
+            updates_checking: open_updates,
             wifi_on: true,
             bt_on: true,
             bt_discoverable: false,
@@ -692,6 +701,23 @@ impl SettingsApp {
         self.history_pos = self.history.len() - 1;
     }
 
+    fn trigger_remote_update_check(&mut self, manual: bool) {
+        if self.updates_checking {
+            return;
+        }
+        self.updates_checking = true;
+        self.updates_remote_checked = true;
+        self.update_status = "Checking for updates...".into();
+        self.bg_pending += 1;
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(BgUpdate::Updates {
+                items: check_system_updates(),
+                from_manual_check: manual,
+            });
+        });
+    }
+
     fn open_subpage(&mut self, sub: SubPage) {
         if self.subpage == Some(sub) {
             return;
@@ -706,6 +732,9 @@ impl SettingsApp {
         }
         self.history.push((self.tab, Some(sub)));
         self.history_pos = self.history.len() - 1;
+        if sub == SubPage::SoftwareUpdate && !self.updates_remote_checked {
+            self.trigger_remote_update_check(false);
+        }
     }
 
     fn sync_sidebar_scroll(&mut self, height: f32) {
@@ -905,6 +934,7 @@ impl SettingsApp {
                     items: Ok(list),
                     from_manual_check: _,
                 } => {
+                    self.updates_checking = false;
                     self.update_status = if list.is_empty() {
                         "RageOS is up to date".into()
                     } else {
@@ -914,14 +944,13 @@ impl SettingsApp {
                 }
                 BgUpdate::Updates {
                     items: Err(e),
-                    from_manual_check: true,
+                    from_manual_check,
                 } => {
-                    self.update_status = e;
+                    self.updates_checking = false;
+                    if from_manual_check || self.subpage == Some(SubPage::SoftwareUpdate) {
+                        self.update_status = e;
+                    }
                 }
-                BgUpdate::Updates {
-                    items: Err(_),
-                    from_manual_check: false,
-                } => {}
                 BgUpdate::InstallResult {
                     res,
                     reboot_recommended,
@@ -2637,19 +2666,12 @@ impl RageApp for SettingsApp {
             ("font_size", ActionValue::Float(v)) => self.font_size_slider = v,
             ("cursor_size", ActionValue::Index(i)) => self.cursor_size_idx = i,
             ("upd_check", ActionValue::Trigger) => {
-                self.update_status = "Checking for updates...".into();
-                self.bg_pending += 1;
-                let tx = self.bg_tx.clone();
-                std::thread::spawn(move || {
-                    let _ = tx.send(BgUpdate::Updates {
-                        items: check_system_updates(),
-                        from_manual_check: true,
-                    });
-                });
+                self.trigger_remote_update_check(true);
             }
             ("upd_install", ActionValue::Trigger) => {
                 if !self.update_installing {
                     self.update_installing = true;
+                    self.bg_pending += 1;
                     self.update_status = "Installing updates via Polkit...".into();
                     let reboot_recommended = requires_reboot(&self.pending_updates);
                     let tx = self.bg_tx.clone();
@@ -2989,6 +3011,8 @@ mod tests {
             update_status: "RageOS is up to date".into(),
             update_installing: false,
             update_reboot_required: false,
+            updates_remote_checked: false,
+            updates_checking: false,
             wifi_on: true,
             bt_on: true,
             bt_discoverable: false,

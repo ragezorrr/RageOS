@@ -186,11 +186,11 @@ jobs:
           Server = https://github.com/${{ github.repository }}/releases/download/repo-\$arch
           \`\`\`"
 
-          UPLOAD_FILES=()
+          PKG_FILES=()
           for f in "${BUILT_PKGS[@]}"; do
-            UPLOAD_FILES+=("$REPO_DIR/$f")
+            PKG_FILES+=("$REPO_DIR/$f")
           done
-          UPLOAD_FILES+=(
+          DB_FILES=(
             "$REPO_DIR/rageos.db"
             "$REPO_DIR/rageos.db.tar.zst"
             "$REPO_DIR/rageos.files"
@@ -199,6 +199,11 @@ jobs:
 
           if gh release view repo-x86_64 >/dev/null 2>&1; then
             EXISTING_ASSETS="$(gh release view repo-x86_64 --json assets --jq '.assets[].name')"
+            # Upload new packages first, then the updated index, then prune superseded files
+            # so concurrent `pacman -Syu` clients never hit 404 between index and package uploads.
+            gh release upload repo-x86_64 "${PKG_FILES[@]}" --clobber
+            gh release upload repo-x86_64 "${DB_FILES[@]}" --clobber
+            gh release edit repo-x86_64 --title "RageOS Arch Repository (x86_64)" --notes "$NOTES"
             if [[ "$USE_INCREMENTAL" == "true" ]]; then
               for new_file in "${BUILT_PKGS[@]}"; do
                 pkg_name="$(sed -E 's/^(.+)-[^-]+-[^-]+-(x86_64|any)\.pkg\.tar\.zst$/\1/' <<< "$new_file")"
@@ -209,14 +214,15 @@ jobs:
                 done
               done
             else
+              NEW_ASSET_SET=" ${BUILT_PKGS[*]} rageos.db rageos.db.tar.zst rageos.files rageos.files.tar.zst "
               for asset in $EXISTING_ASSETS; do
-                gh release delete-asset repo-x86_64 "$asset" --yes || true
+                if [[ "$NEW_ASSET_SET" != *" ${asset} "* ]]; then
+                  gh release delete-asset repo-x86_64 "$asset" --yes || true
+                fi
               done
             fi
-            gh release edit repo-x86_64 --title "RageOS Arch Repository (x86_64)" --notes "$NOTES"
-            gh release upload repo-x86_64 "${UPLOAD_FILES[@]}" --clobber
           else
-            gh release create repo-x86_64 "${UPLOAD_FILES[@]}" \
+            gh release create repo-x86_64 "${PKG_FILES[@]}" "${DB_FILES[@]}" \
               --title "RageOS Arch Repository (x86_64)" \
               --notes "$NOTES" \
               --latest=false

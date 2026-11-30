@@ -1,6 +1,37 @@
 //! Arch Linux package update checker and installer (`checkupdates` / `pacman -Qu` + `pkexec pacman -Syu`).
 
-use std::process::Command;
+use std::{
+    fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::atomic::{AtomicU64, Ordering},
+};
+
+static CHECKUP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+struct TempCheckupDir {
+    path: PathBuf,
+}
+
+impl TempCheckupDir {
+    fn new() -> Result<Self, std::io::Error> {
+        let seq = CHECKUP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("rageos-checkup-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempCheckupDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingPackageUpdate {
@@ -38,16 +69,35 @@ pub fn check_local_updates() -> Vec<PendingPackageUpdate> {
     }
 }
 
-/// Checks for available Arch Linux system updates using `checkupdates` (preferred, read-only)
-/// or falls back to `pacman -Qu`.
+/// Checks for available Arch Linux system updates using `checkupdates` (with an isolated per-call
+/// `CHECKUPDATES_DB` so concurrent callers cannot race), falling back to `pacman -Qu` only if
+/// `checkupdates` is not installed.
 pub fn check_system_updates() -> Result<Vec<PendingPackageUpdate>, String> {
-    if let Ok(out) = Command::new("checkupdates").output() {
-        // `checkupdates` exits 0 when updates exist, 2 when already up-to-date.
-        let code = out.status.code().unwrap_or(1);
-        if code == 0 || code == 2 {
-            return Ok(parse_pacman_updates(&String::from_utf8_lossy(&out.stdout)));
-        }
+    let temp_db = TempCheckupDir::new().ok();
+    let mut cmd = Command::new("checkupdates");
+    if let Some(ref guard) = temp_db {
+        cmd.env("CHECKUPDATES_DB", guard.path());
     }
+    match cmd.output() {
+        Ok(out) => {
+            // `checkupdates` exits 0 when updates exist, 2 when already up-to-date.
+            let code = out.status.code().unwrap_or(1);
+            if code == 0 || code == 2 {
+                return Ok(parse_pacman_updates(&String::from_utf8_lossy(&out.stdout)));
+            }
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let detail = if !stderr.is_empty() { stderr } else { stdout };
+            return Err(if detail.is_empty() {
+                format!("checkupdates failed (exit {code})")
+            } else {
+                detail
+            });
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("Failed to execute checkupdates: {e}")),
+    }
+
     match Command::new("pacman").arg("-Qu").output() {
         Ok(out) => {
             let code = out.status.code().unwrap_or(1);
@@ -132,5 +182,20 @@ wayland 1.23.0-1 -> 1.23.1-1
         let sample = "firefox 130.0-1 -> 131.0-1\nhtop 3.3.0-1 -> 3.3.0-2\n";
         let parsed = parse_pacman_updates(sample);
         assert!(!requires_reboot(&parsed));
+    }
+
+    #[test]
+    fn temp_checkup_dir_allocates_unique_paths_and_cleans_up_on_drop() {
+        let d1 = TempCheckupDir::new().expect("create first temp checkup dir");
+        let d2 = TempCheckupDir::new().expect("create second temp checkup dir");
+        assert_ne!(d1.path(), d2.path());
+        assert!(d1.path().is_dir());
+        assert!(d2.path().is_dir());
+        let p1 = d1.path().to_path_buf();
+        let p2 = d2.path().to_path_buf();
+        drop(d1);
+        drop(d2);
+        assert!(!p1.exists());
+        assert!(!p2.exists());
     }
 }
