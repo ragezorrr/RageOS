@@ -92,17 +92,55 @@ impl CompositorHandler for RageState {
         on_commit_buffer_handler::<Self>(surface);
         self.popups.commit(surface);
         self.surface_committed = true;
-        if !self.has_fullscreen_window() {
-            self.shell.mark_backdrop_dirty();
+
+        if matches!(&self.cursor_status, CursorImageStatus::Surface(cs) if cs == surface) {
+            self.cursor_dirty = true;
+            return;
         }
-        let found = self
+
+        let panels_hidden = self.has_fullscreen_window();
+        let direct_window = self
             .space
             .elements()
             .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == surface))
             .cloned();
-        if let Some(window) = found {
+        let owning_window = direct_window.clone().or_else(|| {
+            let mut root = surface.clone();
+            while let Some(parent) = smithay::wayland::compositor::get_parent(&root) {
+                root = parent;
+            }
+            if root != *surface {
+                self.space
+                    .elements()
+                    .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &root))
+                    .cloned()
+            } else {
+                None
+            }
+        });
+
+        if let Some(window) = owning_window {
             window.on_commit();
-            self.sync_shell_windows();
+            if direct_window.is_some() {
+                self.sync_shell_window_on_commit(&window);
+            }
+            if !panels_hidden {
+                if self
+                    .space
+                    .element_geometry(&window)
+                    .is_some_and(|g| self.shell.rect_overlaps_frosted_panels(g, false))
+                {
+                    self.shell.mark_backdrop_content_dirty();
+                } else {
+                    self.shell.mark_backdrop_stale();
+                }
+            }
+        } else if !panels_hidden {
+            if self.popups.find_popup(surface).is_some() {
+                self.shell.mark_backdrop_content_dirty();
+            } else {
+                self.shell.mark_backdrop_stale();
+            }
         }
     }
 }
@@ -600,8 +638,10 @@ impl SeatHandler for RageState {
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
-        self.cursor_status = image;
-        self.cursor_dirty = true;
+        if self.cursor_status != image {
+            self.cursor_status = image;
+            self.cursor_dirty = true;
+        }
     }
 }
 
@@ -739,20 +779,29 @@ impl RageState {
     /// Sets activation state uniformly for both Wayland and XWayland windows,
     /// raising `window` and directing keyboard focus to its underlying surface.
     pub fn activate_window(&mut self, window: &Window, serial: Serial) {
-        self.space.raise_element(window, true);
+        let already_top = self.space.elements().last() == Some(window);
+        if !already_top {
+            self.space.raise_element(window, true);
+        }
+        let mut activation_changed = false;
         for w in self.space.elements() {
             let active = w == window;
-            w.set_activated(active);
-            if let Some(tl) = w.toplevel() {
-                tl.send_configure();
+            if w.set_activated(active) {
+                activation_changed = true;
+                if let Some(tl) = w.toplevel() {
+                    tl.send_configure();
+                }
             }
         }
         if let Some(surface) = window.wl_surface().map(|s| s.into_owned()) {
             if let Some(kbd) = self.seat.get_keyboard() {
-                kbd.set_focus(self, Some(surface), serial);
+                if kbd.current_focus().as_ref() != Some(&surface) {
+                    kbd.set_focus(self, Some(surface), serial);
+                    activation_changed = true;
+                }
             }
         }
-        if !self.has_fullscreen_window() {
+        if (!already_top || activation_changed) && !self.has_fullscreen_window() {
             self.shell.mark_backdrop_dirty();
         }
     }
@@ -769,6 +818,22 @@ impl RageState {
         }
     }
 
+    fn sync_shell_window_on_commit(&mut self, window: &Window) {
+        let (title, app_id) = window_title_and_app_id(window);
+        if self.focused_window().as_ref() == Some(window) {
+            let raw = title.as_deref().unwrap_or("RageOS");
+            if self.shell.model.focused_app_id != app_id {
+                self.sync_shell_windows();
+            } else if !self.shell.matches_focused_info(raw, app_id.as_deref()) {
+                let _ = self.shell.set_focused_app_info(raw, app_id.as_deref());
+            }
+        } else if let Some(id) = app_id {
+            if !self.shell.has_running_app_id(&id) {
+                self.sync_shell_windows();
+            }
+        }
+    }
+
     /// Synchronizes TopBar app title and Dock running indicators with mapped windows.
     pub fn sync_shell_windows(&mut self) {
         let mut running_ids = Vec::new();
@@ -782,11 +847,11 @@ impl RageState {
             .focused_window()
             .map(|w| window_title_and_app_id(&w))
             .unwrap_or((None, None));
-        let top_changed = self
+        let _ = self
             .shell
             .set_focused_app_info(top_title.as_deref().unwrap_or("RageOS"), top_app_id.as_deref());
         let dock_changed = self.shell.sync_dock_running_apps(&self.theme, &running_ids);
-        if (top_changed || dock_changed) && !self.has_fullscreen_window() {
+        if dock_changed && !self.has_fullscreen_window() {
             self.shell.mark_backdrop_dirty();
         }
     }

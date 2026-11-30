@@ -2,6 +2,7 @@ use std::time::{Duration, Instant};
 
 use smithay::{
     backend::{
+        egl::EGLDevice,
         input::{
             AbsolutePositionEvent, Event, InputEvent, KeyboardKeyEvent, PointerButtonEvent,
         },
@@ -20,6 +21,7 @@ use smithay::{
     reexports::wayland_server::{Display, ListeningSocket},
     render_elements,
     utils::{Buffer as BufferCoord, Rectangle, Size, Transform, SERIAL_COUNTER},
+    wayland::dmabuf::DmabufFeedbackBuilder,
 };
 use tracing::info;
 
@@ -47,9 +49,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         use smithay::backend::renderer::ImportDma;
         let (renderer, _) = backend.bind()?;
         let dmabuf_formats = renderer.dmabuf_formats();
-        state
-            .dmabuf_state
-            .create_global::<RageState>(&dh, dmabuf_formats);
+        let feedback = EGLDevice::device_for_display(renderer.egl_context().display())
+            .ok()
+            .and_then(|d| d.try_get_render_node().ok().flatten())
+            .and_then(|node| DmabufFeedbackBuilder::new(node.dev_id(), dmabuf_formats.clone()).build().ok());
+        if let Some(fb) = feedback {
+            state
+                .dmabuf_state
+                .create_global_with_default_feedback::<RageState>(&dh, &fb);
+        } else {
+            state
+                .dmabuf_state
+                .create_global::<RageState>(&dh, dmabuf_formats);
+        }
         let shaders = ShellShaders::compile(renderer)?;
         state.shell.init_shaders(shaders, &state.theme);
     }
@@ -109,6 +121,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let start_time = Instant::now();
     let mut last_frame = Instant::now() - Duration::from_secs(1);
     let mut force_render = true;
+    let mut last_pointer_location = state.pointer_location;
 
     loop {
         state.poll_theme_sync();
@@ -241,7 +254,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             force_render = true;
         }
 
-        if pointer.is_grabbed() && had_event {
+        if pointer.is_grabbed() && state.pointer_location != last_pointer_location {
             state.shell.mark_backdrop_dirty();
         }
 
@@ -249,15 +262,21 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(xw) = &mut xwayland {
             xw.dispatch(&mut state);
         }
+        // Deliver pending keyboard/pointer events immediately before compositor frame pacing or rendering.
+        display.flush_clients()?;
         state.space.refresh();
         state.popups.cleanup();
 
+        let pointer_moved = state.pointer_location != last_pointer_location;
+        let cursor_dirty = state.take_cursor_dirty();
         let needs_render = force_render
-            || had_event
             || animated
             || state.surface_committed
             || state.shell.needs_redraw()
-            || state.has_pending_screenshot();
+            || pointer_moved
+            || cursor_dirty
+            || state.has_pending_screenshot()
+            || (had_event && pointer.is_grabbed());
 
         if needs_render {
             let since = last_frame.elapsed();
@@ -432,12 +451,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let elapsed_ms = start_time.elapsed().as_millis() as u32;
             state.send_frame_callbacks(&output, elapsed_ms);
             state.surface_committed = false;
+            last_pointer_location = state.pointer_location;
             display.flush_clients()?;
             backend.submit(None)?;
             last_frame = Instant::now();
             force_render = false;
         } else {
-            display.flush_clients()?;
+            let _ = display.flush_clients();
             std::thread::sleep(Duration::from_millis(8));
         }
     }

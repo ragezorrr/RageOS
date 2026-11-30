@@ -204,8 +204,15 @@ impl XwmHandler for RageState {
         _above: Option<X11Window>,
     ) {
         if let Some(win) = self.find_x11_window(&window) {
+            let moved = self.space.element_location(&win) != Some(geometry.loc);
             self.space.map_element(win, geometry.loc, false);
-            self.shell.mark_backdrop_dirty();
+            if moved && !self.has_fullscreen_window() {
+                if self.shell.rect_overlaps_frosted_panels(geometry, false) {
+                    self.shell.mark_backdrop_dirty();
+                } else {
+                    self.shell.mark_backdrop_stale();
+                }
+            }
         }
     }
 

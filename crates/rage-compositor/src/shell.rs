@@ -34,7 +34,7 @@ use smithay::{
                 surface::WaylandSurfaceRenderElement,
                 Id, Kind,
             },
-            gles::{element::PixelShaderElement, GlesRenderer, Uniform},
+            gles::{element::PixelShaderElement, GlesPixelProgram, GlesRenderer, Uniform},
             utils::CommitCounter,
         },
     },
@@ -43,6 +43,7 @@ use smithay::{
         keyboard::{keysyms, Keysym},
         pointer::CursorImageStatus,
     },
+    reexports::wayland_server::Resource,
     render_elements,
     utils::{Logical, Physical, Point, Rectangle, Size, Transform},
 };
@@ -586,6 +587,86 @@ enum BackdropTier {
     Deep,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ShadowStyleKey([u32; 4]);
+
+impl ShadowStyleKey {
+    fn new(radius: f32, spread: f32, opacity: f32, contact: f32) -> Self {
+        Self([
+            radius.to_bits(),
+            spread.to_bits(),
+            opacity.to_bits(),
+            contact.to_bits(),
+        ])
+    }
+}
+
+struct CachedShadowElem {
+    elem: PixelShaderElement,
+    style: ShadowStyleKey,
+}
+
+fn sync_cached_shadow(
+    slot: &mut Option<CachedShadowElem>,
+    shader: &GlesPixelProgram,
+    area: Rectangle<i32, Logical>,
+    radius: f32,
+    spread: f32,
+    opacity: f32,
+    contact: f32,
+) -> PixelShaderElement {
+    let key = ShadowStyleKey::new(radius, spread, opacity, contact);
+    let build_uniforms = || {
+        vec![
+            Uniform::new("u_radius", radius),
+            Uniform::new("u_spread", spread),
+            Uniform::new("u_opacity", opacity),
+            Uniform::new("u_contact", contact),
+        ]
+    };
+    match slot {
+        Some(cached) => {
+            cached.elem.resize(area, None);
+            if cached.style != key {
+                cached.elem.update_uniforms(build_uniforms());
+                cached.style = key;
+            }
+            cached.elem.clone()
+        }
+        None => {
+            let elem = PixelShaderElement::new(
+                shader.clone(),
+                area,
+                None,
+                1.0,
+                build_uniforms(),
+                Kind::Unspecified,
+            );
+            *slot = Some(CachedShadowElem {
+                elem: elem.clone(),
+                style: key,
+            });
+            elem
+        }
+    }
+}
+
+fn shadow_window_key(win: &smithay::desktop::Window) -> Option<u64> {
+    if let Some(tl) = win.toplevel() {
+        Some(tl.wl_surface().id().protocol_id() as u64)
+    } else {
+        win.x11_surface()
+            .map(|x| (1_u64 << 32) | (x.window_id() as u64))
+    }
+}
+
+fn rects_overlap(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> bool {
+    a.loc.x < b.loc.x + b.size.w
+        && a.loc.x + a.size.w > b.loc.x
+        && a.loc.y < b.loc.y + b.size.h
+        && a.loc.y + a.size.h > b.loc.y
+}
+
 /// Compositor-integrated desktop shell state.
 pub struct ShellState {
     pub overlay: ActiveOverlay,
@@ -639,6 +720,13 @@ pub struct ShellState {
     nc_shadow_elem: Option<PixelShaderElement>,
     polkit_shadow_elem: Option<PixelShaderElement>,
     popup_shadow_elem: Option<PixelShaderElement>,
+    window_shadows: HashMap<u64, CachedShadowElem>,
+    osd_shadow_elem: Option<CachedShadowElem>,
+    toast_shadow_elems: Vec<Option<CachedShadowElem>>,
+    switcher_shadow_elem: Option<CachedShadowElem>,
+    clipboard_shadow_elem: Option<CachedShadowElem>,
+    not_resp_shadow_elem: Option<CachedShadowElem>,
+    folder_shadow_elem: Option<CachedShadowElem>,
     topbar_elem: Option<PixelShaderElement>,
     dock_elem: Option<PixelShaderElement>,
     control_center_elem: Option<PixelShaderElement>,
@@ -682,6 +770,10 @@ pub struct ShellState {
     toasts_dirty: bool,
     osd_dirty: bool,
     backdrop_dirty: bool,
+    backdrop_content_dirty: bool,
+    backdrop_stale: bool,
+    backdrop_overlay_active: bool,
+    backdrop_dock_was_hidden: bool,
     last_launcher_hover: Option<usize>,
     last_lock_hover: u8,
     last_popup_hover: Option<usize>,
@@ -997,6 +1089,13 @@ impl ShellState {
             nc_shadow_elem: None,
             polkit_shadow_elem: None,
             popup_shadow_elem: None,
+            window_shadows: HashMap::new(),
+            osd_shadow_elem: None,
+            toast_shadow_elems: Vec::new(),
+            switcher_shadow_elem: None,
+            clipboard_shadow_elem: None,
+            not_resp_shadow_elem: None,
+            folder_shadow_elem: None,
             topbar_elem: None,
             dock_elem: None,
             control_center_elem: None,
@@ -1040,6 +1139,10 @@ impl ShellState {
             toasts_dirty: true,
             osd_dirty: false,
             backdrop_dirty: true,
+            backdrop_content_dirty: false,
+            backdrop_stale: false,
+            backdrop_overlay_active: false,
+            backdrop_dock_was_hidden: false,
             last_launcher_hover: None,
             last_lock_hover: 0,
             last_popup_hover: None,
@@ -1439,6 +1542,14 @@ impl ShellState {
         std::mem::take(&mut self.screenshot_cancelled)
     }
 
+    pub fn matches_focused_info(&self, name: &str, app_id: Option<&str>) -> bool {
+        self.last_focused_raw_title == name && self.model.focused_app_id.as_deref() == app_id
+    }
+
+    pub fn has_running_app_id(&self, app_id: &str) -> bool {
+        self.last_running_app_ids.iter().any(|id| id == app_id)
+    }
+
     pub fn set_focused_app_info(&mut self, name: &str, app_id: Option<&str>) -> bool {
         self.last_focused_raw_title = name.to_string();
         let clean = resolve_focused_app_name(name, app_id, &self.apps);
@@ -1796,7 +1907,7 @@ impl ShellState {
                 apps_changed = true;
             }
         }
-        if now.duration_since(self.last_apps_check) >= Duration::from_secs(2) {
+        if now.duration_since(self.last_apps_check) >= Duration::from_secs(15) {
             self.last_apps_check = now;
             self.trigger_apps_refresh_async(false);
         }
@@ -1983,8 +2094,143 @@ impl ShellState {
         }
     }
 
+    fn toast_rect(&self, idx: usize) -> Rect {
+        let toast_x = (self.output_size.w as f32 - 344.0).max(12.0);
+        let toast_y0 = self.layout.topbar.size.h as f32 + 10.0;
+        Rect::new(toast_x, toast_y0 + idx as f32 * 84.0, 330.0, 76.0)
+    }
+
+    fn osd_rect(&self) -> Rect {
+        let ow = 224.0;
+        let oh = 54.0;
+        let ox = ((self.output_size.w as f32 - ow) * 0.5).max(12.0);
+        let oy = (self.layout.dock.loc.y as f32 - oh - 46.0)
+            .max(self.layout.topbar.size.h as f32 + 16.0);
+        Rect::new(ox, oy, ow, oh)
+    }
+
+    fn dock_is_hidden(&self) -> bool {
+        self.dock_auto_hide && self.dock_hide_offset >= (self.layout.dock.size.h as f32 + 18.0)
+    }
+
+    fn backdrop_has_extra_frosted(&self) -> bool {
+        self.overlay != ActiveOverlay::None
+            || self.open_menu.is_some()
+            || !self.toasts.is_empty()
+            || self.osd.is_some()
+            || self.snap_preview.is_some()
+    }
+
+    fn backdrop_promotion_needed(&self) -> bool {
+        let dock_revealed = self.backdrop_dock_was_hidden && !self.dock_is_hidden();
+        let overlay_entered = !self.backdrop_overlay_active && self.backdrop_has_extra_frosted();
+        dock_revealed || overlay_entered
+    }
+
     pub fn mark_backdrop_dirty(&mut self) {
         self.backdrop_dirty = true;
+        self.backdrop_content_dirty = false;
+        self.backdrop_stale = false;
+    }
+
+    pub fn mark_backdrop_content_dirty(&mut self) {
+        if !self.backdrop_dirty {
+            self.backdrop_content_dirty = true;
+        }
+    }
+
+    pub fn mark_backdrop_stale(&mut self) {
+        self.backdrop_stale = true;
+    }
+
+    /// Returns true if `rect` intersects any currently visible frosted-glass panel or active overlay.
+    pub fn rect_overlaps_frosted_panels(
+        &self,
+        rect: Rectangle<i32, Logical>,
+        panels_hidden: bool,
+    ) -> bool {
+        if panels_hidden {
+            return false;
+        }
+        match self.overlay {
+            ActiveOverlay::Launcher
+            | ActiveOverlay::Overview
+            | ActiveOverlay::LockScreen
+            | ActiveOverlay::WindowSwitcher
+            | ActiveOverlay::ClipboardHistory
+            | ActiveOverlay::NotResponding
+            | ActiveOverlay::ScreenshotSelect => return true,
+            ActiveOverlay::ControlCenter => {
+                if rects_overlap(rect, self.layout.control_center) {
+                    return true;
+                }
+            }
+            ActiveOverlay::NotificationCenter => {
+                if rects_overlap(rect, self.layout.notification_center) {
+                    return true;
+                }
+            }
+            ActiveOverlay::PolkitAuth => {
+                if rects_overlap(rect, self.layout.polkit_dialog) {
+                    return true;
+                }
+            }
+            ActiveOverlay::None => {}
+        }
+        if (self.overlay != ActiveOverlay::None || self.topbar_scrim_buf.is_none())
+            && rects_overlap(rect, self.layout.topbar)
+        {
+            return true;
+        }
+        if !self.dock_is_hidden() {
+            let hide_y = self.dock_hide_offset.round() as i32;
+            let dock_rect = Rectangle::new(
+                (self.layout.dock.loc.x, self.layout.dock.loc.y + hide_y).into(),
+                self.layout.dock.size,
+            );
+            if rects_overlap(rect, dock_rect) {
+                return true;
+            }
+        }
+        if let Some(menu) = &self.open_menu {
+            let mr = Rectangle::new(
+                (menu.rect.x.floor() as i32, menu.rect.y.floor() as i32).into(),
+                (menu.rect.w.ceil() as i32, menu.rect.h.ceil() as i32).into(),
+            );
+            if rects_overlap(rect, mr) {
+                return true;
+            }
+        }
+        if self.osd.is_some() {
+            let or = self.osd_rect();
+            let osd_i = Rectangle::new(
+                (or.x.floor() as i32, or.y.floor() as i32).into(),
+                (or.w.ceil() as i32, or.h.ceil() as i32).into(),
+            );
+            if rects_overlap(rect, osd_i) {
+                return true;
+            }
+        }
+        for idx in 0..self.toasts.len() {
+            let tr = self.toast_rect(idx);
+            let toast_i = Rectangle::new(
+                (tr.x.floor() as i32, tr.y.floor() as i32).into(),
+                (tr.w.ceil() as i32, tr.h.ceil() as i32).into(),
+            );
+            if rects_overlap(rect, toast_i) {
+                return true;
+            }
+        }
+        if let Some((_, sr)) = self.snap_preview {
+            let snap_i = Rectangle::new(
+                (sr.x.floor() as i32, sr.y.floor() as i32).into(),
+                (sr.w.ceil() as i32, sr.h.ceil() as i32).into(),
+            );
+            if rects_overlap(rect, snap_i) {
+                return true;
+            }
+        }
+        false
     }
 
     pub fn needs_redraw(&self) -> bool {
@@ -1996,6 +2242,9 @@ impl ShellState {
             || self.toasts_dirty
             || self.osd_dirty
             || self.backdrop_dirty
+            || (self.backdrop_content_dirty
+                && self.last_backdrop_update.elapsed() >= Duration::from_millis(80))
+            || (self.backdrop_stale && self.backdrop_promotion_needed())
     }
 
     pub fn set_keyboard_layout(&mut self, label: impl Into<String>) {
@@ -2865,9 +3114,9 @@ impl ShellState {
         self.blur_commit.increment();
     }
 
-    /// Runs the 2-pass offscreen Kawase Blur pipeline ONLY when backdrop content changed
-    /// (cached when idle, rate-limited to ~60Hz while dragging windows, and skipping medium/deep
-    /// quarter-res tiers when no overlay/popup/toast/OSD needs them).
+    /// Runs the offscreen Kawase Blur pipeline ONLY when visible frosted backdrops changed:
+    /// structural changes update at ~60Hz, overlapping surface-content commits throttle to ~12Hz,
+    /// and non-overlapping window commits are skipped cleanly until an overlay or panel covers them.
     pub fn prepare_backdrop(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -2878,12 +3127,24 @@ impl ShellState {
             || self.open_menu.is_some()
             || !self.toasts.is_empty()
             || self.osd.is_some();
+        let overlay_entered = !self.backdrop_overlay_active && self.backdrop_has_extra_frosted();
+        let dock_revealed = self.backdrop_dock_was_hidden && !self.dock_is_hidden();
+        let promoted = self.backdrop_stale && (overlay_entered || dock_revealed);
+        if promoted {
+            self.backdrop_dirty = true;
+        }
         let missing_tiers = need_medium_deep && !self.backdrop_tiers_valid;
-        if self.blur_tex.is_some()
-            && !missing_tiers
-            && (!self.backdrop_dirty
-                || self.last_backdrop_update.elapsed() < Duration::from_millis(16))
-        {
+        let elapsed = self.last_backdrop_update.elapsed();
+        let structural_due = self.backdrop_dirty
+            && (self.blur_tex.is_none()
+                || promoted
+                || missing_tiers
+                || elapsed >= Duration::from_millis(16));
+        let content_due = self.backdrop_content_dirty
+            && (self.blur_tex.is_none() || elapsed >= Duration::from_millis(80));
+        if self.blur_tex.is_some() && !missing_tiers && !structural_due && !content_due {
+            self.backdrop_overlay_active = self.backdrop_has_extra_frosted();
+            self.backdrop_dock_was_hidden = self.dock_is_hidden();
             return;
         }
         let wp = self.wallpaper_element(renderer);
@@ -2899,6 +3160,10 @@ impl ShellState {
             self.backdrop_tiers_valid = need_medium_deep || self.backdrop_tiers_valid;
             self.blur_commit.increment();
             self.backdrop_dirty = false;
+            self.backdrop_content_dirty = false;
+            self.backdrop_stale = false;
+            self.backdrop_overlay_active = self.backdrop_has_extra_frosted();
+            self.backdrop_dock_was_hidden = self.dock_is_hidden();
             self.last_backdrop_update = Instant::now();
         }
     }
@@ -2928,9 +3193,10 @@ impl ShellState {
         self.night_color_elem.clone().map(ShellRenderElement::Glass)
     }
 
-    /// Generates 3-lobe Gaussian-style GPU drop-shadow elements behind each mapped Wayland window.
+    /// Generates 3-lobe Gaussian-style GPU drop-shadow elements behind each mapped Wayland window,
+    /// preserving stable element IDs and commit counters for unchanged windows so partial damage works.
     pub fn window_shadow_elements(
-        &self,
+        &mut self,
         space: &smithay::desktop::Space<smithay::desktop::Window>,
         theme: &RageTheme,
     ) -> Vec<PixelShaderElement> {
@@ -2941,31 +3207,62 @@ impl ShellState {
         let radius = theme.geometry.window_radius;
         let count = space.elements().count();
         let mut out = Vec::with_capacity(count);
+        let mut active_keys = Vec::with_capacity(count);
         for (idx, win) in space.elements().rev().enumerate() {
             let Some(win_rect) = space.element_geometry(win) else {
                 continue;
             };
+            let Some(wkey) = shadow_window_key(win) else {
+                continue;
+            };
+            active_keys.push(wkey);
             let is_active = idx == 0;
             let (spread, pad, opacity, contact, offset_y) = if is_active {
                 (26.0_f32, 26_i32, if is_dark { 0.42 } else { 0.24 }, 0.85_f32, 6)
             } else {
                 (18.0_f32, 18_i32, if is_dark { 0.24 } else { 0.14 }, 0.40_f32, 3)
             };
-            let elem = PixelShaderElement::new(
-                shaders.drop_shadow.clone(),
-                expand_rect(win_rect, pad, offset_y),
-                None,
-                1.0,
+            let area = expand_rect(win_rect, pad, offset_y);
+            let style = ShadowStyleKey::new(radius, spread, opacity, contact);
+            let uniforms = || {
                 vec![
                     Uniform::new("u_radius", radius),
                     Uniform::new("u_spread", spread),
                     Uniform::new("u_opacity", opacity),
                     Uniform::new("u_contact", contact),
-                ],
-                Kind::Unspecified,
-            );
+                ]
+            };
+            let elem = match self.window_shadows.get_mut(&wkey) {
+                Some(cached) => {
+                    cached.elem.resize(area, None);
+                    if cached.style != style {
+                        cached.elem.update_uniforms(uniforms());
+                        cached.style = style;
+                    }
+                    cached.elem.clone()
+                }
+                None => {
+                    let elem = PixelShaderElement::new(
+                        shaders.drop_shadow.clone(),
+                        area,
+                        None,
+                        1.0,
+                        uniforms(),
+                        Kind::Unspecified,
+                    );
+                    self.window_shadows.insert(
+                        wkey,
+                        CachedShadowElem {
+                            elem: elem.clone(),
+                            style,
+                        },
+                    );
+                    elem
+                }
+            };
             out.push(elem);
         }
+        self.window_shadows.retain(|k, _| active_keys.contains(k));
         out
     }
 
@@ -3075,22 +3372,32 @@ impl ShellState {
         let was_in_top = self.ui.pointer_y >= 0.0 && self.ui.pointer_y <= top_h;
         let now_in_top = py >= 0.0 && py <= top_h;
 
-        let mag_layout = compute_dock_mag_layout(
-            &self.layout,
-            theme,
-            &self.dock_slots,
-            self.dock_mag_ramp,
-            self.dock_mag_focus_x,
-            &[],
-            self.dock_hide_offset,
-        );
-        let top_pad = if self.dock_mag_ramp > 0.05 { 28.0 } else { 14.0 };
-        let dock_band = Rect::new(
-            self.layout.dock.loc.x as f32 - mag_layout.left_expand - 16.0,
-            self.layout.dock.loc.y as f32 - top_pad,
-            self.layout.dock.size.w as f32 + mag_layout.left_expand + mag_layout.right_expand + 32.0,
-            self.layout.dock.size.h as f32 + top_pad + 16.0,
-        );
+        let dock_band = if self.dock_mag_ramp > 0.0
+            || py >= self.layout.dock.loc.y as f32 - 40.0
+            || self.ui.pointer_y >= self.layout.dock.loc.y as f32 - 40.0
+        {
+            let mag_layout = compute_dock_mag_layout(
+                &self.layout,
+                theme,
+                &self.dock_slots,
+                self.dock_mag_ramp,
+                self.dock_mag_focus_x,
+                &[],
+                self.dock_hide_offset,
+            );
+            let top_pad = if self.dock_mag_ramp > 0.05 { 28.0 } else { 14.0 };
+            Rect::new(
+                self.layout.dock.loc.x as f32 - mag_layout.left_expand - 16.0,
+                self.layout.dock.loc.y as f32 - top_pad,
+                self.layout.dock.size.w as f32
+                    + mag_layout.left_expand
+                    + mag_layout.right_expand
+                    + 32.0,
+                self.layout.dock.size.h as f32 + top_pad + 16.0,
+            )
+        } else {
+            Rect::new(0.0, -100.0, 0.0, 0.0)
+        };
         let was_in_dock = dock_band.contains(self.ui.pointer_x, self.ui.pointer_y);
         let now_in_dock = dock_band.contains(px, py);
 
@@ -5002,10 +5309,9 @@ impl ShellState {
 
         if self.toasts_dirty {
             self.toast_bufs.clear();
-            let toast_x = (self.output_size.w as f32 - 344.0).max(12.0);
-            let toast_y0 = self.layout.topbar.size.h as f32 + 10.0;
-            for (idx, t) in self.toasts.iter().enumerate() {
-                let r = Rect::new(toast_x, toast_y0 + idx as f32 * 84.0, 330.0, 76.0);
+            for idx in 0..self.toasts.len() {
+                let r = self.toast_rect(idx);
+                let t = &self.toasts[idx];
                 let reg = ToastHitRegions::compute(r, !t.actions.is_empty());
                 let hov_act = reg.action_btn.is_some_and(|ab| ab.contains(self.ui.pointer_x, self.ui.pointer_y));
                 let hov_cls = reg.close_btn.contains(self.ui.pointer_x, self.ui.pointer_y);
@@ -5025,14 +5331,13 @@ impl ShellState {
         }
 
         if self.osd_dirty {
-            self.osd_buf = self.osd.as_ref().map(|osd| {
-                let ow = 224.0;
-                let oh = 54.0;
-                let ox = ((self.output_size.w as f32 - ow) * 0.5).max(12.0);
-                let oy = (self.layout.dock.loc.y as f32 - oh - 46.0).max(self.layout.topbar.size.h as f32 + 16.0);
+            self.osd_buf = if let Some(osd) = &self.osd {
+                let r = self.osd_rect();
                 let buf = render_osd_capsule(osd.icon, &osd.label, osd.value, theme, &mut self.fonts);
-                (Rect::new(ox, oy, ow, oh), buf)
-            });
+                Some((r, buf))
+            } else {
+                None
+            };
             self.osd_dirty = false;
         }
     }
@@ -5220,20 +5525,17 @@ impl ShellState {
             ) {
                 out.push(el);
             }
-            if let Some(shaders) = &self.shaders {
-                out.push(ShellRenderElement::Glass(PixelShaderElement::new(
-                    shaders.drop_shadow.clone(),
+            if let Some(sh_prog) = self.shaders.as_ref().map(|s| s.drop_shadow.clone()) {
+                let sh = sync_cached_shadow(
+                    &mut self.osd_shadow_elem,
+                    &sh_prog,
                     expand_rect(osd_rect_i, 14, 4),
-                    None,
-                    1.0,
-                    vec![
-                        Uniform::new("u_radius", 16.0_f32),
-                        Uniform::new("u_spread", 14.0_f32),
-                        Uniform::new("u_opacity", if is_dark { 0.36_f32 } else { 0.24_f32 }),
-                        Uniform::new("u_contact", 0.65_f32),
-                    ],
-                    Kind::Unspecified,
-                )));
+                    16.0,
+                    14.0,
+                    if is_dark { 0.36_f32 } else { 0.24_f32 },
+                    0.65_f32,
+                );
+                out.push(ShellRenderElement::Glass(sh));
             }
         }
 
@@ -5242,7 +5544,12 @@ impl ShellState {
             && self.overlay != ActiveOverlay::NotificationCenter
             && (self.overlay != ActiveOverlay::LockScreen || self.model.notif_lockscreen)
         {
-            for (idx, (rect, buf)) in self.toast_bufs.iter().enumerate() {
+            let sh_prog = self.shaders.as_ref().map(|s| s.drop_shadow.clone());
+            if self.toast_shadow_elems.len() < self.toast_bufs.len() {
+                self.toast_shadow_elems.resize_with(self.toast_bufs.len(), || None);
+            }
+            for idx in 0..self.toast_bufs.len() {
+                let (rect, buf) = &self.toast_bufs[idx];
                 let toast_rect_i = Rectangle::new(
                     (rect.x.round() as i32, rect.y.round() as i32).into(),
                     (rect.w.round() as i32, rect.h.round() as i32).into(),
@@ -5272,20 +5579,17 @@ impl ShellState {
                 ) {
                     out.push(el);
                 }
-                if let Some(shaders) = &self.shaders {
-                    out.push(ShellRenderElement::Glass(PixelShaderElement::new(
-                        shaders.drop_shadow.clone(),
+                if let Some(prog) = &sh_prog {
+                    let sh = sync_cached_shadow(
+                        &mut self.toast_shadow_elems[idx],
+                        prog,
                         expand_rect(toast_rect_i, 14, 4),
-                        None,
-                        1.0,
-                        vec![
-                            Uniform::new("u_radius", 14.0_f32),
-                            Uniform::new("u_spread", 14.0_f32),
-                            Uniform::new("u_opacity", if is_dark { 0.34_f32 } else { 0.22_f32 }),
-                            Uniform::new("u_contact", 0.65_f32),
-                        ],
-                        Kind::Unspecified,
-                    )));
+                        14.0,
+                        14.0,
+                        if is_dark { 0.34_f32 } else { 0.22_f32 },
+                        0.65_f32,
+                    );
+                    out.push(ShellRenderElement::Glass(sh));
                 }
             }
         }
@@ -5395,10 +5699,9 @@ impl ShellState {
                 out.push(el);
             }
             if matches!(theme.shell.dock_style, DockStyle::Floating) && hide_y < 16 {
-                if let Some(sh) = &self.dock_shadow_elem {
-                    let mut sh_el = sh.clone();
-                    sh_el.resize(expand_rect(eff_dock, 16, 4), None);
-                    out.push(ShellRenderElement::Glass(sh_el));
+                if let Some(sh) = &mut self.dock_shadow_elem {
+                    sh.resize(expand_rect(eff_dock, 16, 4), None);
+                    out.push(ShellRenderElement::Glass(sh.clone()));
                 }
             }
         }
@@ -5467,20 +5770,17 @@ impl ShellState {
                 ) {
                     out.push(el);
                 }
-                if let Some(shaders) = &self.shaders {
-                    out.push(ShellRenderElement::Glass(PixelShaderElement::new(
-                        shaders.drop_shadow.clone(),
+                if let Some(prog) = self.shaders.as_ref().map(|s| s.drop_shadow.clone()) {
+                    let sh = sync_cached_shadow(
+                        &mut self.switcher_shadow_elem,
+                        &prog,
                         expand_rect(area, 20, 6),
-                        None,
-                        1.0,
-                        vec![
-                            Uniform::new("u_radius", theme.geometry.overlay_radius),
-                            Uniform::new("u_spread", 20.0_f32),
-                            Uniform::new("u_opacity", 0.36_f32),
-                            Uniform::new("u_contact", 0.65_f32),
-                        ],
-                        Kind::Unspecified,
-                    )));
+                        theme.geometry.overlay_radius,
+                        20.0,
+                        0.36,
+                        0.65,
+                    );
+                    out.push(ShellRenderElement::Glass(sh));
                 }
             }
             ActiveOverlay::Overview => {
@@ -5521,20 +5821,17 @@ impl ShellState {
                 ) {
                     out.push(el);
                 }
-                if let Some(shaders) = &self.shaders {
-                    out.push(ShellRenderElement::Glass(PixelShaderElement::new(
-                        shaders.drop_shadow.clone(),
+                if let Some(prog) = self.shaders.as_ref().map(|s| s.drop_shadow.clone()) {
+                    let sh = sync_cached_shadow(
+                        &mut self.clipboard_shadow_elem,
+                        &prog,
                         expand_rect(area, 18, 6),
-                        None,
-                        1.0,
-                        vec![
-                            Uniform::new("u_radius", 16.0_f32),
-                            Uniform::new("u_spread", 18.0_f32),
-                            Uniform::new("u_opacity", 0.36_f32),
-                            Uniform::new("u_contact", 0.65_f32),
-                        ],
-                        Kind::Unspecified,
-                    )));
+                        16.0,
+                        18.0,
+                        0.36,
+                        0.65,
+                    );
+                    out.push(ShellRenderElement::Glass(sh));
                 }
             }
             ActiveOverlay::NotResponding => {
@@ -5559,20 +5856,17 @@ impl ShellState {
                 ) {
                     out.push(el);
                 }
-                if let Some(shaders) = &self.shaders {
-                    out.push(ShellRenderElement::Glass(PixelShaderElement::new(
-                        shaders.drop_shadow.clone(),
+                if let Some(prog) = self.shaders.as_ref().map(|s| s.drop_shadow.clone()) {
+                    let sh = sync_cached_shadow(
+                        &mut self.not_resp_shadow_elem,
+                        &prog,
                         expand_rect(area, 20, 6),
-                        None,
-                        1.0,
-                        vec![
-                            Uniform::new("u_radius", 16.0_f32),
-                            Uniform::new("u_spread", 20.0_f32),
-                            Uniform::new("u_opacity", 0.42_f32),
-                            Uniform::new("u_contact", 0.65_f32),
-                        ],
-                        Kind::Unspecified,
-                    )));
+                        16.0,
+                        20.0,
+                        0.42,
+                        0.65,
+                    );
+                    out.push(ShellRenderElement::Glass(sh));
                 }
             }
             ActiveOverlay::ControlCenter => {
@@ -5656,20 +5950,17 @@ impl ShellState {
                         ) {
                             out.push(el);
                         }
-                        if let Some(shaders) = &self.shaders {
-                            out.push(ShellRenderElement::Glass(PixelShaderElement::new(
-                                shaders.drop_shadow.clone(),
+                        if let Some(prog) = self.shaders.as_ref().map(|s| s.drop_shadow.clone()) {
+                            let sh = sync_cached_shadow(
+                                &mut self.folder_shadow_elem,
+                                &prog,
                                 expand_rect(folder_rect, 20, 6),
-                                None,
-                                1.0,
-                                vec![
-                                    Uniform::new("u_radius", 20.0_f32),
-                                    Uniform::new("u_spread", 20.0_f32),
-                                    Uniform::new("u_opacity", 0.38_f32),
-                                    Uniform::new("u_contact", 0.65_f32),
-                                ],
-                                Kind::Unspecified,
-                            )));
+                                20.0,
+                                20.0,
+                                0.38,
+                                0.65,
+                            );
+                            out.push(ShellRenderElement::Glass(sh));
                         }
                     }
                 }
@@ -6497,6 +6788,40 @@ mod tests {
         shell.overlay_dirty = false;
         shell.handle_pointer_motion(p1.x + 14.0, p1.y + 12.0, &theme, false);
         assert!(!shell.overlay_dirty);
+    }
+
+    #[test]
+    fn non_overlapping_work_area_commits_skip_eager_backdrop_invalidation() {
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.ui_dirty = false;
+        shell.topbar_dirty = false;
+        shell.dock_dirty = false;
+        shell.popup_dirty = false;
+        shell.overlay_dirty = false;
+        shell.toasts_dirty = false;
+        shell.osd_dirty = false;
+        shell.backdrop_dirty = false;
+        shell.backdrop_content_dirty = false;
+        shell.backdrop_stale = false;
+        shell.backdrop_overlay_active = false;
+
+        // Window strictly inside center work_area does not touch TopBar or Dock
+        let work_rect = Rectangle::new((60, shell.layout.topbar.size.h + 10).into(), (600, 400).into());
+        assert!(!shell.rect_overlaps_frosted_panels(work_rect, false));
+        shell.mark_backdrop_stale();
+        assert!(!shell.backdrop_dirty);
+        assert!(!shell.needs_redraw());
+
+        // Window overlapping Dock IS detected, unless fullscreen panels are hidden
+        let dock_rect = shell.layout.dock;
+        assert!(shell.rect_overlaps_frosted_panels(dock_rect, false));
+        assert!(!shell.rect_overlaps_frosted_panels(dock_rect, true));
+
+        // Opening an overlay promotes stale backdrop cleanly
+        shell.overlay = ActiveOverlay::ControlCenter;
+        assert!(shell.backdrop_promotion_needed());
+        assert!(shell.needs_redraw());
     }
 }
 

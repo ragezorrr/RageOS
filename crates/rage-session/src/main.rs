@@ -85,7 +85,7 @@ impl SessionService {
 }
 
 /// Standard environment variables required for Wayland desktop integration.
-pub fn session_env_pairs() -> [(&'static str, &'static str); 6] {
+pub fn session_env_pairs() -> [(&'static str, &'static str); 7] {
     [
         ("XDG_CURRENT_DESKTOP", "RageOS"),
         ("XDG_SESSION_TYPE", "wayland"),
@@ -93,6 +93,7 @@ pub fn session_env_pairs() -> [(&'static str, &'static str); 6] {
         ("QT_QPA_PLATFORM", "wayland"),
         ("GDK_BACKEND", "wayland,x11"),
         ("MOZ_ENABLE_WAYLAND", "1"),
+        ("ELECTRON_OZONE_PLATFORM_HINT", "auto"),
     ]
 }
 
@@ -334,5 +335,6 @@ mod tests {
         let pairs = session_env_pairs();
         assert!(pairs.contains(&("XDG_CURRENT_DESKTOP", "RageOS")));
         assert!(pairs.contains(&("XDG_SESSION_TYPE", "wayland")));
+        assert!(pairs.contains(&("ELECTRON_OZONE_PLATFORM_HINT", "auto")));
     }
 }

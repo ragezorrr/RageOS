@@ -22,9 +22,9 @@ use smithay::{
         },
         drm::{
             compositor::DrmCompositor, exporter::gbm::GbmFramebufferExporter, DrmDevice,
-            DrmDeviceFd, DrmEvent,
+            DrmDeviceFd, DrmEvent, DrmNode, NodeType,
         },
-        egl::{EGLContext, EGLDisplay},
+        egl::{EGLContext, EGLDevice, EGLDisplay},
         input::{
             AbsolutePositionEvent, Event, GestureBeginEvent, GestureEndEvent,
             GestureSwipeUpdateEvent, InputEvent, KeyboardKeyEvent, PointerButtonEvent,
@@ -42,9 +42,13 @@ use smithay::{
     desktop::space::space_render_elements,
     input::keyboard::FilterResult,
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
-    reexports::wayland_server::{Display, ListeningSocket},
+    reexports::{
+        wayland_protocols::wp::linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
+        wayland_server::{Display, ListeningSocket},
+    },
     render_elements,
     utils::{Buffer as BufferCoord, DeviceFd, Rectangle, Size, Transform, SERIAL_COUNTER},
+    wayland::dmabuf::DmabufFeedbackBuilder,
 };
 use tracing::{info, warn};
 
@@ -202,11 +206,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         SessionEvent::ActivateSession => {
             let _ = libinput_ctx.resume();
+            let elapsed_ms = rt.start_time.elapsed().as_millis() as u32;
             for gpu in rt.gpus.values_mut() {
                 let _ = gpu.drm.activate(true);
                 for surf in gpu.surfaces.values_mut() {
                     let _ = surf.compositor.reset_state();
                     surf.vblank_pending = false;
+                    rt.state.send_frame_callbacks(&surf.output, elapsed_ms);
                 }
             }
             rt.state.shell.mark_backdrop_dirty();
@@ -281,6 +287,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         if let Some(xw) = &mut runtime.xwayland {
             xw.dispatch(&mut runtime.state);
         }
+        // Flush keyboard/pointer/frame events to clients immediately before compositor rendering work.
+        let _ = runtime.display.flush_clients();
 
         runtime.state.poll_theme_sync();
         if runtime.state.take_input_prefs_dirty() {
@@ -363,12 +371,10 @@ fn init_gpu(
     rt.state.shell.init_shaders(shaders, &rt.state.theme);
 
     let renderer_formats = renderer.dmabuf_formats();
-    if !rt.dmabuf_initialized {
-        rt.state
-            .dmabuf_state
-            .create_global::<RageState>(&rt.display.handle(), renderer_formats.clone());
-        rt.dmabuf_initialized = true;
-    }
+    let egl_render_node = EGLDevice::device_for_display(&egl_display)
+        .ok()
+        .and_then(|d| d.try_get_render_node().ok().flatten());
+    let drm_dev_id = drm.device_fd().dev_id().ok();
     let res_handles = drm.resource_handles()?;
     let mut surfaces = HashMap::new();
     let mut next_output_x: i32 = 0;
@@ -467,13 +473,60 @@ fn init_gpu(
         );
     }
 
+    if !rt.dmabuf_initialized {
+        let render_dev_id = egl_render_node
+            .map(|n| n.dev_id())
+            .or_else(|| {
+                DrmNode::from_file(drm.device_fd().as_fd())
+                    .ok()
+                    .and_then(|n| {
+                        n.node_with_type(NodeType::Render)
+                            .and_then(Result::ok)
+                            .map(|r| r.dev_id())
+                            .or_else(|| Some(n.dev_id()))
+                    })
+            })
+            .or(drm_dev_id);
+        let feedback = render_dev_id.and_then(|main_dev| {
+            let mut builder = DmabufFeedbackBuilder::new(main_dev, renderer_formats.clone());
+            if let (Some(scanout_dev), Some(primary_surf)) = (
+                drm_dev_id,
+                surfaces
+                    .values()
+                    .find(|s| s.is_primary)
+                    .or_else(|| surfaces.values().next()),
+            ) {
+                let plane_formats = &primary_surf.compositor.surface().plane_info().formats;
+                let scanout_formats = renderer_formats.intersection(plane_formats).copied();
+                builder = builder.add_preference_tranche(
+                    scanout_dev,
+                    Some(TrancheFlags::Scanout),
+                    scanout_formats,
+                );
+            }
+            builder.build().ok()
+        });
+        if let Some(fb) = feedback {
+            rt.state
+                .dmabuf_state
+                .create_global_with_default_feedback::<RageState>(&rt.display.handle(), &fb);
+        } else {
+            rt.state
+                .dmabuf_state
+                .create_global::<RageState>(&rt.display.handle(), renderer_formats.clone());
+        }
+        rt.dmabuf_initialized = true;
+    }
+
     let key = dev_id as u64;
     loop_handle.insert_source(notifier, move |event, _, rt| match event {
         DrmEvent::VBlank(crtc) => {
+            let elapsed_ms = rt.start_time.elapsed().as_millis() as u32;
             if let Some(gpu) = rt.gpus.get_mut(&key) {
                 if let Some(surf) = gpu.surfaces.get_mut(&crtc) {
                     let _ = surf.compositor.frame_submitted();
                     surf.vblank_pending = false;
+                    rt.state.send_frame_callbacks(&surf.output, elapsed_ms);
                 }
             }
         }
@@ -677,17 +730,21 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
             }
 
             if !surf.vblank_pending {
-                if let Ok(res) = surf.compositor.render_frame::<_, _>(
+                let queued = match surf.compositor.render_frame::<_, _>(
                     &mut gpu.renderer,
                     &elems,
                     clear,
                     smithay::backend::drm::compositor::FrameFlags::DEFAULT,
                 ) {
-                    if !res.is_empty && surf.compositor.queue_frame(()).is_ok() {
+                    Ok(res) if !res.is_empty && surf.compositor.queue_frame(()).is_ok() => {
                         surf.vblank_pending = true;
+                        true
                     }
+                    _ => false,
+                };
+                if !queued {
+                    rt.state.send_frame_callbacks(&surf.output, elapsed_ms);
                 }
-                rt.state.send_frame_callbacks(&surf.output, elapsed_ms);
             }
         }
         let _ = gpu.gbm.as_fd();
