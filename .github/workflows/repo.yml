@@ -23,6 +23,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: publish-arch-repo
+  cancel-in-progress: false
+
 jobs:
   publish-repo:
     name: Build & Publish [rageos] Pacman Repo (x86_64)
