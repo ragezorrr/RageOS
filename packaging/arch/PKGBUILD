@@ -8,7 +8,7 @@ pkgname=(
     'rage-installer'
     'rage-desktop'
 )
-pkgver=0.1.4
+pkgver=0.1.5
 pkgrel=1
 pkgdesc='Pure-Rust Wayland desktop environment and apps for Arch Linux'
 arch=('x86_64')
@@ -156,6 +156,7 @@ package_rage-assets() {
     root="$(_src_root)"
     install -dm755 "$pkgdir/usr/share/rageos" "$pkgdir/usr/share/icons" "$pkgdir/usr/share/plymouth/themes"
     cp -a "$root/assets/icons" "$pkgdir/usr/share/rageos/icons"
+    cp -a "$root/assets/cursors" "$pkgdir/usr/share/rageos/cursors"
     cp -a "$root/assets/wallpapers" "$pkgdir/usr/share/rageos/wallpapers"
     cp -a "$root/assets/avatars" "$pkgdir/usr/share/rageos/avatars"
     cp -a "$root/assets/plymouth/rageos" "$pkgdir/usr/share/plymouth/themes/rageos"

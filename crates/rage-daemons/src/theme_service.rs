@@ -6,7 +6,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use rage_proto::ThemeSnapshot;
+use rage_proto::{dbus::THEME_PATH, ThemeSnapshot};
 use rage_theme::{AccentPreset, DockStyle, RageTheme, ThemeMode, WindowButtonsSide};
 use zbus::{interface, object_server::SignalEmitter};
 
@@ -34,6 +34,17 @@ impl ThemeService {
         };
         Self::theme_changed(ctxt, snap).await?;
         Ok(())
+    }
+}
+
+/// Broadcasts the initial persisted theme snapshot over D-Bus once `org.rageos.Theme` is registered.
+pub async fn emit_initial_snapshot(conn: &zbus::Connection, theme: &RageTheme) {
+    if let Ok(iface) = conn
+        .object_server()
+        .interface::<_, ThemeService>(THEME_PATH)
+        .await
+    {
+        let _ = ThemeService::theme_changed(iface.signal_emitter(), ThemeSnapshot::from(theme)).await;
     }
 }
 
@@ -245,20 +256,11 @@ impl ThemeService {
 }
 
 pub fn config_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("rageos").join("theme.conf"))
+    rage_theme::theme_config_path()
 }
 
 pub fn load_or_default_theme() -> RageTheme {
-    let Some(path) = config_path() else {
-        return RageTheme::default();
-    };
-    let Ok(raw) = fs::read_to_string(path) else {
-        return RageTheme::default();
-    };
-    parse_theme_conf(&raw)
+    rage_theme::load_or_default_theme()
 }
 
 pub fn save_theme(theme: &RageTheme) -> std::io::Result<()> {
@@ -304,99 +306,11 @@ fn sync_gtk_and_portal_theme(theme: &RageTheme) {
 }
 
 pub fn serialize_theme_conf(theme: &RageTheme) -> String {
-    format!(
-        "dark_mode={}\naccent={}\ndock_floating={}\ndock_auto_hide={}\ndock_icon_size={}\nbuttons_left={}\ncolored_window_controls={}\nwallpaper={}\nshow_battery={}\nshow_wifi={}\nshow_search={}\nclock_24h={}\ndnd_enabled={}\nnotif_banners={}\nnotif_lockscreen={}\nnight_color={}\nnatural_scroll={}\ntap_to_click={}\npointer_speed={}\ndisplay_scale_pct={}\n",
-        matches!(theme.mode, ThemeMode::Dark),
-        theme.accent as u8,
-        matches!(theme.shell.dock_style, DockStyle::Floating),
-        theme.shell.dock_auto_hide,
-        theme.shell.dock_icon_size,
-        matches!(theme.shell.buttons_side, WindowButtonsSide::Left),
-        theme.geometry.colored_window_controls,
-        theme.wallpaper_path,
-        theme.prefs.show_battery,
-        theme.prefs.show_wifi,
-        theme.prefs.show_search,
-        theme.prefs.clock_24h,
-        theme.prefs.dnd_enabled,
-        theme.prefs.notif_banners,
-        theme.prefs.notif_lockscreen,
-        theme.prefs.night_color,
-        theme.prefs.natural_scroll,
-        theme.prefs.tap_to_click,
-        theme.prefs.pointer_speed,
-        theme.prefs.display_scale_pct,
-    )
+    rage_theme::serialize_theme_conf(theme)
 }
 
 pub fn parse_theme_conf(raw: &str) -> RageTheme {
-    let mut theme = RageTheme::default();
-    for line in raw.lines() {
-        let Some((k, v)) = line.trim().split_once('=') else {
-            continue;
-        };
-        let val = v.trim();
-        match k.trim() {
-            "dark_mode" => {
-                theme.mode = if val == "true" {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                };
-            }
-            "accent" => {
-                if let Ok(idx) = val.parse::<u8>() {
-                    theme.accent = AccentPreset::from_index(idx);
-                }
-            }
-            "dock_floating" => {
-                theme.shell.dock_style = if val == "false" {
-                    DockStyle::FullPanel
-                } else {
-                    DockStyle::Floating
-                };
-            }
-            "dock_auto_hide" => theme.shell.dock_auto_hide = val == "true",
-            "dock_icon_size" => {
-                if let Ok(sz) = val.parse::<i32>() {
-                    let sz = sz.clamp(36, 72);
-                    theme.shell.dock_icon_size = sz;
-                    theme.shell.dock_height = sz + 32;
-                }
-            }
-            "buttons_left" => {
-                theme.shell.buttons_side = if val == "false" {
-                    WindowButtonsSide::Right
-                } else {
-                    WindowButtonsSide::Left
-                };
-            }
-            "colored_window_controls" => theme.geometry.colored_window_controls = val == "true",
-            "wallpaper" if !val.is_empty() => theme.wallpaper_path = val.to_string(),
-            "show_battery" => theme.prefs.show_battery = val == "true",
-            "show_wifi" => theme.prefs.show_wifi = val == "true",
-            "show_search" => theme.prefs.show_search = val == "true",
-            "clock_24h" => theme.prefs.clock_24h = val == "true",
-            "dnd_enabled" => theme.prefs.dnd_enabled = val == "true",
-            "notif_banners" => theme.prefs.notif_banners = val == "true",
-            "notif_lockscreen" => theme.prefs.notif_lockscreen = val == "true",
-            "night_color" => theme.prefs.night_color = val == "true",
-            "natural_scroll" => theme.prefs.natural_scroll = val == "true",
-            "tap_to_click" => theme.prefs.tap_to_click = val == "true",
-            "pointer_speed" => {
-                if let Ok(s) = val.parse::<u8>() {
-                    theme.prefs.pointer_speed = s.clamp(0, 100);
-                }
-            }
-            "display_scale_pct" => {
-                if let Ok(pct) = val.parse::<u16>() {
-                    theme.prefs.display_scale_pct = pct.clamp(100, 200);
-                }
-            }
-            _ => {}
-        }
-    }
-    theme
+    rage_theme::parse_theme_conf(raw)
 }
 
 #[cfg(test)]

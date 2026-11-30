@@ -723,7 +723,8 @@ pub fn build_task_command(kind: &TaskKind, yay_available: bool) -> Result<(Strin
                             "/usr/bin/pkexec".into(),
                             "--sudoflags".into(),
                             String::new(),
-                            "--nosudoloop".into(),
+                            "--color".into(),
+                            "never".into(),
                             "--noconfirm".into(),
                             "--needed".into(),
                             "--answerclean".into(),
@@ -794,7 +795,8 @@ pub fn build_task_command(kind: &TaskKind, yay_available: bool) -> Result<(Strin
                         "/usr/bin/pkexec".into(),
                         "--sudoflags".into(),
                         String::new(),
-                        "--nosudoloop".into(),
+                        "--color".into(),
+                        "never".into(),
                         "--noconfirm".into(),
                         "--answerclean".into(),
                         "None".into(),
@@ -815,6 +817,44 @@ pub fn build_task_command(kind: &TaskKind, yay_available: bool) -> Result<(Strin
             }
         }
     }
+}
+
+/// Strips ANSI CSI (`\x1b[...`) and OSC (`\x1b]...`) terminal escape sequences from command logs.
+pub fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch != '\x1b' {
+            if ch != '\r' {
+                out.push(ch);
+            }
+            continue;
+        }
+        match chars.peek().copied() {
+            Some('[') => {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+            Some(']') => {
+                chars.next();
+                while let Some(c) = chars.next() {
+                    if c == '\x07' || (c == '\\' && out.ends_with('\x1b')) {
+                        break;
+                    }
+                    if c == '\x1b' && chars.peek() == Some(&'\\') {
+                        chars.next();
+                        break;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 pub fn spawn_package_task(kind: TaskKind, yay_available: bool) -> mpsc::Receiver<TaskMessage> {
@@ -861,7 +901,8 @@ pub fn spawn_package_task(kind: TaskKind, yay_available: bool) -> mpsc::Receiver
             if let Some(stream) = stderr {
                 let reader = BufReader::new(stream);
                 for line in reader.lines().map_while(Result::ok) {
-                    let trimmed = line.trim();
+                    let clean = strip_ansi_escapes(&line);
+                    let trimmed = clean.trim();
                     if !trimmed.is_empty() {
                         let _ = tx_err.send(TaskMessage::LogLine(trimmed.to_string()));
                     }
@@ -872,7 +913,8 @@ pub fn spawn_package_task(kind: TaskKind, yay_available: bool) -> mpsc::Receiver
         if let Some(stream) = stdout {
             let reader = BufReader::new(stream);
             for line in reader.lines().map_while(Result::ok) {
-                let trimmed = line.trim();
+                let clean = strip_ansi_escapes(&line);
+                let trimmed = clean.trim();
                 if !trimmed.is_empty() {
                     let _ = tx.send(TaskMessage::LogLine(trimmed.to_string()));
                 }
@@ -951,7 +993,15 @@ rageos/rage-compositor 0.1.1-1
         .unwrap();
         assert_eq!(bin, "yay");
         assert!(args.contains(&"/usr/bin/pkexec".to_string()));
-        assert!(args.contains(&"--nosudoloop".to_string()));
+        assert!(!args.contains(&"--nosudoloop".to_string()));
+        assert!(args.contains(&"--color".to_string()));
+
+        let (bin_up, args_up) =
+            build_task_command(&TaskKind::UpdateAll { has_aur: true }, true).unwrap();
+        assert_eq!(bin_up, "yay");
+        assert!(!args_up.contains(&"--nosudoloop".to_string()));
+        assert!(args_up.contains(&"--color".to_string()));
+        assert!(args_up.contains(&"-Syu".to_string()));
 
         assert!(build_task_command(
             &TaskKind::Remove {
@@ -960,5 +1010,11 @@ rageos/rage-compositor 0.1.1-1
             true
         )
         .is_err());
+    }
+
+    #[test]
+    fn strips_ansi_escape_codes_from_command_logs() {
+        let raw = "\x1b[1m\x1b[31m -> \x1b[0m\x1b[0msome output\x1b]0;title\x07";
+        assert_eq!(strip_ansi_escapes(raw), " -> some output");
     }
 }

@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <defs>
+    <filter id="ds" x="-30%" y="-30%" width="170%" height="170%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="0.8"/>
+      <feOffset dx="0.3" dy="0.7"/>
+      <feComponentTransfer>
+        <feFuncA type="linear" slope="0.30"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <linearGradient id="mv" x1="4" y1="4" x2="20" y2="20" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2E3342"/>
+      <stop offset="100%" stop-color="#0E1016"/>
+    </linearGradient>
+  </defs>
+  <g filter="url(#ds)">
+    <path d="M12.0 2.8 L14.9 6.2 L13.1 6.2 L13.1 10.9 L17.8 10.9 L17.8 9.1 L21.2 12.0 L17.8 14.9 L17.8 13.1 L13.1 13.1 L13.1 17.8 L14.9 17.8 L12.0 21.2 L9.1 17.8 L10.9 17.8 L10.9 13.1 L6.2 13.1 L6.2 14.9 L2.8 12.0 L6.2 9.1 L6.2 10.9 L10.9 10.9 L10.9 6.2 L9.1 6.2 Z"
+          fill="url(#mv)" stroke="#FFFFFF" stroke-width="1.6" stroke-linejoin="round"/>
+    <circle cx="12.0" cy="12.0" r="1.05" fill="#FFFFFF" opacity="0.72"/>
+  </g>
+</svg>

@@ -496,6 +496,7 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                     &rt.state.theme,
                     &rt.state.cursor_status,
                     hide_shell,
+                    out_scale,
                 )
                 .map(DrmElements::Shell);
 
@@ -725,15 +726,36 @@ fn handle_input(
     }
 }
 
+/// Maps Settings pointer speed (`0..=100`, default `50`) to libinput acceleration (`-1.0..=1.0`).
+fn pointer_speed_to_libinput_accel(speed_pct: u8) -> f64 {
+    ((speed_pct.min(100) as f64 - 50.0) / 50.0).clamp(-1.0, 1.0)
+}
+
 /// Applies Settings input preferences (`tap_to_click`, `natural_scroll`, `pointer_speed`) to a libinput device.
 fn apply_libinput_prefs(device: &mut input::Device, prefs: &rage_theme::DesktopPrefs) {
-    if device.config_tap_finger_count() > 0 {
+    let is_touchpad = device.config_tap_finger_count() > 0;
+    if is_touchpad {
         let _ = device.config_tap_set_enabled(prefs.tap_to_click);
         let _ = device.config_dwt_set_enabled(true);
     }
-    let _ = device.config_scroll_set_natural_scroll_enabled(prefs.natural_scroll);
+    if device.config_scroll_has_natural_scroll() {
+        // Apply natural scrolling only to touchpads so desktop mouse wheels keep standard direction.
+        let _ = device.config_scroll_set_natural_scroll_enabled(is_touchpad && prefs.natural_scroll);
+    }
     if device.config_accel_is_available() {
-        let _ = device.config_accel_set_speed((prefs.pointer_speed as f64).clamp(-1.0, 1.0));
+        let _ = device.config_accel_set_speed(pointer_speed_to_libinput_accel(prefs.pointer_speed));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_pointer_speed_percentage_to_libinput_range() {
+        assert!((pointer_speed_to_libinput_accel(0) + 1.0).abs() < 1e-6);
+        assert!(pointer_speed_to_libinput_accel(50).abs() < 1e-6);
+        assert!((pointer_speed_to_libinput_accel(100) - 1.0).abs() < 1e-6);
     }
 }
 

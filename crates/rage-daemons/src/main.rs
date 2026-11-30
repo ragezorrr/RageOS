@@ -32,6 +32,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     futures_lite::future::block_on(async {
         let theme = load_or_default_theme();
+        let initial_theme = theme.clone();
         let polkit_bridge = Arc::new(PolkitBridge::default());
         let conn = Builder::session()?
             .name(THEME_SERVICE)?
@@ -42,6 +43,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .build()
             .await?;
 
+        theme_service::emit_initial_snapshot(&conn, &initial_theme).await;
         polkit_bridge.set_session_conn(conn.clone());
         info!("Registered required D-Bus service: {THEME_SERVICE}");
         polkit_agent::spawn_polkit_agent(polkit_bridge);

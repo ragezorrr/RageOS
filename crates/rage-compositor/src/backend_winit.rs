@@ -288,6 +288,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         &state.theme,
                         &state.cursor_status,
                         hide_shell,
+                        out_scale,
                     ) {
                         elems.push(DesktopElements::Shell(cur));
                     }

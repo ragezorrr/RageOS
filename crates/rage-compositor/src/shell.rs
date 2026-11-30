@@ -628,7 +628,7 @@ impl ShellState {
             pending_polkit_cancel: None,
             launchpad_page: 0,
             launchpad_folder_open: None,
-            dock_auto_hide: false,
+            dock_auto_hide: theme.shell.dock_auto_hide,
             backlights,
             fonts: FontCache::new(),
             shaders: None,
@@ -1543,10 +1543,11 @@ impl ShellState {
         theme: &RageTheme,
         client_status: &CursorImageStatus,
         panels_hidden: bool,
+        output_scale: f64,
     ) -> Option<ShellRenderElement> {
         let shape = self.effective_cursor_shape(theme, client_status, panels_hidden)?;
         self.cursor_theme
-            .render_element(renderer, shape, loc)
+            .render_element(renderer, shape, loc, output_scale)
             .map(ShellRenderElement::Ui)
     }
 

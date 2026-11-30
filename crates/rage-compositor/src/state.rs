@@ -207,7 +207,7 @@ impl RageState {
             |_| true,
         );
 
-        let theme = RageTheme::default();
+        let theme = rage_theme::load_or_default_theme();
         let shell = ShellState::new(&theme);
         let dmabuf_state = smithay::wayland::dmabuf::DmabufState::new();
         let xwayland_shell_state =
@@ -820,22 +820,30 @@ fn spawn_theme_sync() -> mpsc::Receiver<ThemeSnapshot> {
     std::thread::spawn(move || {
         let _ = futures_lite::future::block_on(async move {
             let conn = zbus::Connection::session().await?;
-            if let Ok(reply) = conn
-                .call_method(
-                    Some(THEME_SERVICE),
-                    THEME_PATH,
-                    Some("org.rageos.Theme"),
-                    "GetTheme",
-                    &(),
-                )
-                .await
-            {
-                if let Ok(snap) = reply.body().deserialize::<ThemeSnapshot>() {
-                    let _ = tx.send(snap);
-                }
-            }
             let proxy = zbus::Proxy::new(&conn, THEME_SERVICE, THEME_PATH, "org.rageos.Theme").await?;
             let mut stream = proxy.receive_signal("ThemeChanged").await?;
+
+            // `rage-compositor` starts before `rage-daemons` during session login, so retry `GetTheme`
+            // until `org.rageos.Theme` is registered.
+            for _ in 0..25 {
+                if let Ok(reply) = conn
+                    .call_method(
+                        Some(THEME_SERVICE),
+                        THEME_PATH,
+                        Some("org.rageos.Theme"),
+                        "GetTheme",
+                        &(),
+                    )
+                    .await
+                {
+                    if let Ok(snap) = reply.body().deserialize::<ThemeSnapshot>() {
+                        let _ = tx.send(snap);
+                        break;
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
+
             use futures_lite::StreamExt;
             while let Some(msg) = stream.next().await {
                 if let Ok(snap) = msg.body().deserialize::<ThemeSnapshot>() {

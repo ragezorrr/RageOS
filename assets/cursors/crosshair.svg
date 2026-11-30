@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <defs>
+    <filter id="ds" x="-30%" y="-30%" width="170%" height="170%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="0.7"/>
+      <feOffset dx="0.25" dy="0.6"/>
+      <feComponentTransfer>
+        <feFuncA type="linear" slope="0.28"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+  <g filter="url(#ds)">
+    <g stroke="#FFFFFF" stroke-linecap="round">
+      <line x1="12.0" y1="3.0" x2="12.0" y2="9.0" stroke-width="2.5"/>
+      <line x1="12.0" y1="15.0" x2="12.0" y2="21.0" stroke-width="2.5"/>
+      <line x1="3.0" y1="12.0" x2="9.0" y2="12.0" stroke-width="2.5"/>
+      <line x1="15.0" y1="12.0" x2="21.0" y2="12.0" stroke-width="2.5"/>
+    </g>
+    <g stroke="#161922" stroke-linecap="round">
+      <line x1="12.0" y1="3.0" x2="12.0" y2="9.0" stroke-width="1.15"/>
+      <line x1="12.0" y1="15.0" x2="12.0" y2="21.0" stroke-width="1.15"/>
+      <line x1="3.0" y1="12.0" x2="9.0" y2="12.0" stroke-width="1.15"/>
+      <line x1="15.0" y1="12.0" x2="21.0" y2="12.0" stroke-width="1.15"/>
+    </g>
+    <circle cx="12.0" cy="12.0" r="1.6" fill="#FFFFFF"/>
+    <circle cx="12.0" cy="12.0" r="0.95" fill="#3385FF"/>
+  </g>
+</svg>

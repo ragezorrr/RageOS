@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
+  <defs>
+    <filter id="ds" x="-30%" y="-30%" width="170%" height="170%">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="0.75"/>
+      <feOffset dx="0.25" dy="0.7"/>
+      <feComponentTransfer>
+        <feFuncA type="linear" slope="0.30"/>
+      </feComponentTransfer>
+      <feMerge>
+        <feMergeNode/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+    <linearGradient id="rns" x1="9" y1="3" x2="15" y2="21" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#2E3342"/>
+      <stop offset="100%" stop-color="#0E1016"/>
+    </linearGradient>
+  </defs>
+  <g filter="url(#ds)">
+    <path d="M12.0 3.0 L16.0 7.8 L13.4 7.8 L13.4 16.2 L16.0 16.2 L12.0 21.0 L8.0 16.2 L10.6 16.2 L10.6 7.8 L8.0 7.8 Z"
+          fill="url(#rns)" stroke="#FFFFFF" stroke-width="1.65" stroke-linejoin="round"/>
+  </g>
+</svg>
