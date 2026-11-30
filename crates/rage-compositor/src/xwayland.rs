@@ -326,13 +326,13 @@ impl XwmHandler for RageState {
             button,
             location: self.pointer_location,
         });
-        let grab = ResizeSurfaceGrab {
+        let grab = ResizeSurfaceGrab::new(
             start_data,
-            window: win,
-            edges: map_x11_resize_edge(resize_edge),
-            initial_window_loc: window.geometry().loc,
-            initial_window_size: window.geometry().size,
-        };
+            win,
+            map_x11_resize_edge(resize_edge),
+            window.geometry().loc,
+            window.geometry().size,
+        );
         pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
     }
 

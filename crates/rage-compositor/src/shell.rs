@@ -297,25 +297,29 @@ impl PopupMenu {
         }
     }
 
-    pub fn item_at(&self, px: f32, py: f32) -> Option<&PopupMenuItem> {
+    pub fn item_index_at(&self, px: f32, py: f32) -> Option<usize> {
         if !self.rect.contains(px, py) {
             return None;
         }
         let lx = px - self.rect.x;
         let ly = py - self.rect.y;
         let mut y = 6.0;
-        for item in &self.items {
+        for (idx, item) in self.items.iter().enumerate() {
             if item.is_separator {
                 y += 10.0;
                 continue;
             }
             let row = Rect::new(5.0, y, self.rect.w - 10.0, 26.0);
             if row.contains(lx, ly) {
-                return if item.is_header { None } else { Some(item) };
+                return if item.is_header { None } else { Some(idx) };
             }
             y += 26.0;
         }
         None
+    }
+
+    pub fn item_at(&self, px: f32, py: f32) -> Option<&PopupMenuItem> {
+        self.item_index_at(px, py).map(|i| &self.items[i])
     }
 }
 
@@ -652,6 +656,13 @@ pub struct ShellState {
     toasts_dirty: bool,
     osd_dirty: bool,
     backdrop_dirty: bool,
+    last_launcher_hover: Option<usize>,
+    last_lock_hover: u8,
+    last_popup_hover: Option<usize>,
+    last_overlay_hovered: bool,
+    launchpad_item_count: usize,
+    launchpad_folder_len: usize,
+    lock_auth_rx: Option<mpsc::Receiver<bool>>,
     last_backdrop_update: Instant,
     last_clock_tick: Instant,
     backdrop_tiers_valid: bool,
@@ -979,6 +990,13 @@ impl ShellState {
             toasts_dirty: true,
             osd_dirty: false,
             backdrop_dirty: true,
+            last_launcher_hover: None,
+            last_lock_hover: 0,
+            last_popup_hover: None,
+            last_overlay_hovered: false,
+            launchpad_item_count: 0,
+            launchpad_folder_len: 0,
+            lock_auth_rx: None,
             last_backdrop_update: now - Duration::from_secs(1),
             last_clock_tick: now,
             backdrop_tiers_valid: false,
@@ -1222,6 +1240,11 @@ impl ShellState {
 
     pub fn toggle_overlay(&mut self, target: ActiveOverlay) {
         self.open_menu = None;
+        self.last_popup_hover = None;
+        self.last_launcher_hover = None;
+        self.last_lock_hover = 0;
+        self.last_overlay_hovered = false;
+        self.lock_auth_rx = None;
         let next = if self.overlay == target {
             ActiveOverlay::None
         } else {
@@ -1243,6 +1266,7 @@ impl ShellState {
             self.model.launcher_query.clear();
             self.launchpad_page = 0;
             self.launchpad_folder_open = None;
+            self.launchpad_folder_len = 0;
         }
         if self.overlay != ActiveOverlay::ControlCenter {
             self.cc_subpanel = ControlCenterSubpanel::Main;
@@ -1253,6 +1277,7 @@ impl ShellState {
             self.auth_model.time_text = time_text;
             self.auth_model.battery_pct = self.model.battery_pct;
             self.auth_model.wifi_on = self.model.wifi_enabled;
+            self.auth_model.keyboard_layout = self.model.keyboard_layout.clone();
             self.auth_model.clear_sensitive();
         } else {
             self.auth_model.clear_sensitive();
@@ -1544,6 +1569,33 @@ impl ShellState {
         {
             overlay_changed = true;
         }
+        let mut lock_auth_pending = false;
+        let lock_outcome = if let Some(rx) = &self.lock_auth_rx {
+            match rx.try_recv() {
+                Ok(ok) => Some(ok),
+                Err(mpsc::TryRecvError::Empty) => {
+                    lock_auth_pending = true;
+                    None
+                }
+                Err(mpsc::TryRecvError::Disconnected) => Some(false),
+            }
+        } else {
+            None
+        };
+        if let Some(ok) = lock_outcome {
+            self.lock_auth_rx = None;
+            self.auth_model.hint_text = None;
+            if ok {
+                self.overlay = ActiveOverlay::None;
+                self.auth_model.clear_sensitive();
+                self.last_lock_hover = 0;
+                self.ui_dirty = true;
+                self.mark_backdrop_dirty();
+            } else {
+                self.auth_model.trigger_error_shake("Incorrect password");
+                overlay_changed = true;
+            }
+        }
         if self.overlay == ActiveOverlay::PolkitAuth
             && self
                 .polkit_prompt
@@ -1695,6 +1747,7 @@ impl ShellState {
             || apps_changed
             || vol_changed
             || status_changed
+            || lock_auth_pending
     }
 
     pub fn mark_backdrop_dirty(&mut self) {
@@ -1718,7 +1771,15 @@ impl ShellState {
             self.model.keyboard_layout = lbl.clone();
             self.topbar_dirty = true;
         }
-        self.show_osd(IconKind::Settings, format!("Layout: {lbl}"), None);
+        if self.auth_model.keyboard_layout != lbl {
+            self.auth_model.keyboard_layout = lbl.clone();
+            if self.overlay == ActiveOverlay::LockScreen {
+                self.overlay_dirty = true;
+            }
+        }
+        if self.overlay != ActiveOverlay::LockScreen {
+            self.show_osd(IconKind::Settings, format!("Layout: {lbl}"), None);
+        }
     }
 
     pub fn set_tray_items(&mut self, items: Vec<TrayItem>) {
@@ -2675,10 +2736,111 @@ impl ShellState {
         out
     }
 
+    fn start_lock_verification(&mut self) {
+        if self.lock_auth_rx.is_some() {
+            return;
+        }
+        let username = self.auth_model.username.clone();
+        let password = self.auth_model.password.clone();
+        let (tx, rx) = mpsc::channel();
+        self.lock_auth_rx = Some(rx);
+        self.auth_model.error_message = None;
+        self.auth_model.hint_text = Some("Verifying...".into());
+        self.overlay_dirty = true;
+        std::thread::spawn(move || {
+            let ok = verify_user_password(&username, &password);
+            let _ = tx.send(ok);
+        });
+    }
+
+    fn launcher_hover_target(&self, px: f32, py: f32) -> Option<usize> {
+        let w = self.layout.launcher.size.w as f32;
+        let h = self.layout.launcher.size.h as f32;
+        let m = LaunchpadMetrics::compute(w, h);
+        if self.launchpad_folder_open.is_some() {
+            let len = self.launchpad_folder_len.max(1);
+            let fcols = m.cols.min(4).max(2);
+            let frows = len.div_ceil(fcols).max(1);
+            let fw = (fcols as f32 * 112.0 + 48.0).min(w - 48.0);
+            let fh = (frows as f32 * 104.0 + 92.0).min(h - 120.0);
+            let fx = (w - fw) * 0.5;
+            let fy = (h - fh) * 0.5;
+            if px < fx || px > fx + fw || py < fy || py > fy + fh {
+                return None;
+            }
+            let lx = px - (fx + 24.0);
+            let ly = py - (fy + 64.0);
+            if lx < 0.0 || ly < 0.0 {
+                return None;
+            }
+            let c = (lx / 112.0).floor() as usize;
+            let r = (ly / 104.0).floor() as usize;
+            if c >= fcols || r >= frows {
+                return None;
+            }
+            if (lx - c as f32 * 112.0) <= 108.0 && (ly - r as f32 * 104.0) <= 98.0 {
+                let idx = r * fcols + c;
+                if idx < len {
+                    return Some(20_000 + idx);
+                }
+            }
+            return None;
+        }
+        let step_x = m.cell_w + m.gap;
+        let step_y = m.cell_h + m.gap;
+        let lx = px - m.start_x;
+        let ly = py - m.start_y;
+        if lx >= 0.0 && ly >= 0.0 {
+            let c = (lx / step_x).floor() as usize;
+            let r = (ly / step_y).floor() as usize;
+            if c < m.cols && r < m.rows {
+                if (lx - c as f32 * step_x) <= m.cell_w && (ly - r as f32 * step_y) <= m.cell_h {
+                    let slot = r * m.cols + c;
+                    if self.launchpad_item_count == 0
+                        || self.launchpad_page * m.per_page + slot < self.launchpad_item_count
+                    {
+                        return Some(slot);
+                    }
+                }
+            }
+        }
+        if self.launchpad_item_count > m.per_page && (py - m.dots_y).abs() <= 14.0 {
+            let total_pages = self.launchpad_item_count.div_ceil(m.per_page).max(1);
+            let total_dots_w = total_pages as f32 * m.dot_size
+                + (total_pages - 1) as f32 * (m.dot_step - m.dot_size);
+            let dx0 = (w - total_dots_w) * 0.5;
+            if px >= dx0 - 8.0 && px <= dx0 + total_dots_w + 8.0 {
+                let p = (((px - dx0) / m.dot_step).floor().max(0.0) as usize).min(total_pages - 1);
+                return Some(10_000 + p);
+            }
+        }
+        None
+    }
+
+    fn lock_hover_target(&self, px: f32, py: f32) -> u8 {
+        rage_ui::AuthHitRegions::compute(
+            self.output_size.w as f32,
+            self.output_size.h as f32,
+            &self.auth_model,
+        )
+        .hover_code(px, py, &self.auth_model)
+    }
+
     pub fn handle_pointer_motion(&mut self, px: f32, py: f32, theme: &RageTheme, panels_hidden: bool) -> bool {
+        if self.overlay == ActiveOverlay::LockScreen {
+            self.ui.pointer_x = px;
+            self.ui.pointer_y = py;
+            let hov = self.lock_hover_target(px, py);
+            if hov != self.last_lock_hover {
+                self.last_lock_hover = hov;
+                self.overlay_dirty = true;
+            }
+            return true;
+        }
+
         let top_h = self.layout.topbar.size.h as f32;
-        let was_in_top = self.ui.pointer_y <= top_h;
-        let now_in_top = py <= top_h;
+        let was_in_top = self.ui.pointer_y >= 0.0 && self.ui.pointer_y <= top_h;
+        let now_in_top = py >= 0.0 && py <= top_h;
 
         let mag_layout = compute_dock_mag_layout(
             &self.layout,
@@ -2719,26 +2881,66 @@ impl ShellState {
             self.dock_leave_at = Some(Instant::now());
         }
 
-        if !panels_hidden && (was_in_top || now_in_top) {
+        if !panels_hidden && (was_in_top != now_in_top) {
             self.topbar_dirty = true;
         }
-        if !panels_hidden && (was_in_dock || now_in_dock) {
+        if !panels_hidden && self.overlay == ActiveOverlay::None && (was_in_dock || now_in_dock) {
             self.dock_dirty = true;
         }
-        if self.open_menu.is_some() {
-            self.popup_dirty = true;
+        if let Some(menu) = &self.open_menu {
+            let ph = menu.item_index_at(px, py);
+            if ph != self.last_popup_hover {
+                self.last_popup_hover = ph;
+                self.popup_dirty = true;
+            }
+        } else if self.last_popup_hover.is_some() {
+            self.last_popup_hover = None;
         }
-        if self.overlay != ActiveOverlay::None {
-            self.overlay_dirty = true;
-        }
-
-        if self.overlay == ActiveOverlay::ScreenshotSelect {
-            if let Some(sel) = &mut self.screenshot_select {
-                if sel.mode == ScreenshotSelectMode::Region && sel.drag_start.is_some() {
-                    sel.drag_current = Some((px, py));
+        match self.overlay {
+            ActiveOverlay::None | ActiveOverlay::LockScreen => {}
+            ActiveOverlay::Launcher => {
+                let lh = self.launcher_hover_target(px, py);
+                if lh != self.last_launcher_hover {
+                    self.last_launcher_hover = lh;
+                    self.overlay_dirty = true;
                 }
             }
-            return true;
+            ActiveOverlay::ScreenshotSelect => {
+                if let Some(sel) = &mut self.screenshot_select {
+                    if sel.mode == ScreenshotSelectMode::Region && sel.drag_start.is_some() {
+                        sel.drag_current = Some((px, py));
+                        self.overlay_dirty = true;
+                    }
+                }
+                return true;
+            }
+            ActiveOverlay::ControlCenter => {
+                let r = self.layout.control_center;
+                let inside = Rect::new(r.loc.x as f32, r.loc.y as f32, r.size.w as f32, r.size.h as f32)
+                    .contains(px, py);
+                if inside || self.last_overlay_hovered || self.ui.active_slider_id.is_some() {
+                    self.overlay_dirty = true;
+                }
+                self.last_overlay_hovered = inside;
+            }
+            ActiveOverlay::NotificationCenter => {
+                let r = self.layout.notification_center;
+                let inside = Rect::new(r.loc.x as f32, r.loc.y as f32, r.size.w as f32, r.size.h as f32)
+                    .contains(px, py);
+                if inside || self.last_overlay_hovered {
+                    self.overlay_dirty = true;
+                }
+                self.last_overlay_hovered = inside;
+            }
+            ActiveOverlay::PolkitAuth => {
+                let r = self.layout.polkit_dialog;
+                let inside = Rect::new(r.loc.x as f32, r.loc.y as f32, r.size.w as f32, r.size.h as f32)
+                    .contains(px, py);
+                if inside || self.last_overlay_hovered {
+                    self.overlay_dirty = true;
+                }
+                self.last_overlay_hovered = inside;
+            }
         }
 
         if self.overlay == ActiveOverlay::ControlCenter && self.cc_subpanel == ControlCenterSubpanel::Main {
@@ -2935,25 +3137,27 @@ impl ShellState {
                 ..Default::default()
             };
             match reg.hit_test(px, py, &self.auth_model) {
+                rage_ui::AuthClickAction::SwitchLayout => {
+                    res.switch_keyboard_layout = true;
+                }
                 rage_ui::AuthClickAction::Submit => {
-                    if verify_user_password(&self.auth_model.username, &self.auth_model.password) {
-                        self.overlay = ActiveOverlay::None;
-                        self.auth_model.clear_sensitive();
-                        res.lock_changed = Some(false);
-                    } else {
-                        self.auth_model.trigger_error_shake("Incorrect password");
-                    }
-                    self.overlay_dirty = true;
+                    self.start_lock_verification();
                 }
                 rage_ui::AuthClickAction::ToggleUserGrid => {
-                    self.auth_model.selecting_user = !self.auth_model.selecting_user;
-                    self.overlay_dirty = true;
+                    if self.lock_auth_rx.is_none() {
+                        self.auth_model.selecting_user = !self.auth_model.selecting_user;
+                        self.last_lock_hover = 0;
+                        self.overlay_dirty = true;
+                    }
                 }
                 rage_ui::AuthClickAction::SelectUser(u) => {
-                    self.auth_model.username = u;
-                    self.auth_model.password.clear();
-                    self.auth_model.selecting_user = false;
-                    self.overlay_dirty = true;
+                    if self.lock_auth_rx.is_none() {
+                        self.auth_model.username = u;
+                        self.auth_model.password.clear();
+                        self.auth_model.selecting_user = false;
+                        self.last_lock_hover = 0;
+                        self.overlay_dirty = true;
+                    }
                 }
                 rage_ui::AuthClickAction::Restart => {
                     res.power_action = Some(PowerAction::Restart);
@@ -4004,25 +4208,29 @@ impl ShellState {
                     self.launchpad_folder_open = None;
                     self.launchpad_page = 0;
                 }
-                self.ui_dirty = true;
+                self.last_launcher_hover = None;
+                if self.overlay == ActiveOverlay::None {
+                    self.ui_dirty = true;
+                } else {
+                    self.overlay_dirty = true;
+                }
                 true
             }
             ActiveOverlay::LockScreen => {
+                if self.lock_auth_rx.is_some() {
+                    return true;
+                }
                 if sym == keysyms::KEY_Return.into() || sym == keysyms::KEY_KP_Enter.into() {
-                    if verify_user_password(&self.auth_model.username, &self.auth_model.password) {
-                        self.overlay = ActiveOverlay::None;
-                        self.auth_model.clear_sensitive();
-                    } else {
-                        self.auth_model.trigger_error_shake("Incorrect password");
-                    }
+                    self.start_lock_verification();
                 } else if sym == keysyms::KEY_BackSpace.into() {
                     self.auth_model.password.pop();
                     self.auth_model.error_message = None;
+                    self.overlay_dirty = true;
                 } else if let Some(c) = ch.filter(|c| !c.is_control()) {
                     self.auth_model.password.push(c);
                     self.auth_model.error_message = None;
+                    self.overlay_dirty = true;
                 }
-                self.ui_dirty = true;
                 true
             }
             ActiveOverlay::PolkitAuth => {
@@ -4166,7 +4374,16 @@ impl ShellState {
                 self.overlay_ui_buf = None;
             } else {
                 let launchpad_items = if self.overlay == ActiveOverlay::Launcher {
-                    self.build_launchpad_items()
+                    let items = self.build_launchpad_items();
+                    self.launchpad_item_count = items.len();
+                    self.launchpad_folder_len = self
+                        .launchpad_folder_open
+                        .and_then(|fi| match items.get(fi) {
+                            Some(LaunchpadItem::Folder { entries, .. }) => Some(entries.len()),
+                            _ => None,
+                        })
+                        .unwrap_or(0);
+                    items
                 } else {
                     Vec::new()
                 };
@@ -5401,6 +5618,80 @@ mod tests {
         assert!(wifi_click.consumed);
         assert_eq!(shell.overlay, ActiveOverlay::None);
         assert_eq!(shell.open_menu.as_ref().map(|m| m.tag.as_str()), Some("wifi"));
+    }
+
+    #[test]
+    fn launcher_and_lock_pointer_motion_only_dirties_overlay_when_target_changes() {
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.overlay = ActiveOverlay::Launcher;
+        shell.apps = vec![
+            DesktopEntry {
+                id: "org.rageos.Files".into(),
+                name: "Files".into(),
+                comment: String::new(),
+                exec: "rage-files".into(),
+                icon: None,
+                startup_wm_class: None,
+                categories: vec![],
+                terminal: false,
+                desktop_path: PathBuf::from("/usr/share/applications/org.rageos.Files.desktop"),
+            },
+            DesktopEntry {
+                id: "org.rageos.Terminal".into(),
+                name: "Terminal".into(),
+                comment: String::new(),
+                exec: "rage-terminal".into(),
+                icon: None,
+                startup_wm_class: None,
+                categories: vec![],
+                terminal: false,
+                desktop_path: PathBuf::from("/usr/share/applications/org.rageos.Terminal.desktop"),
+            },
+        ];
+        shell.launchpad_item_count = 2;
+        shell.ui_dirty = false;
+        shell.overlay_dirty = false;
+        shell.dock_dirty = false;
+        shell.topbar_dirty = false;
+
+        let m = LaunchpadMetrics::compute(
+            shell.layout.launcher.size.w as f32,
+            shell.layout.launcher.size.h as f32,
+        );
+        let c0x = m.start_x + 20.0;
+        let c0y = m.start_y + 20.0;
+
+        // First move onto cell 0 marks overlay_dirty, never dock_dirty
+        shell.handle_pointer_motion(c0x, c0y, &theme, false);
+        assert!(shell.overlay_dirty);
+        assert!(!shell.dock_dirty);
+        shell.overlay_dirty = false;
+
+        // Moving inside the same cell must NOT trigger redraws
+        shell.handle_pointer_motion(c0x + 8.0, c0y + 8.0, &theme, false);
+        assert!(!shell.overlay_dirty);
+        assert!(!shell.dock_dirty);
+
+        // Moving to cell 1 marks overlay_dirty once
+        shell.handle_pointer_motion(m.start_x + m.cell_w + m.gap + 20.0, c0y, &theme, false);
+        assert!(shell.overlay_dirty);
+        shell.overlay_dirty = false;
+
+        // LockScreen empty-space motion never dirties topbar/dock/overlay
+        shell.overlay = ActiveOverlay::LockScreen;
+        shell.handle_pointer_motion(200.0, 300.0, &theme, false);
+        assert!(!shell.overlay_dirty);
+        assert!(!shell.topbar_dirty);
+        assert!(!shell.dock_dirty);
+
+        // Moving onto LockScreen layout pill dirties overlay once
+        let lp = rage_ui::AuthHitRegions::layout_pill_rect(shell.output_size.w as f32);
+        shell.handle_pointer_motion(lp.x + 8.0, lp.y + 8.0, &theme, false);
+        assert!(shell.overlay_dirty);
+        shell.overlay_dirty = false;
+        shell.handle_pointer_motion(lp.x + 12.0, lp.y + 10.0, &theme, false);
+        assert!(!shell.overlay_dirty);
     }
 }
 

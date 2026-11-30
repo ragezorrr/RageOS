@@ -183,7 +183,7 @@ impl CursorTheme {
             None,
             None,
             None,
-            Kind::Unspecified,
+            Kind::Cursor,
         )
         .ok()
     }

@@ -2236,6 +2236,10 @@ impl RageApp for SettingsApp {
         Some(216.0)
     }
 
+    fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        true
+    }
+
     fn has_pending_background(&self) -> bool {
         self.bg_pending > 0
     }

@@ -3543,6 +3543,10 @@ impl RageApp for InstallerApp {
         Some((WINDOW_WIDTH as u32, WINDOW_HEIGHT as u32))
     }
 
+    fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        true
+    }
+
     fn allow_close(&self) -> bool {
         !(self.step == Step::Progress && self.install_rx.is_some())
     }

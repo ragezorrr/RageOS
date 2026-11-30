@@ -2,7 +2,10 @@
 
 mod greetd_client;
 
-use std::{process::Command, time::Instant};
+use std::{
+    process::Command,
+    time::{Duration, Instant},
+};
 
 use rage_sys::system_info::{
     current_date_and_time, current_username, list_local_users, read_battery_status,
@@ -23,6 +26,9 @@ struct GreeterApp {
     session_cmd: String,
     wallpaper: Option<PremulImage>,
     cached_size: (i32, i32),
+    last_hover: u8,
+    last_clock_poll: Instant,
+    last_batt_poll: Instant,
 }
 
 impl Default for GreeterApp {
@@ -38,12 +44,16 @@ impl Default for GreeterApp {
         auth.date_text = date;
         auth.time_text = time;
         auth.battery_pct = batt;
+        let now = Instant::now();
         Self {
             theme: RageTheme::default(),
             auth,
             session_cmd: "rage-session".into(),
             wallpaper: None,
             cached_size: (0, 0),
+            last_hover: 0,
+            last_clock_poll: now,
+            last_batt_poll: now,
         }
     }
 }
@@ -115,6 +125,46 @@ impl RageApp for GreeterApp {
         self.auth.is_animating(Instant::now())
     }
 
+    fn on_keyboard_layout(&mut self, layout_idx: u32) {
+        let lbl = if layout_idx == 1 { "RU" } else { "US" };
+        if self.auth.keyboard_layout != lbl {
+            self.auth.keyboard_layout = lbl.into();
+        }
+    }
+
+    fn hover_motion_needs_redraw(&mut self, px: f32, py: f32, w: f32, h: f32) -> bool {
+        let code = AuthHitRegions::compute(w, h, &self.auth).hover_code(px, py, &self.auth);
+        if code != self.last_hover {
+            self.last_hover = code;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn poll_background(&mut self) -> bool {
+        let now = Instant::now();
+        let mut changed = false;
+        if now.duration_since(self.last_clock_poll) >= Duration::from_secs(1) {
+            self.last_clock_poll = now;
+            let (date, time) = current_date_and_time();
+            if self.auth.date_text != date || self.auth.time_text != time {
+                self.auth.date_text = date;
+                self.auth.time_text = time;
+                changed = true;
+            }
+        }
+        if now.duration_since(self.last_batt_poll) >= Duration::from_secs(15) {
+            self.last_batt_poll = now;
+            let (batt, _) = read_battery_status();
+            if self.auth.battery_pct != batt {
+                self.auth.battery_pct = batt;
+                changed = true;
+            }
+        }
+        changed
+    }
+
     fn custom_draw(
         &mut self,
         canvas: &mut Canvas<'_>,
@@ -179,7 +229,7 @@ impl RageApp for GreeterApp {
                     warn!(?err, "Failed to invoke systemctl poweroff");
                 }
             }
-            AuthClickAction::None => {}
+            AuthClickAction::SwitchLayout | AuthClickAction::None => {}
         }
         true
     }

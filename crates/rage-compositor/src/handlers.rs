@@ -295,13 +295,13 @@ impl XdgShellHandler for RageState {
             button: 0x110,
             location: self.pointer_location,
         });
-        let grab = ResizeSurfaceGrab {
+        let grab = ResizeSurfaceGrab::new(
             start_data,
             window,
             edges,
             initial_window_loc,
             initial_window_size,
-        };
+        );
         pointer.set_grab(self, grab, serial, smithay::input::pointer::Focus::Clear);
     }
 
@@ -1056,6 +1056,15 @@ impl RageState {
         socket_name: &str,
     ) {
         if state == ButtonState::Pressed && !pointer.is_grabbed() {
+            if self.greeter_mode
+                && button == 0x110
+                && rage_ui::AuthHitRegions::layout_pill_rect(self.shell.output_size.w as f32)
+                    .contains(self.pointer_location.x as f32, self.pointer_location.y as f32)
+            {
+                self.cycle_keyboard_layout();
+                self.shell_pointer_capture = true;
+                return;
+            }
             let is_right = button == 0x111;
             let panels_hidden = self.has_fullscreen_window();
             let click = self.shell.handle_pointer_press_masked(
@@ -1246,12 +1255,16 @@ impl RageState {
 
     /// Cycles the active XKB keyboard layout (`US` <-> `RU`) and updates the TopBar pill.
     pub fn cycle_keyboard_layout(&mut self) {
+        let mut active_idx = (self.keyboard_layout_idx + 1) % 2;
         if let Some(kbd) = self.seat.get_keyboard() {
             kbd.with_xkb_state(self, |mut xkb| {
                 xkb.cycle_next_layout();
+                if let Ok(guard) = xkb.xkb().lock() {
+                    active_idx = (guard.active_layout().0 as usize) % 2;
+                }
             });
         }
-        self.keyboard_layout_idx = (self.keyboard_layout_idx + 1) % 2;
+        self.keyboard_layout_idx = active_idx;
         let lbl = if self.keyboard_layout_idx == 0 { "US" } else { "RU" };
         self.shell.set_keyboard_layout(lbl);
     }

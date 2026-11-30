@@ -122,6 +122,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let _ = state.take_display_mode_request();
         let animated = state.shell.tick_animations() | state.tick_window_animations();
+        if state.session_locked && state.shell.overlay != ActiveOverlay::LockScreen {
+            state.set_session_locked(false);
+        }
         let mut had_event = false;
 
         let status = winit.dispatch_new_events(|event| {
@@ -152,13 +155,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         serial,
                         time,
                         |state, modifiers, handle| {
-                            if pressed && !state.session_locked {
+                            if pressed {
                                 if let Some(shortcut) = classify_shortcut(
                                     modifiers,
                                     handle.modified_sym(),
                                     &handle.raw_syms(),
                                 ) {
-                                    return FilterResult::Intercept(KeyOutcome::Shortcut(shortcut));
+                                    if matches!(shortcut, CompositorShortcut::CycleLayout)
+                                        || !state.session_locked
+                                    {
+                                        return FilterResult::Intercept(KeyOutcome::Shortcut(shortcut));
+                                    }
                                 }
                             }
                             if pressed

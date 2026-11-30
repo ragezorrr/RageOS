@@ -234,6 +234,10 @@ impl RageApp for CalcApp {
         apply_theme_snapshot(&mut self.theme, &snap);
     }
 
+    fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        true
+    }
+
     fn view(&mut self, _ctx: &UiContext) -> Vec<Widget> {
         Vec::new()
     }

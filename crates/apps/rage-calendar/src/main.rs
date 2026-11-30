@@ -317,6 +317,10 @@ impl RageApp for CalendarApp {
         apply_theme_snapshot(&mut self.theme, &snap);
     }
 
+    fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        true
+    }
+
     fn split_sidebar_width(&self) -> Option<f32> {
         Some(236.0)
     }

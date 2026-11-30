@@ -36,6 +36,7 @@ pub struct AuthModel {
     pub time_text: String,
     pub battery_pct: u8,
     pub wifi_on: bool,
+    pub keyboard_layout: String,
     pub error_message: Option<String>,
     pub hint_text: Option<String>,
     pub is_greeter: bool,
@@ -56,6 +57,7 @@ impl AuthModel {
             time_text: "12:00".into(),
             battery_pct: 100,
             wifi_on: true,
+            keyboard_layout: "US".into(),
             error_message: None,
             hint_text: None,
             is_greeter,
@@ -96,16 +98,16 @@ impl AuthModel {
         -8.0 * phase.sin() * (1.0 - ms / 400.0)
     }
 
-    pub fn avatar_for_user(&mut self, user: &str, px: i32) -> Option<PremulImage> {
+    pub fn avatar_for_user(&mut self, user: &str, px: i32) -> Option<&PremulImage> {
         let key = format!("{user}:{px}");
-        if let Some((_, img)) = self.avatar_cache.iter().find(|(k, _)| k == &key) {
-            return img.clone();
+        if let Some(pos) = self.avatar_cache.iter().position(|(k, _)| k == &key) {
+            return self.avatar_cache[pos].1.as_ref();
         }
         let idx = user.bytes().fold(0usize, |acc, b| acc.wrapping_add(b as usize)) % AVATAR_NAMES.len();
         let img = resolve_asset_path("avatars", AVATAR_NAMES[idx])
             .and_then(|p| load_image_file(&p, px, px, true));
-        self.avatar_cache.push((key, img.clone()));
-        img
+        self.avatar_cache.push((key, img));
+        self.avatar_cache.last().and_then(|(_, v)| v.as_ref())
     }
 }
 
@@ -118,6 +120,7 @@ pub fn user_fallback_color(user: &str) -> Color {
 /// Interactive hit regions computed in screen coordinates.
 #[derive(Debug, Clone)]
 pub struct AuthHitRegions {
+    pub layout_pill: Rect,
     pub avatar_circle: Rect,
     pub password_pill: Rect,
     pub submit_btn: Rect,
@@ -129,6 +132,7 @@ pub struct AuthHitRegions {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AuthClickAction {
     None,
+    SwitchLayout,
     Submit,
     ToggleUserGrid,
     SelectUser(String),
@@ -137,7 +141,12 @@ pub enum AuthClickAction {
 }
 
 impl AuthHitRegions {
+    pub fn layout_pill_rect(width: f32) -> Rect {
+        Rect::new((width - 148.0).max(8.0), 5.0, 36.0, 22.0)
+    }
+
     pub fn compute(width: f32, height: f32, model: &AuthModel) -> Self {
+        let layout_pill = Self::layout_pill_rect(width);
         let pod_w = (width - 48.0).min(240.0).max(160.0);
         let pod_x = (width - pod_w) * 0.5;
         let pod_h = if model.is_greeter { 174.0 } else { 150.0 };
@@ -171,6 +180,7 @@ impl AuthHitRegions {
         }
 
         Self {
+            layout_pill,
             avatar_circle,
             password_pill,
             submit_btn,
@@ -181,6 +191,9 @@ impl AuthHitRegions {
     }
 
     pub fn hit_test(&self, px: f32, py: f32, model: &AuthModel) -> AuthClickAction {
+        if self.layout_pill.contains(px, py) {
+            return AuthClickAction::SwitchLayout;
+        }
         if model.selecting_user {
             for (u, r) in &self.user_tiles {
                 if r.contains(px, py) {
@@ -205,6 +218,27 @@ impl AuthHitRegions {
         }
         AuthClickAction::None
     }
+
+    pub fn hover_code(&self, px: f32, py: f32, model: &AuthModel) -> u8 {
+        match self.hit_test(px, py, model) {
+            AuthClickAction::SwitchLayout => 1,
+            AuthClickAction::Submit => 2,
+            AuthClickAction::ToggleUserGrid => {
+                if model.selecting_user {
+                    6
+                } else {
+                    3
+                }
+            }
+            AuthClickAction::Restart => 4,
+            AuthClickAction::PowerOff => 5,
+            AuthClickAction::SelectUser(u) => {
+                let idx = model.users.iter().position(|x| x == &u).unwrap_or(0);
+                10 + (idx.min(200) as u8)
+            }
+            AuthClickAction::None => 0,
+        }
+    }
 }
 
 /// Renders the exact reference Lock/Login AuthView onto `canvas`.
@@ -220,8 +254,26 @@ pub fn render_auth_screen(
 ) {
     let white = Color::from_rgb_hex(0xFFFFFF);
     let shadow = Color::from_rgba8(0, 0, 0, 76);
+    let regions = AuthHitRegions::compute(width, height, model);
 
-    // 1. Top-right status bar (Wifi + Battery % inside top 32px)
+    // 1. Top-right status bar (Keyboard layout + Wifi + Battery % inside top 32px)
+    let lp = regions.layout_pill;
+    let lp_hov = lp.contains(pointer_x, pointer_y);
+    canvas.fill_rounded_rect(
+        lp.x,
+        lp.y,
+        lp.w,
+        lp.h,
+        6.0,
+        white.with_alpha(if lp_hov { 0.30 } else { 0.16 }),
+    );
+    canvas.stroke_rounded_rect(lp.x, lp.y, lp.w, lp.h, 6.0, 1.0, white.with_alpha(0.30));
+    let kw = fonts.measure_width_bold(&model.keyboard_layout, 11.5);
+    let kx = lp.x + (lp.w - kw) * 0.5;
+    let ky = lp.y + 15.0;
+    canvas.draw_text_bold(fonts, &model.keyboard_layout, kx, ky + 1.0, 11.5, shadow);
+    canvas.draw_text_bold(fonts, &model.keyboard_layout, kx, ky, 11.5, white);
+
     let batt_label = format!("{}%", model.battery_pct);
     let bw = fonts.measure_width_tabular(&batt_label, 12.5, true);
     let bar_cy = 16.0;
@@ -246,11 +298,10 @@ pub fn render_auth_screen(
     canvas.draw_text_tabular(fonts, &model.time_text, tx, 154.0 + 2.0, 84.0, shadow, true);
     canvas.draw_text_tabular(fonts, &model.time_text, tx, 154.0, 84.0, white, true);
 
-    let regions = AuthHitRegions::compute(width, height, model);
-
     // 3. Bottom Auth Pod OR User Switcher Grid
     if model.selecting_user && !regions.user_tiles.is_empty() {
-        for (uname, tile_r) in &regions.user_tiles {
+        let user_tiles = &regions.user_tiles;
+        for (uname, tile_r) in user_tiles {
             let cx = tile_r.x + tile_r.w * 0.5;
             let cy = tile_r.y + 38.0;
             let hov = tile_r.contains(pointer_x, pointer_y);
@@ -260,7 +311,7 @@ pub fn render_auth_screen(
                 canvas.fill_circle(cx, cy, 38.0, white.with_alpha(halo_a));
             }
             if let Some(av) = model.avatar_for_user(uname, 64) {
-                canvas.fill_image_circle(cx, cy, 32.0, &av);
+                canvas.fill_image_circle(cx, cy, 32.0, av);
             } else {
                 canvas.fill_circle(cx, cy, 32.0, user_fallback_color(uname));
                 let init = uname.chars().next().unwrap_or('U').to_uppercase().to_string();
@@ -281,7 +332,7 @@ pub fn render_auth_screen(
     canvas.fill_circle(av_cx, av_cy + 1.5, 33.0, Color::from_rgba8(0, 0, 0, 64));
     let cur_user = model.username.clone();
     if let Some(av) = model.avatar_for_user(&cur_user, 64) {
-        canvas.fill_image_circle(av_cx, av_cy, 32.0, &av);
+        canvas.fill_image_circle(av_cx, av_cy, 32.0, av);
     } else {
         canvas.fill_circle(av_cx, av_cy, 32.0, user_fallback_color(&cur_user));
         let init = cur_user.chars().next().unwrap_or('U').to_uppercase().to_string();
@@ -375,5 +426,29 @@ pub fn render_auth_screen(
             let lw = fonts.measure_width(label, 12.0);
             canvas.draw_text(fonts, label, rect.x + (rect.w - lw) * 0.5, rect.y + 17.5, 12.0, white);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_pill_hit_returns_switch_layout() {
+        let mut model = AuthModel::new("alice".into(), vec!["alice".into()], true);
+        let reg = AuthHitRegions::compute(1280.0, 800.0, &model);
+        let lp = AuthHitRegions::layout_pill_rect(1280.0);
+        assert_eq!(reg.layout_pill, lp);
+        assert_eq!(
+            reg.hit_test(lp.x + 10.0, lp.y + 10.0, &model),
+            AuthClickAction::SwitchLayout
+        );
+
+        model.selecting_user = true;
+        let reg_selecting = AuthHitRegions::compute(1280.0, 800.0, &model);
+        assert_eq!(
+            reg_selecting.hit_test(lp.x + 10.0, lp.y + 10.0, &model),
+            AuthClickAction::SwitchLayout
+        );
     }
 }

@@ -893,6 +893,10 @@ impl RageApp for FilesApp {
         Some(190.0)
     }
 
+    fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        true
+    }
+
     fn custom_animating(&self) -> bool {
         self.archive_job.is_some()
     }

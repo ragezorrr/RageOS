@@ -297,6 +297,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         let animated =
             runtime.state.shell.tick_animations() | runtime.state.tick_window_animations();
+        if runtime.state.session_locked
+            && runtime.state.shell.overlay != ActiveOverlay::LockScreen
+        {
+            runtime.state.set_session_locked(false);
+        }
         prev_animated = animated;
         runtime.state.space.refresh();
         runtime.state.popups.cleanup();
@@ -729,8 +734,11 @@ fn handle_input(
                             handle.modified_sym(),
                             &handle.raw_syms(),
                         ) {
-                            if matches!(shortcut, crate::handlers::CompositorShortcut::SwitchVt(_))
-                                || !state.session_locked
+                            if matches!(
+                                shortcut,
+                                crate::handlers::CompositorShortcut::SwitchVt(_)
+                                    | crate::handlers::CompositorShortcut::CycleLayout
+                            ) || !state.session_locked
                             {
                                 return FilterResult::Intercept(DrmKeyOutcome::Shortcut(shortcut));
                             }

@@ -211,6 +211,7 @@ pub enum Widget {
 pub struct UiInteraction {
     pub pointer_x: f32,
     pub pointer_y: f32,
+    pub hovered_id: Option<String>,
     pub pressed_id: Option<String>,
     pub active_slider_id: Option<String>,
     pub focused_input_id: Option<String>,
@@ -226,6 +227,7 @@ impl Default for UiInteraction {
         Self {
             pointer_x: -1.0,
             pointer_y: -1.0,
+            hovered_id: None,
             pressed_id: None,
             active_slider_id: None,
             focused_input_id: None,
@@ -1565,7 +1567,7 @@ fn hit_press_popups(
     }
 }
 
-/// Dispatches pointer drag motion for active sliders.
+/// Dispatches pointer drag motion and tracks the currently hovered interactive widget.
 pub fn handle_pointer_motion(
     widgets: &[Widget],
     ui: &mut UiInteraction,
@@ -1574,8 +1576,114 @@ pub fn handle_pointer_motion(
 ) -> Option<WidgetAction> {
     ui.pointer_x = px;
     ui.pointer_y = py;
+    ui.hovered_id = detect_hovered_widget(widgets, ui.viewport_height, px, py);
     let active = ui.active_slider_id.as_deref()?;
     find_slider_value(widgets, active, px)
+}
+
+fn detect_hovered_widget(
+    widgets: &[Widget],
+    viewport_h: f32,
+    px: f32,
+    py: f32,
+) -> Option<String> {
+    for w in widgets.iter().rev() {
+        if let Some(id) = hover_node_target(w, viewport_h, px, py) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+fn hover_node_target(w: &Widget, viewport_h: f32, px: f32, py: f32) -> Option<String> {
+    match w {
+        Widget::ContextMenu { rect, id, items } if !items.is_empty() => {
+            let total_h: f32 = 12.0
+                + items
+                    .iter()
+                    .map(|(l, _)| if l == "---" { 9.0 } else { 28.0 })
+                    .sum::<f32>();
+            let pop_rect = Rect::new(rect.x, rect.y, rect.w, total_h.max(rect.h));
+            if pop_rect.contains(px, py) {
+                let mut y = pop_rect.y + 6.0;
+                for (idx, (label, _)) in items.iter().enumerate() {
+                    let h = if label == "---" { 9.0 } else { 28.0 };
+                    if label != "---" && py >= y && py < y + h {
+                        return Some(format!("{id}#{idx}"));
+                    }
+                    y += h;
+                }
+                return Some(id.clone());
+            }
+            None
+        }
+        Widget::ComboBox {
+            rect,
+            id,
+            options,
+            expanded,
+            ..
+        } => {
+            if *expanded && !options.is_empty() {
+                let pop_rect = combobox_popup_rect(*rect, options.len(), viewport_h);
+                if pop_rect.contains(px, py) {
+                    let rel_y = py - (pop_rect.y + 5.0);
+                    if rel_y >= 0.0 {
+                        let idx = ((rel_y / 28.0).floor() as usize).min(options.len() - 1);
+                        return Some(format!("{id}#opt{idx}"));
+                    }
+                    return Some(id.clone());
+                }
+            }
+            rect.contains(px, py).then(|| id.clone())
+        }
+        Widget::TitleBar { rect, .. } if rect.contains(px, py) => {
+            // Track traffic-light button region vs drag region cleanly.
+            let near_left = (px - rect.x) <= 96.0;
+            let near_right = (rect.x + rect.w - px) <= 120.0;
+            if near_left || near_right {
+                let bx = ((px - rect.x) / 14.0).floor() as i32;
+                Some(format!("__titlebar__:{bx}"))
+            } else {
+                Some("__titlebar__".into())
+            }
+        }
+        Widget::ScrollArea { children, .. }
+        | Widget::Card { children, .. }
+        | Widget::Grid { children, .. }
+        | Widget::Popover { children, .. } => {
+            for c in children.iter().rev() {
+                if let Some(id) = hover_node_target(c, viewport_h, px, py) {
+                    return Some(id);
+                }
+            }
+            None
+        }
+        Widget::Button { rect, id, .. }
+        | Widget::Swatch { rect, id, .. }
+        | Widget::ThemePreview { rect, id, .. }
+        | Widget::IconTile { rect, id, .. }
+        | Widget::Toggle { rect, id, .. }
+        | Widget::CheckBox { rect, id, .. }
+        | Widget::Slider { rect, id, .. }
+        | Widget::TextInput { rect, id, .. }
+        | Widget::NavigationButtons { rect, id, .. }
+        | Widget::ConfirmDialog { rect, id, .. }
+            if rect.contains(px, py) =>
+        {
+            Some(id.clone())
+        }
+        Widget::SegmentedControl { rect, id, items, .. } if rect.contains(px, py) && !items.is_empty() => {
+            let seg_w = (rect.w - 4.0).max(1.0) / items.len() as f32;
+            let idx = (((px - rect.x - 2.0) / seg_w).floor().max(0.0) as usize).min(items.len() - 1);
+            Some(format!("{id}#seg{idx}"))
+        }
+        Widget::Sidebar { rect, id, .. } if rect.contains(px, py) => {
+            let idx = ((py - rect.y - 8.0) / 38.0).floor().max(0.0) as usize;
+            Some(format!("{id}#row{idx}"))
+        }
+        _ => None,
+    }
 }
 
 fn slider_ratio_from_x(rect: Rect, px: f32) -> f32 {

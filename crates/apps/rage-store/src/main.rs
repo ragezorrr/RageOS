@@ -381,6 +381,10 @@ impl RageApp for RageStoreApp {
         Some(SIDEBAR_WIDTH)
     }
 
+    fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        true
+    }
+
     fn view(&mut self, _ctx: &UiContext) -> Vec<Widget> {
         vec![Widget::TextInput {
             rect: Rect::new(12.0, 46.0, SIDEBAR_WIDTH - 24.0, 32.0),

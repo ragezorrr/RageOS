@@ -1,5 +1,7 @@
 //! Interactive window move and resize pointer grabs for XDG toplevels.
 
+use std::time::{Duration, Instant};
+
 use smithay::{
     backend::input::ButtonState,
     desktop::Window,
@@ -38,6 +40,7 @@ impl PointerGrab<RageState> for MoveSurfaceGrab {
                 .max(data.theme.shell.topbar_height),
         );
         data.space.map_element(self.window.clone(), new_loc, false);
+        data.shell.mark_backdrop_dirty();
     }
 
     fn relative_motion(
@@ -108,6 +111,63 @@ pub struct ResizeSurfaceGrab {
     pub edges: xdg_toplevel::ResizeEdge,
     pub initial_window_loc: Point<i32, Logical>,
     pub initial_window_size: Size<i32, Logical>,
+    last_configured_size: Size<i32, Logical>,
+    pending_target_size: Size<i32, Logical>,
+    pending_target_loc: Point<i32, Logical>,
+    last_configure_at: Option<Instant>,
+}
+
+impl ResizeSurfaceGrab {
+    pub fn new(
+        start_data: GrabStartData<RageState>,
+        window: Window,
+        edges: xdg_toplevel::ResizeEdge,
+        initial_window_loc: Point<i32, Logical>,
+        initial_window_size: Size<i32, Logical>,
+    ) -> Self {
+        Self {
+            start_data,
+            window,
+            edges,
+            initial_window_loc,
+            initial_window_size,
+            last_configured_size: initial_window_size,
+            pending_target_size: initial_window_size,
+            pending_target_loc: initial_window_loc,
+            last_configure_at: None,
+        }
+    }
+
+    fn apply_resize_geometry(
+        &self,
+        data: &mut RageState,
+        loc: Point<i32, Logical>,
+        size: Size<i32, Logical>,
+        anchor_moved: bool,
+        resizing: bool,
+    ) {
+        if anchor_moved {
+            data.space.map_element(self.window.clone(), loc, false);
+        }
+        if let Some(tl) = self.window.toplevel() {
+            tl.with_pending_state(|state| {
+                if resizing {
+                    state.states.set(xdg_toplevel::State::Resizing);
+                } else {
+                    state.states.unset(xdg_toplevel::State::Resizing);
+                }
+                state.size = Some(size);
+            });
+            tl.send_configure();
+        } else if let Some(x11) = self.window.x11_surface() {
+            let cur_loc = data
+                .space
+                .element_location(&self.window)
+                .unwrap_or(loc);
+            let _ = x11.configure(Some(smithay::utils::Rectangle::new(cur_loc, size)));
+        }
+        data.shell.mark_backdrop_dirty();
+    }
 }
 
 impl PointerGrab<RageState> for ResizeSurfaceGrab {
@@ -176,35 +236,33 @@ impl PointerGrab<RageState> for ResizeSurfaceGrab {
             new_h = new_h.min(max_h);
         }
 
-        if anchor_left || anchor_top {
-            let new_x = if anchor_left {
-                self.initial_window_loc.x + (self.initial_window_size.w - new_w)
-            } else {
-                self.initial_window_loc.x
-            };
-            let new_y = if anchor_top {
-                initial_bottom - new_h
-            } else {
-                self.initial_window_loc.y
-            };
-            data.space
-                .map_element(self.window.clone(), (new_x, new_y), false);
-        }
+        let new_x = if anchor_left {
+            self.initial_window_loc.x + (self.initial_window_size.w - new_w)
+        } else {
+            self.initial_window_loc.x
+        };
+        let new_y = if anchor_top {
+            initial_bottom - new_h
+        } else {
+            self.initial_window_loc.y
+        };
+        let target_size: Size<i32, Logical> = (new_w, new_h).into();
+        let target_loc: Point<i32, Logical> = (new_x, new_y).into();
+        self.pending_target_size = target_size;
+        self.pending_target_loc = target_loc;
 
-        if let Some(tl) = self.window.toplevel() {
-            tl.with_pending_state(|state| {
-                state.states.set(xdg_toplevel::State::Resizing);
-                state.size = Some((new_w, new_h).into());
-            });
-            tl.send_configure();
-        } else if let Some(x11) = self.window.x11_surface() {
-            let loc = data
-                .space
-                .element_location(&self.window)
-                .unwrap_or(self.initial_window_loc);
-            let _ = x11.configure(Some(smithay::utils::Rectangle::new(loc, (new_w, new_h).into())));
+        if target_size == self.last_configured_size {
+            return;
         }
-        data.shell.mark_backdrop_dirty();
+        if self
+            .last_configure_at
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(8))
+        {
+            return;
+        }
+        self.apply_resize_geometry(data, target_loc, target_size, anchor_left || anchor_top, true);
+        self.last_configured_size = target_size;
+        self.last_configure_at = Some(Instant::now());
     }
 
     fn relative_motion(
@@ -266,8 +324,26 @@ impl PointerGrab<RageState> for ResizeSurfaceGrab {
         &self.start_data
     }
 
-    fn unset(&mut self, _data: &mut RageState) {
-        if let Some(tl) = self.window.toplevel() {
+    fn unset(&mut self, data: &mut RageState) {
+        let size_changed = self.pending_target_size != self.last_configured_size;
+        let anchor_moved = matches!(
+            self.edges,
+            xdg_toplevel::ResizeEdge::Left
+                | xdg_toplevel::ResizeEdge::Top
+                | xdg_toplevel::ResizeEdge::TopLeft
+                | xdg_toplevel::ResizeEdge::TopRight
+                | xdg_toplevel::ResizeEdge::BottomLeft
+        );
+        if size_changed {
+            self.apply_resize_geometry(
+                data,
+                self.pending_target_loc,
+                self.pending_target_size,
+                anchor_moved,
+                false,
+            );
+            self.last_configured_size = self.pending_target_size;
+        } else if let Some(tl) = self.window.toplevel() {
             tl.with_pending_state(|state| {
                 state.states.unset(xdg_toplevel::State::Resizing);
             });

@@ -137,6 +137,12 @@ pub trait RageApp {
     fn has_pending_background(&self) -> bool {
         false
     }
+    /// Notifies the application when the active XKB keyboard layout group changes.
+    fn on_keyboard_layout(&mut self, _layout_idx: u32) {}
+    /// Returns `true` when custom hover rendering depends on pointer coordinates outside widgets.
+    fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        false
+    }
     /// Optional overlay paint invoked AFTER the CSD window background and `view()` widgets render.
     fn paint_overlay(
         &mut self,
@@ -386,6 +392,7 @@ struct AppHost<A: RageApp> {
     last_draw: Instant,
     ctrl_down: bool,
     shift_down: bool,
+    keyboard_layout: u32,
 }
 
 /// Launches a RageOS Wayland application window and runs its event loop.
@@ -453,6 +460,7 @@ pub fn run_app<A: RageApp + 'static>(
         last_draw: Instant::now() - Duration::from_secs(1),
         ctrl_down: false,
         shift_down: false,
+        keyboard_layout: 0,
     };
 
     let mut prev_animating = false;
@@ -987,10 +995,15 @@ impl<A: RageApp + 'static> KeyboardHandler for AppHost<A> {
         _: &wl_keyboard::WlKeyboard,
         _: u32,
         modifiers: Modifiers,
-        _: u32,
+        layout: u32,
     ) {
         self.ctrl_down = modifiers.ctrl;
         self.shift_down = modifiers.shift;
+        if self.keyboard_layout != layout {
+            self.keyboard_layout = layout;
+            self.app.on_keyboard_layout(layout);
+            self.dirty = true;
+        }
     }
 }
 
@@ -1009,17 +1022,23 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
             let (px, py) = (event.position.0 as f32, event.position.1 as f32);
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
-                    let prev_x = self.ui.pointer_x;
-                    let prev_y = self.ui.pointer_y;
-                    let moved = (px - prev_x).abs() >= 0.5 || (py - prev_y).abs() >= 0.5;
+                    let prev_hovered = self.ui.hovered_id.clone();
+                    let w = self.width as f32;
+                    let h = self.height as f32;
                     if let Some(act) = handle_pointer_motion(&self.cached_widgets, &mut self.ui, px, py) {
                         self.app.on_action(act);
                         self.dirty = true;
-                    } else if matches!(event.kind, PointerEventKind::Enter { .. }) || moved {
+                    } else if matches!(event.kind, PointerEventKind::Enter { .. })
+                        || self.ui.hovered_id != prev_hovered
+                        || self.ui.active_slider_id.is_some()
+                        || self.ui.pressed_id.is_some()
+                        || self.app.hover_motion_needs_redraw(px, py, w, h)
+                    {
                         self.dirty = true;
                     }
                 }
                 PointerEventKind::Leave { .. } => {
+                    self.ui.hovered_id = None;
                     self.ui.pressed_id = None;
                     self.ui.active_slider_id = None;
                     self.ui.pointer_x = -1.0;
