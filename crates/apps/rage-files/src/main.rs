@@ -3,9 +3,16 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
 };
 
-use rage_sys::trash::{empty_trash, list_trash, move_to_trash, restore_from_trash, TrashEntry};
+use rage_sys::{
+    archive::{compress_to_zip, extract_archive, is_archive_path, ArchiveError, ArchiveProgress},
+    trash::{empty_trash, list_trash, move_to_trash, restore_from_trash, TrashEntry},
+};
 use rage_theme::{Color, RageTheme};
 use rage_ui::{
     apply_theme_snapshot, draw_glyph_icon, draw_squircle_icon, run_app, ActionValue, Canvas,
@@ -225,6 +232,21 @@ fn open_file_path(path: &Path) {
     }
 }
 
+enum ArchiveEvent {
+    Progress(ArchiveProgress),
+    Finished(Result<PathBuf, ArchiveError>),
+}
+
+struct ArchiveJob {
+    op_label: &'static str,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<ArchiveEvent>,
+    progress: f32,
+    pct: u8,
+    current_entry: String,
+    target_dir: PathBuf,
+}
+
 struct FilesApp {
     theme: RageTheme,
     sidebar_idx: usize,
@@ -245,6 +267,7 @@ struct FilesApp {
     scroll_row: usize,
     scroll_accum: f32,
     last_view_size: (f32, f32),
+    archive_job: Option<ArchiveJob>,
     status: String,
 }
 
@@ -277,6 +300,7 @@ impl FilesApp {
             scroll_row: 0,
             scroll_accum: 0.0,
             last_view_size: (828.0, 520.0),
+            archive_job: None,
             status: String::new(),
         };
         app.reload();
@@ -431,9 +455,140 @@ impl FilesApp {
     fn open_item(&mut self, item: FileItem) {
         if item.is_dir {
             self.navigate_dir(item.path);
+        } else if is_archive_path(&item.path) {
+            self.start_extract(item.path);
         } else {
             open_file_path(&item.path);
             self.status = format!("Opened {}", item.name);
+        }
+    }
+
+    fn start_compress_selected(&mut self) {
+        if self.in_trash || self.archive_job.is_some() {
+            return;
+        }
+        let Some(item) = self.selected_item().cloned() else {
+            return;
+        };
+        let dest_dir = self.current_dir.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.status = format!("Compressing {}...", item.name);
+        self.archive_job = Some(ArchiveJob {
+            op_label: "Compressing",
+            cancel,
+            rx,
+            progress: 0.0,
+            pct: 0,
+            current_entry: item.name.clone(),
+            target_dir: dest_dir.clone(),
+        });
+        std::thread::spawn(move || {
+            let res = compress_to_zip(&[item.path], &dest_dir, &cancel_bg, |p| {
+                let _ = tx.send(ArchiveEvent::Progress(p));
+            });
+            let _ = tx.send(ArchiveEvent::Finished(res));
+        });
+    }
+
+    fn start_extract(&mut self, archive_path: PathBuf) {
+        if self.in_trash || self.archive_job.is_some() || !is_archive_path(&archive_path) {
+            return;
+        }
+        let target_dir = archive_path
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| self.current_dir.clone());
+        let entry_name = archive_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Archive".into());
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        self.status = format!("Extracting {entry_name}...");
+        self.archive_job = Some(ArchiveJob {
+            op_label: "Extracting",
+            cancel,
+            rx,
+            progress: 0.0,
+            pct: 0,
+            current_entry: entry_name,
+            target_dir,
+        });
+        std::thread::spawn(move || {
+            let res = extract_archive(&archive_path, &cancel_bg, |p| {
+                let _ = tx.send(ArchiveEvent::Progress(p));
+            });
+            let _ = tx.send(ArchiveEvent::Finished(res));
+        });
+    }
+
+    fn cancel_archive_job(&mut self) {
+        if let Some(job) = &self.archive_job {
+            job.cancel.store(true, Ordering::Relaxed);
+            self.status = format!("Canceling {}...", job.op_label.to_ascii_lowercase());
+        }
+    }
+
+    fn poll_archive_job(&mut self) {
+        let mut finished: Option<(&'static str, PathBuf, Result<PathBuf, ArchiveError>)> = None;
+        if let Some(job) = &mut self.archive_job {
+            while let Ok(ev) = job.rx.try_recv() {
+                match ev {
+                    ArchiveEvent::Progress(p) => {
+                        let ratio = if p.total_bytes > 0 {
+                            (p.processed_bytes as f32 / p.total_bytes as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        job.progress = ratio;
+                        job.pct = (ratio * 100.0).round() as u8;
+                        if !p.current_entry.is_empty() {
+                            job.current_entry = p.current_entry;
+                        }
+                        self.status = if job.current_entry.is_empty() {
+                            format!("{}... {}%", job.op_label, job.pct)
+                        } else {
+                            format!("{}... {}% ({})", job.op_label, job.pct, job.current_entry)
+                        };
+                    }
+                    ArchiveEvent::Finished(res) => {
+                        finished = Some((job.op_label, job.target_dir.clone(), res));
+                        break;
+                    }
+                }
+            }
+        }
+        if let Some((op_label, target_dir, res)) = finished {
+            self.archive_job = None;
+            match res {
+                Ok(out_path) => {
+                    if !self.in_trash && self.current_dir == target_dir {
+                        self.reload();
+                        if let Some(idx) = self.entries.iter().position(|e| e.path == out_path) {
+                            self.selected_idx = Some(idx);
+                        }
+                    }
+                    let name = out_path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| out_path.display().to_string());
+                    let verb = if op_label == "Compressing" {
+                        "Compressed to"
+                    } else {
+                        "Extracted to"
+                    };
+                    self.status = format!("{verb} {name}");
+                }
+                Err(ArchiveError::Canceled) => {
+                    self.status = format!("{op_label} canceled");
+                }
+                Err(err) => {
+                    self.status = format!("{op_label} failed: {err}");
+                }
+            }
         }
     }
 
@@ -592,19 +747,22 @@ impl FilesApp {
             } else {
                 vec![("Empty Trash".into(), true)]
             }
-        } else if self.selected_idx.is_some() {
-            let mut items = vec![
-                ("Open".into(), false),
-                ("Open in Terminal".into(), false),
-                ("---".into(), false),
-                ("New Folder".into(), false),
-                ("Copy".into(), false),
-                ("Cut".into(), false),
-            ];
+        } else if let Some(item) = self.selected_item() {
+            let is_archive = !item.is_dir && is_archive_path(&item.path);
+            let mut items = vec![("Open".into(), false)];
+            if is_archive {
+                items.push(("Extract Here".into(), false));
+            }
+            items.push(("Open in Terminal".into(), false));
+            items.push(("---".into(), false));
+            items.push(("New Folder".into(), false));
+            items.push(("Copy".into(), false));
+            items.push(("Cut".into(), false));
             if self.clipboard.is_some() {
                 items.push(("Paste".into(), false));
             }
             items.push(("Rename".into(), false));
+            items.push(("Compress to ZIP".into(), false));
             items.push(("---".into(), false));
             items.push(("Move to Trash".into(), true));
             items
@@ -648,11 +806,16 @@ impl RageApp for FilesApp {
         Some(190.0)
     }
 
+    fn custom_animating(&self) -> bool {
+        self.archive_job.is_some()
+    }
+
     fn take_focus_request(&mut self) -> Option<String> {
         self.pending_focus_input.take()
     }
 
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
+        self.poll_archive_job();
         self.last_view_size = (ctx.width, ctx.height);
         let sidebar_w = 190.0;
         let top = ctx.titlebar_height + 6.0;
@@ -673,6 +836,15 @@ impl RageApp for FilesApp {
                 toolbar_specs.push(("paste", if wide { "Paste" } else { "Ps" }, if wide { 54.0 } else { 36.0 }, true));
             }
             toolbar_specs.push(("rename", if wide { "Rename" } else { "Ren" }, if wide { 64.0 } else { 42.0 }, self.renaming.is_some()));
+            if self.archive_job.is_some() {
+                toolbar_specs.push(("cancel_archive", if wide { "Cancel" } else { "Stop" }, if wide { 62.0 } else { 44.0 }, true));
+            } else if let Some(item) = self.selected_item() {
+                if !item.is_dir && is_archive_path(&item.path) {
+                    toolbar_specs.push(("extract_selected", if wide { "Unzip" } else { "Ext" }, if wide { 56.0 } else { 38.0 }, true));
+                } else {
+                    toolbar_specs.push(("compress_selected", "Zip", if wide { 44.0 } else { 36.0 }, false));
+                }
+            }
             toolbar_specs.push(("up", "Up", if wide { 42.0 } else { 34.0 }, false));
             toolbar_specs.push(("trash_selected", if wide { "Trash" } else { "Tr" }, if wide { 58.0 } else { 36.0 }, false));
         }
@@ -831,12 +1003,23 @@ impl RageApp for FilesApp {
             });
         }
 
+        let status_w = if self.archive_job.is_some() {
+            (content_w - 188.0).max(80.0)
+        } else {
+            content_w
+        };
         widgets.push(Widget::Label {
-            rect: Rect::new(content_x, ctx.height - 24.0, content_w, 18.0),
+            rect: Rect::new(content_x, ctx.height - 24.0, status_w, 18.0),
             text: self.status.clone(),
             size: 12.0,
             secondary: true,
         });
+        if let Some(job) = &self.archive_job {
+            widgets.push(Widget::ProgressBar {
+                rect: Rect::new(content_x + content_w - 176.0, ctx.height - 19.0, 166.0, 8.0),
+                value: job.progress,
+            });
+        }
         if let Some((mx, my)) = self.context_menu {
             let menu_w = 176.0;
             let items = self.context_menu_items();
@@ -940,7 +1123,13 @@ impl RageApp for FilesApp {
             canvas.draw_text(fonts, &name, row_r.x + 30.0, row_r.y + 18.0, 12.5, fg);
             canvas.draw_text(
                 fonts,
-                if item.is_dir { "Folder" } else { "File" },
+                if item.is_dir {
+                    "Folder"
+                } else if is_archive_path(&item.path) {
+                    "Archive"
+                } else {
+                    "File"
+                },
                 content_x + content_w - 190.0,
                 row_r.y + 18.0,
                 12.0,
@@ -1044,6 +1233,10 @@ impl RageApp for FilesApp {
             if self.renaming.is_some() {
                 self.renaming = None;
                 self.status = "Rename canceled".into();
+                return true;
+            }
+            if self.archive_job.is_some() {
+                self.cancel_archive_job();
                 return true;
             }
             if !self.search.is_empty() {
@@ -1180,6 +1373,11 @@ impl RageApp for FilesApp {
                             self.open_item(item);
                         }
                     }
+                    "Extract Here" => {
+                        if let Some(item) = self.selected_item().cloned() {
+                            self.start_extract(item.path);
+                        }
+                    }
                     "Open in Terminal" => {
                         let target_dir = self
                             .selected_item()
@@ -1214,6 +1412,7 @@ impl RageApp for FilesApp {
                             self.status = "Type new name and press Enter".into();
                         }
                     }
+                    "Compress to ZIP" => self.start_compress_selected(),
                     "Move to Trash" => self.trash_selected_item(),
                     "Show Hidden Files" | "Hide Dotfiles" => {
                         self.show_hidden = !self.show_hidden;
@@ -1242,6 +1441,17 @@ impl RageApp for FilesApp {
                     self.pending_focus_input = Some("rename_input".into());
                     self.status = "Type new name and press Enter".into();
                 }
+            }
+            ("compress_selected", ActionValue::Trigger) => {
+                self.start_compress_selected();
+            }
+            ("extract_selected", ActionValue::Trigger) => {
+                if let Some(item) = self.selected_item().cloned() {
+                    self.start_extract(item.path);
+                }
+            }
+            ("cancel_archive", ActionValue::Trigger) => {
+                self.cancel_archive_job();
             }
             ("up", ActionValue::Trigger) => {
                 if !self.in_trash {
@@ -1410,6 +1620,65 @@ mod tests {
         // Empty-area left click in grid mode clears selection
         assert!(app.on_viewport_press(400.0, 420.0, 0x110, 828.0, 520.0));
         assert_eq!(app.selected_idx, None);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn context_menu_and_background_zip_unzip_work_end_to_end() {
+        let base = std::env::temp_dir().join("rage_files_zip_ui_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("docs")).unwrap();
+        fs::write(base.join("docs/readme.txt"), b"rage zip payload").unwrap();
+
+        let mut app = FilesApp::new(false);
+        app.navigate_dir(base.clone());
+        app.selected_idx = app.entries.iter().position(|e| e.name == "docs");
+        assert!(app.selected_idx.is_some());
+
+        let menu_for_dir: Vec<String> = app
+            .context_menu_items()
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert!(menu_for_dir.contains(&"Compress to ZIP".to_string()));
+        assert!(!menu_for_dir.contains(&"Extract Here".to_string()));
+
+        // Start compressing `docs` in background and poll until finished
+        app.start_compress_selected();
+        let start = std::time::Instant::now();
+        while app.archive_job.is_some() && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.poll_archive_job();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.archive_job.is_none());
+        assert!(base.join("docs.zip").is_file());
+        assert_eq!(
+            app.selected_item().map(|i| i.name.as_str()),
+            Some("docs.zip")
+        );
+
+        let menu_for_zip: Vec<String> = app
+            .context_menu_items()
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert!(menu_for_zip.contains(&"Extract Here".to_string()));
+        assert!(menu_for_zip.contains(&"Compress to ZIP".to_string()));
+
+        // Double-click / open archive triggers extraction beside itself as `docs (1)`
+        let zip_item = app.selected_item().cloned().unwrap();
+        app.open_item(zip_item);
+        let start = std::time::Instant::now();
+        while app.archive_job.is_some() && start.elapsed() < std::time::Duration::from_secs(5) {
+            app.poll_archive_job();
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(app.archive_job.is_none());
+        assert_eq!(
+            fs::read(base.join("docs (1)/readme.txt")).unwrap(),
+            b"rage zip payload"
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

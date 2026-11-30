@@ -10,3 +10,5 @@ futures-lite.workspace = true
 serde.workspace = true
 tracing.workspace = true
 zbus.workspace = true
+flate2.workspace = true
+crc32fast.workspace = true

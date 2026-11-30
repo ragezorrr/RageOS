@@ -1,5 +1,6 @@
 //! System integration layer for RageOS: D-Bus clients, XDG `.desktop` apps, Trash, and sysfs.
 
+pub mod archive;
 pub mod audio;
 pub mod dbus_clients;
 pub mod desktop_apps;
