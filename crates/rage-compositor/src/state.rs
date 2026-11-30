@@ -816,7 +816,7 @@ impl RageState {
         }
         let mut last_win = None;
         for (w, loc) in self.screenshot_hidden_windows.drain(..) {
-            self.space.map_element(w.clone(), loc, true);
+            self.space.map_element(w.clone(), loc, false);
             last_win = Some(w);
         }
         if let Some(w) = last_win {

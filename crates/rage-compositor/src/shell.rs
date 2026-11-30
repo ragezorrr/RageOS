@@ -6181,12 +6181,19 @@ pub fn spawn_app_command(exec: &str, wayland_socket: &str) {
         return;
     };
     let args: Vec<&str> = parts.collect();
-    if let Err(err) = Command::new(cmd)
+    match Command::new(cmd)
         .args(args)
         .env("WAYLAND_DISPLAY", wayland_socket)
         .spawn()
     {
-        tracing::warn!(%exec, ?err, "Failed to launch application from shell");
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+        Err(err) => {
+            tracing::warn!(%exec, ?err, "Failed to launch application from shell");
+        }
     }
 }
 

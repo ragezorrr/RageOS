@@ -170,7 +170,7 @@ impl XdgShellHandler for RageState {
         let left_offset = 48 + (idx % 6) * 28;
         let target: Point<i32, Logical> = (left_offset, top_offset).into();
         self.space
-            .map_element(window.clone(), (target.x, target.y + 18), true);
+            .map_element(window.clone(), (target.x, target.y + 18), false);
         if let Some(key) = window_key(&window) {
             self.window_workspaces.insert(key, self.active_workspace);
         }
@@ -402,7 +402,7 @@ impl XdgShellHandler for RageState {
             if cur_sz.w > 0 && cur_sz.h > 0 {
                 self.pre_maximize_geom.entry(sid).or_insert((cur_loc, cur_sz));
             }
-            self.space.map_element(window, (0, top), true);
+            self.space.map_element(window, (0, top), false);
         }
         surface.with_pending_state(|state| {
             state.states.set(xdg_toplevel::State::Maximized);
@@ -422,7 +422,7 @@ impl XdgShellHandler for RageState {
                 .find(|w| w.toplevel().is_some_and(|t| t == &surface))
                 .cloned();
             if let Some(window) = found {
-                self.space.map_element(window, loc, true);
+                self.space.map_element(window, loc, false);
             }
         }
         surface.with_pending_state(|state| {
@@ -454,7 +454,7 @@ impl XdgShellHandler for RageState {
             let prev_loc = self.space.element_location(&window).unwrap_or((72, 56).into());
             let prev_sz = window.geometry().size;
             self.fullscreen_window = Some((window.clone(), prev_loc, prev_sz));
-            self.space.map_element(window, out_geom.loc, true);
+            self.space.map_element(window, out_geom.loc, false);
         }
         surface.with_pending_state(|state| {
             state.states.set(xdg_toplevel::State::Fullscreen);
@@ -470,7 +470,7 @@ impl XdgShellHandler for RageState {
             .take()
             .filter(|(w, _, _)| w.toplevel().is_some_and(|t| t == &surface));
         let restore_size = if let Some((window, loc, sz)) = prev {
-            self.space.map_element(window, loc, true);
+            self.space.map_element(window, loc, false);
             if sz.w > 100 && sz.h > 100 {
                 sz
             } else {
@@ -781,12 +781,16 @@ impl RageState {
     pub fn activate_window(&mut self, window: &Window, serial: Serial) {
         let already_top = self.space.elements().last() == Some(window);
         if !already_top {
-            self.space.raise_element(window, true);
+            self.space.raise_element(window, false);
         }
         let mut activation_changed = false;
         for w in self.space.elements() {
             let active = w == window;
-            if w.set_activated(active) {
+            let state_changed = w.set_activated(active);
+            let needs_initial = w
+                .toplevel()
+                .is_some_and(|tl| !tl.is_initial_configure_sent());
+            if state_changed || needs_initial {
                 activation_changed = true;
                 if let Some(tl) = w.toplevel() {
                     tl.send_configure();
@@ -955,7 +959,7 @@ impl RageState {
                 let _ = x11.set_suspended(false);
                 let _ = x11.set_mapped(true);
             }
-            self.space.map_element(w, restore_loc, true);
+            self.space.map_element(w, restore_loc, false);
         }
 
         let target = self
@@ -1421,7 +1425,7 @@ impl RageState {
             }
         };
 
-        self.space.map_element(window.clone(), loc, true);
+        self.space.map_element(window.clone(), loc, false);
         if let Some(tl) = window.toplevel().cloned() {
             tl.with_pending_state(|s| {
                 s.size = Some(size.into());
@@ -1730,7 +1734,7 @@ impl RageState {
                 let _ = x11.set_suspended(false);
                 let _ = x11.set_mapped(true);
             }
-            self.space.map_element(w.clone(), restore_loc, true);
+            self.space.map_element(w.clone(), restore_loc, false);
             self.activate_window(&w, serial);
             self.sync_shell_windows();
         }
@@ -2483,6 +2487,149 @@ mod tests {
         assert_eq!(
             classify_shortcut(&mods, keysyms::KEY_Right.into(), &[]),
             Some(CompositorShortcut::WorkspaceNext)
+        );
+    }
+
+    #[test]
+    fn new_toplevel_always_sends_initial_configure_and_active_click_is_noop() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+        use smithay::reexports::wayland_server::Display;
+
+        fn push_msg(buf: &mut Vec<u8>, obj: u32, opcode: u16, words: &[u32]) {
+            let size = ((2 + words.len()) * 4) as u32;
+            buf.extend_from_slice(&obj.to_ne_bytes());
+            buf.extend_from_slice(&((size << 16) | opcode as u32).to_ne_bytes());
+            for w in words {
+                buf.extend_from_slice(&w.to_ne_bytes());
+            }
+        }
+
+        fn push_bind(buf: &mut Vec<u8>, registry: u32, name: u32, iface: &str, ver: u32, new_id: u32) {
+            let bytes = iface.as_bytes();
+            let str_len = (bytes.len() + 1) as u32;
+            let pad_words = ((str_len as usize) + 3) / 4;
+            let size = ((2 + 4 + pad_words) * 4) as u32;
+            buf.extend_from_slice(&registry.to_ne_bytes());
+            buf.extend_from_slice(&((size << 16) | 0).to_ne_bytes());
+            buf.extend_from_slice(&name.to_ne_bytes());
+            buf.extend_from_slice(&str_len.to_ne_bytes());
+            let mut sbuf = vec![0u8; pad_words * 4];
+            sbuf[..bytes.len()].copy_from_slice(bytes);
+            buf.extend_from_slice(&sbuf);
+            buf.extend_from_slice(&ver.to_ne_bytes());
+            buf.extend_from_slice(&new_id.to_ne_bytes());
+        }
+
+        fn read_packets(sock: &mut UnixStream) -> Vec<(u32, u16, Vec<u8>)> {
+            sock.set_nonblocking(true).unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match sock.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("read error: {e}"),
+                }
+            }
+            let mut packets = Vec::new();
+            let mut off = 0;
+            while off + 8 <= raw.len() {
+                let obj = u32::from_ne_bytes(raw[off..off + 4].try_into().unwrap());
+                let meta = u32::from_ne_bytes(raw[off + 4..off + 8].try_into().unwrap());
+                let size = (meta >> 16) as usize;
+                let opcode = (meta & 0xFFFF) as u16;
+                assert!(size >= 8 && off + size <= raw.len());
+                packets.push((obj, opcode, raw[off + 8..off + size].to_vec()));
+                off += size;
+            }
+            packets
+        }
+
+        let mut display: Display<RageState> = Display::new().unwrap();
+        let mut state = RageState::new(display.handle(), "test-seat");
+        let _kbd = state.seat.add_keyboard(Default::default(), 200, 25).unwrap();
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        display
+            .handle()
+            .insert_client(server_sock, RageState::client_state_default())
+            .unwrap();
+
+        let mut req = Vec::new();
+        push_msg(&mut req, 1, 1, &[2]); // wl_display.get_registry(2)
+        push_msg(&mut req, 1, 0, &[3]); // wl_display.sync(3)
+        client_sock.write_all(&req).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+
+        let mut comp_global = None;
+        let mut xdg_global = None;
+        for (obj, op, payload) in read_packets(&mut client_sock) {
+            if obj == 2 && op == 0 && payload.len() >= 12 {
+                let name = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                let slen = u32::from_ne_bytes(payload[4..8].try_into().unwrap()) as usize;
+                let iface = std::str::from_utf8(&payload[8..8 + slen - 1]).unwrap();
+                let ver_off = 8 + ((slen + 3) & !3);
+                let ver = u32::from_ne_bytes(payload[ver_off..ver_off + 4].try_into().unwrap());
+                if iface == "wl_compositor" {
+                    comp_global = Some((name, ver.min(5)));
+                } else if iface == "xdg_wm_base" {
+                    xdg_global = Some((name, ver.min(6)));
+                }
+            }
+        }
+        let (comp_name, comp_ver) = comp_global.expect("wl_compositor global");
+        let (xdg_name, xdg_ver) = xdg_global.expect("xdg_wm_base global");
+
+        // Bind globals & open Window 1
+        req.clear();
+        push_bind(&mut req, 2, comp_name, "wl_compositor", comp_ver, 4);
+        push_bind(&mut req, 2, xdg_name, "xdg_wm_base", xdg_ver, 5);
+        push_msg(&mut req, 4, 0, &[6]); // wl_compositor.create_surface(6)
+        push_msg(&mut req, 5, 2, &[7, 6]); // xdg_wm_base.get_xdg_surface(7, 6)
+        push_msg(&mut req, 7, 1, &[8]); // xdg_surface.get_toplevel(8)
+        push_msg(&mut req, 6, 6, &[]); // wl_surface.commit()
+        client_sock.write_all(&req).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+
+        let pkts1 = read_packets(&mut client_sock);
+        assert_eq!(state.space.elements().count(), 1, "pkts1={pkts1:?}");
+        assert!(
+            pkts1.iter().any(|(obj, op, _)| *obj == 7 && *op == 0),
+            "expected initial xdg_surface#7.configure, got {pkts1:?}"
+        );
+
+        // Open Window 2
+        req.clear();
+        push_msg(&mut req, 4, 0, &[9]); // create_surface(9)
+        push_msg(&mut req, 5, 2, &[10, 9]); // get_xdg_surface(10, 9)
+        push_msg(&mut req, 10, 1, &[11]); // get_toplevel(11)
+        push_msg(&mut req, 9, 6, &[]); // commit()
+        client_sock.write_all(&req).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+
+        assert_eq!(state.space.elements().count(), 2);
+        let pkts2 = read_packets(&mut client_sock);
+        assert!(
+            pkts2.iter().any(|(obj, op, _)| *obj == 10 && *op == 0),
+            "expected initial xdg_surface#10.configure, got {pkts2:?}"
+        );
+        assert!(
+            pkts2.iter().any(|(obj, op, _)| *obj == 7 && *op == 0),
+            "expected deactivation xdg_surface#7.configure, got {pkts2:?}"
+        );
+
+        // Re-activating already-active top window must not emit redundant configure
+        let win2 = state.space.elements().last().unwrap().clone();
+        state.activate_window(&win2, smithay::utils::SERIAL_COUNTER.next_serial());
+        display.flush_clients().unwrap();
+        let pkts_noop = read_packets(&mut client_sock);
+        assert!(
+            !pkts_noop.iter().any(|(obj, op, _)| (*obj == 7 || *obj == 10) && *op == 0),
+            "unexpected configure on already-active window: {pkts_noop:?}"
         );
     }
 }

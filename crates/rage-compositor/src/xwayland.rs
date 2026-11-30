@@ -308,7 +308,7 @@ impl XwmHandler for RageState {
                         (72, top).into()
                     }
                 });
-            self.space.map_element(win.clone(), restore_loc, true);
+            self.space.map_element(win.clone(), restore_loc, false);
             self.activate_window(&win, SERIAL_COUNTER.next_serial());
             self.sync_shell_windows();
         }
@@ -431,7 +431,7 @@ impl RageState {
         } else {
             (loc.x, loc.y.max(self.theme.shell.topbar_height)).into()
         };
-        self.space.map_element(window.clone(), map_loc, true);
+        self.space.map_element(window.clone(), map_loc, false);
         if !x11.is_override_redirect() && !self.session_locked {
             self.activate_window(&window, SERIAL_COUNTER.next_serial());
         }
