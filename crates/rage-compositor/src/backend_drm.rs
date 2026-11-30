@@ -166,6 +166,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         runtime.state.launch_greeter(&runtime.socket_name);
     }
 
+    // Wake immediately when existing Wayland clients send requests
+    if let Ok(wayland_fd) = runtime.display.backend().poll_fd().try_clone_to_owned() {
+        loop_handle.insert_source(
+            Generic::new(wayland_fd, Interest::READ, CalloopMode::Level),
+            |_, _, rt| {
+                let _ = rt.display.dispatch_clients(&mut rt.state);
+                Ok(PostAction::Continue)
+            },
+        )?;
+    }
+
     // Wayland client socket source
     loop_handle.insert_source(
         Generic::new(listener, Interest::READ, CalloopMode::Level),
@@ -245,7 +256,31 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         UdevEvent::Changed { .. } => {}
     })?;
 
-    while event_loop.dispatch(Some(Duration::from_millis(16)), &mut runtime).is_ok() {
+    let mut force_render = true;
+    let mut prev_animated = false;
+    let mut last_pointer_location = runtime.state.pointer_location;
+
+    loop {
+        let any_vblank_pending = runtime
+            .gpus
+            .values()
+            .any(|g| g.surfaces.values().any(|s| s.vblank_pending));
+        let dispatch_timeout = if force_render || prev_animated || any_vblank_pending {
+            Duration::from_millis(16)
+        } else {
+            Duration::from_millis(50)
+        };
+        if event_loop
+            .dispatch(Some(dispatch_timeout), &mut runtime)
+            .is_err()
+        {
+            break;
+        }
+        let _ = runtime.display.dispatch_clients(&mut runtime.state);
+        if let Some(xw) = &mut runtime.xwayland {
+            xw.dispatch(&mut runtime.state);
+        }
+
         runtime.state.poll_theme_sync();
         if runtime.state.take_input_prefs_dirty() {
             let prefs = runtime.state.theme.prefs.clone();
@@ -257,16 +292,39 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mode_req = runtime.state.take_display_mode_request();
         if disp_dirty || mode_req.is_some() {
             apply_drm_display_prefs(&mut runtime, mode_req);
+            force_render = true;
         }
-        runtime.state.shell.tick_animations();
-        runtime.state.tick_window_animations();
+
+        let animated =
+            runtime.state.shell.tick_animations() | runtime.state.tick_window_animations();
+        prev_animated = animated;
         runtime.state.space.refresh();
         runtime.state.popups.cleanup();
-        render_all_outputs(&mut runtime);
-        let _ = runtime.display.dispatch_clients(&mut runtime.state);
-        if let Some(xw) = &mut runtime.xwayland {
-            xw.dispatch(&mut runtime.state);
+
+        let pointer_moved = runtime.state.pointer_location != last_pointer_location;
+        let cursor_dirty = runtime.state.take_cursor_dirty();
+        let want_shot = runtime.state.has_pending_screenshot();
+        let needs_render = force_render
+            || want_shot
+            || animated
+            || runtime.state.surface_committed
+            || runtime.state.shell.needs_redraw()
+            || pointer_moved
+            || cursor_dirty;
+        let any_ready = runtime
+            .gpus
+            .values()
+            .any(|g| g.surfaces.values().any(|s| !s.vblank_pending));
+
+        if needs_render && (any_ready || want_shot) {
+            render_all_outputs(&mut runtime);
+            force_render = false;
+            runtime.state.surface_committed = false;
+            last_pointer_location = runtime.state.pointer_location;
+        } else if needs_render {
+            force_render = true;
         }
+
         let _ = runtime.display.flush_clients();
         if runtime.state.should_exit {
             break;
@@ -429,6 +487,7 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
     let clear = rt.state.theme.palette().desktop_fallback_bg.to_array();
     let elapsed_ms = rt.start_time.elapsed().as_millis() as u32;
     let mut pending_shot = rt.state.take_screenshot_request();
+    let hide_shell = rt.state.has_fullscreen_window();
 
     for gpu in rt.gpus.values_mut() {
         let primary_output = gpu
@@ -437,6 +496,14 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
             .find(|s| s.is_primary)
             .or_else(|| gpu.surfaces.values().next())
             .map(|s| s.output.clone());
+        let any_gpu_ready = gpu.surfaces.values().any(|s| {
+            !s.vblank_pending
+                || (primary_output.as_ref() == Some(&s.output) && pending_shot.is_some())
+        });
+        if !any_gpu_ready {
+            continue;
+        }
+
         let out_sz = primary_output
             .as_ref()
             .and_then(|o| o.current_mode().map(|m| m.size))
@@ -445,17 +512,16 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
             .as_ref()
             .map(|o| o.current_scale().fractional_scale())
             .unwrap_or(1.0);
-        let preview_wins = primary_output
-            .as_ref()
-            .and_then(|o| {
-                space_render_elements(&mut gpu.renderer, [&rt.state.space], o, primary_scale as f32)
-                    .ok()
-            })
-            .unwrap_or_default();
-        rt.state
-            .shell
-            .prepare_backdrop(&mut gpu.renderer, out_sz, &preview_wins);
-        let hide_shell = rt.state.has_fullscreen_window();
+        let mut cached_primary_wins = primary_output.as_ref().and_then(|o| {
+            space_render_elements(&mut gpu.renderer, [&rt.state.space], o, primary_scale as f32).ok()
+        });
+        if !hide_shell {
+            if let Some(preview_wins) = cached_primary_wins.as_deref() {
+                rt.state
+                    .shell
+                    .prepare_backdrop(&mut gpu.renderer, out_sz, preview_wins);
+            }
+        }
         let win_shadows = if hide_shell {
             Vec::new()
         } else {
@@ -468,12 +534,27 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                 continue;
             }
             let out_scale = surf.output.current_scale().fractional_scale();
-            let Ok(win_elems) = space_render_elements(
+            let win_elems = if is_primary_target {
+                if let Some(w) = cached_primary_wins.take() {
+                    w
+                } else if let Ok(w) = space_render_elements(
+                    &mut gpu.renderer,
+                    [&rt.state.space],
+                    &surf.output,
+                    out_scale as f32,
+                ) {
+                    w
+                } else {
+                    continue;
+                }
+            } else if let Ok(w) = space_render_elements(
                 &mut gpu.renderer,
                 [&rt.state.space],
                 &surf.output,
                 out_scale as f32,
-            ) else {
+            ) {
+                w
+            } else {
                 continue;
             };
             let shell_elems = if surf.is_primary && !hide_shell {

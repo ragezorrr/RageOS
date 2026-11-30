@@ -1,6 +1,11 @@
 //! 2D ARGB8888 software/SHM renderer with anti-aliased SDF rounded shapes and fontdue text.
 
-use std::{collections::HashMap, fs, path::Path};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use fontdue::{Font, FontSettings};
 use rage_theme::Color;
@@ -14,12 +19,13 @@ struct CachedGlyph {
     bitmap: Vec<u8>,
 }
 
-/// Loads system UI fonts (`Inter`, `Inter Display`, fallback `NotoSans` / `DejaVuSans`) and monospace fonts.
+/// Loads system UI fonts (`Inter`, `Inter Display`, fallback `NotoSans` / `DejaVuSans`) and lazily loads monospace fonts.
 pub struct FontCache {
-    font: Option<Font>,
-    display_font: Option<Font>,
-    bold_font: Option<Font>,
-    mono_font: Option<Font>,
+    font: Option<Arc<Font>>,
+    display_font: Option<Arc<Font>>,
+    bold_font: Option<Arc<Font>>,
+    mono_font: Option<Arc<Font>>,
+    mono_loaded: bool,
     glyphs: HashMap<(char, u32, u8), CachedGlyph>,
     tabular_digit_advance: HashMap<(u32, u8), f32>,
 }
@@ -30,75 +36,102 @@ impl Default for FontCache {
     }
 }
 
-fn load_first_font(candidates: &[&str]) -> Option<Font> {
-    for path in candidates {
-        if Path::new(path).exists() {
-            if let Ok(bytes) = fs::read(path) {
-                if let Ok(parsed) = Font::from_bytes(bytes, FontSettings::default()) {
-                    return Some(parsed);
-                }
+fn find_first_existing(candidates: &[&str]) -> Option<PathBuf> {
+    candidates.iter().map(Path::new).find(|p| p.exists()).map(Path::to_path_buf)
+}
+
+fn load_font_dedup(
+    path: Option<PathBuf>,
+    fc_pattern: &str,
+    parsed_by_path: &mut HashMap<PathBuf, Arc<Font>>,
+) -> Option<Arc<Font>> {
+    if let Some(p) = path {
+        if let Some(cached) = parsed_by_path.get(&p) {
+            return Some(Arc::clone(cached));
+        }
+        if let Ok(bytes) = fs::read(&p) {
+            if let Ok(parsed) = Font::from_bytes(bytes, FontSettings::default()) {
+                let arc = Arc::new(parsed);
+                parsed_by_path.insert(p, Arc::clone(&arc));
+                return Some(arc);
             }
         }
     }
-    None
-}
-
-fn fc_match_font(pattern: &str) -> Option<Font> {
     let out = std::process::Command::new("fc-match")
-        .args(["-f", "%{file}", pattern])
+        .args(["-f", "%{file}", fc_pattern])
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if path.is_empty() {
+    let matched = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if matched.is_empty() {
         return None;
     }
-    let bytes = std::fs::read(path).ok()?;
-    Font::from_bytes(bytes, FontSettings::default()).ok()
+    let p = PathBuf::from(matched);
+    if let Some(cached) = parsed_by_path.get(&p) {
+        return Some(Arc::clone(cached));
+    }
+    let bytes = std::fs::read(&p).ok()?;
+    let parsed = Font::from_bytes(bytes, FontSettings::default()).ok()?;
+    let arc = Arc::new(parsed);
+    parsed_by_path.insert(p, Arc::clone(&arc));
+    Some(arc)
 }
+
+const MONO_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+    "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+];
 
 impl FontCache {
     pub fn new() -> Self {
-        let font = load_first_font(&[
-            "/usr/share/fonts/inter/Inter-Regular.otf",
-            "/usr/share/fonts/inter/Inter-Regular.ttf",
-            "/usr/share/fonts/inter/InterVariable.ttf",
-            "/usr/share/fonts/TTF/Inter-Regular.ttf",
-            "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        ])
-        .or_else(|| fc_match_font("sans-serif"));
-        let display_font = load_first_font(&[
+        let mut by_path: HashMap<PathBuf, Arc<Font>> = HashMap::new();
+        let font = load_font_dedup(
+            find_first_existing(&[
+                "/usr/share/fonts/inter/Inter-Regular.otf",
+                "/usr/share/fonts/inter/Inter-Regular.ttf",
+                "/usr/share/fonts/inter/InterVariable.ttf",
+                "/usr/share/fonts/TTF/Inter-Regular.ttf",
+                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+                "/usr/share/fonts/TTF/DejaVuSans.ttf",
+            ]),
+            "sans-serif",
+            &mut by_path,
+        );
+        let display_path = find_first_existing(&[
             "/usr/share/fonts/inter/InterDisplay-SemiBold.otf",
             "/usr/share/fonts/inter/InterDisplay-Regular.otf",
             "/usr/share/fonts/inter/Inter-SemiBold.otf",
             "/usr/share/fonts/inter/InterVariable.ttf",
             "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
             "/usr/share/fonts/noto/NotoSans-Medium.ttf",
-        ])
-        .or_else(|| fc_match_font("sans-serif:weight=medium"));
-        let bold_font = load_first_font(&[
+        ]);
+        let display_font = if display_path.is_some() || font.is_none() {
+            load_font_dedup(display_path, "sans-serif:weight=medium", &mut by_path)
+        } else {
+            font.clone()
+        };
+        let bold_path = find_first_existing(&[
             "/usr/share/fonts/inter/Inter-SemiBold.otf",
             "/usr/share/fonts/inter/Inter-SemiBold.ttf",
             "/usr/share/fonts/inter/Inter-Medium.otf",
             "/usr/share/fonts/noto/NotoSans-Medium.ttf",
             "/usr/share/fonts/noto/NotoSans-Bold.ttf",
             "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-        ])
-        .or_else(|| fc_match_font("sans-serif:weight=bold"));
-        let mono_font = load_first_font(&[
-            "/usr/share/fonts/TTF/JetBrainsMono-Regular.ttf",
-            "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
-            "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
-        ])
-        .or_else(|| fc_match_font("monospace"));
+        ]);
+        let bold_font = if bold_path.is_some() || font.is_none() {
+            load_font_dedup(bold_path, "sans-serif:weight=bold", &mut by_path)
+        } else {
+            font.clone()
+        };
         Self {
             font,
             display_font,
             bold_font,
-            mono_font,
+            mono_font: None,
+            mono_loaded: false,
             glyphs: HashMap::new(),
             tabular_digit_advance: HashMap::new(),
         }
@@ -107,33 +140,49 @@ impl FontCache {
     pub fn from_font_bytes(bytes: &[u8]) -> Option<Self> {
         let parsed = Font::from_bytes(bytes, FontSettings::default()).ok()?;
         Some(Self {
-            font: Some(parsed),
+            font: Some(Arc::new(parsed)),
             display_font: None,
             bold_font: None,
             mono_font: None,
+            mono_loaded: true,
             glyphs: HashMap::new(),
             tabular_digit_advance: HashMap::new(),
         })
     }
 
-    fn pick_font(&self, px_size: f32, weight_kind: u8) -> Option<&Font> {
+    fn ensure_mono_loaded(&mut self) {
+        if !self.mono_loaded {
+            self.mono_loaded = true;
+            let mut by_path = HashMap::new();
+            self.mono_font = load_font_dedup(
+                find_first_existing(MONO_CANDIDATES),
+                "monospace",
+                &mut by_path,
+            );
+        }
+    }
+
+    fn pick_font(&mut self, px_size: f32, weight_kind: u8) -> Option<&Font> {
+        if weight_kind == 2 {
+            self.ensure_mono_loaded();
+            return self.mono_font.as_deref().or(self.font.as_deref());
+        }
         match weight_kind {
-            2 => self.mono_font.as_ref().or(self.font.as_ref()),
             1 => {
                 if px_size >= 20.0 {
                     self.display_font
-                        .as_ref()
-                        .or(self.bold_font.as_ref())
-                        .or(self.font.as_ref())
+                        .as_deref()
+                        .or(self.bold_font.as_deref())
+                        .or(self.font.as_deref())
                 } else {
-                    self.bold_font.as_ref().or(self.font.as_ref())
+                    self.bold_font.as_deref().or(self.font.as_deref())
                 }
             }
             _ => {
                 if px_size >= 20.0 {
-                    self.display_font.as_ref().or(self.font.as_ref())
+                    self.display_font.as_deref().or(self.font.as_deref())
                 } else {
-                    self.font.as_ref()
+                    self.font.as_deref()
                 }
             }
         }
@@ -191,24 +240,30 @@ impl FontCache {
     }
 
     pub fn elide_text(&mut self, text: &str, max_width: f32, px_size: f32, bold: bool) -> String {
-        let measure = |s: &str, f: &mut FontCache| {
-            if bold {
-                f.measure_width_bold(s, px_size)
-            } else {
-                f.measure_width(s, px_size)
+        let weight_kind = if bold { 1 } else { 0 };
+        let Some(font) = self.pick_font(px_size, weight_kind) else {
+            let max_chars = (max_width / (px_size * 0.55).max(1.0)).floor().max(0.0) as usize;
+            if text.chars().count() <= max_chars {
+                return text.to_string();
             }
+            let keep = max_chars.saturating_sub(1);
+            let mut out: String = text.chars().take(keep).collect();
+            out.push('…');
+            return out;
         };
-        if measure(text, self) <= max_width {
+        let total: f32 = text.chars().map(|c| font.metrics(c, px_size).advance_width).sum();
+        if total <= max_width {
             return text.to_string();
         }
-        let mut out = String::new();
+        let ellipsis_w = font.metrics('…', px_size).advance_width;
+        let mut out = String::with_capacity(text.len().min(64) + 3);
+        let mut acc = 0.0_f32;
         for ch in text.chars() {
-            let mut next = out.clone();
-            next.push(ch);
-            next.push('…');
-            if measure(&next, self) > max_width {
+            let adv = font.metrics(ch, px_size).advance_width;
+            if acc + adv + ellipsis_w > max_width {
                 break;
             }
+            acc += adv;
             out.push(ch);
         }
         out.push('…');
@@ -491,21 +546,76 @@ impl<'a> Canvas<'a> {
             return;
         }
 
+        let ext = (if continuous { radius * 1.5 } else { radius }).clamp(0.0, half_w.min(half_h));
+        let pad_s = thickness + 1.5;
+        let pad_c = ext + thickness + 1.5;
+        let straight_y0 = (y + ext + 0.5).ceil() as i32;
+        let straight_y1 = (y + h - ext - 1.5).floor() as i32;
+        let band_y0 = (y + pad_s).ceil() as i32;
+        let band_y1 = (y + h - pad_s).floor() as i32;
+        let s_skip_l = ((x + pad_s).ceil() as i32).max(min_x);
+        let s_skip_r = ((x + w - pad_s).floor() as i32).min(max_x);
+        let c_skip_l = ((x + pad_c).ceil() as i32).max(min_x);
+        let c_skip_r = ((x + w - pad_c).floor() as i32).min(max_x);
+
         for py in min_y..=max_y {
-            for px in min_x..=max_x {
-                let d = superellipse_box_sdf(
-                    px as f32 + 0.5 - cx,
-                    py as f32 + 0.5 - cy,
-                    half_w,
-                    half_h,
-                    radius,
-                    continuous,
-                );
-                let outer = (0.75 - d).clamp(0.0, 1.0);
-                let inner = (0.75 - (d + thickness)).clamp(0.0, 1.0);
-                let cov = (outer - inner).clamp(0.0, 1.0);
-                if cov > 0.001 {
-                    self.blend_pixel(px, py, color, cov);
+            let (skip_l, skip_r) = if py >= straight_y0 && py <= straight_y1 {
+                (s_skip_l, s_skip_r)
+            } else if py >= band_y0 && py <= band_y1 {
+                (c_skip_l, c_skip_r)
+            } else {
+                (1, 0)
+            };
+            let py_rel = py as f32 + 0.5 - cy;
+            if skip_l <= skip_r {
+                for px in min_x..skip_l {
+                    let d = superellipse_box_sdf(
+                        px as f32 + 0.5 - cx,
+                        py_rel,
+                        half_w,
+                        half_h,
+                        radius,
+                        continuous,
+                    );
+                    let outer = (0.75 - d).clamp(0.0, 1.0);
+                    let inner = (0.75 - (d + thickness)).clamp(0.0, 1.0);
+                    let cov = (outer - inner).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        self.blend_pixel(px, py, color, cov);
+                    }
+                }
+                for px in (skip_r + 1)..=max_x {
+                    let d = superellipse_box_sdf(
+                        px as f32 + 0.5 - cx,
+                        py_rel,
+                        half_w,
+                        half_h,
+                        radius,
+                        continuous,
+                    );
+                    let outer = (0.75 - d).clamp(0.0, 1.0);
+                    let inner = (0.75 - (d + thickness)).clamp(0.0, 1.0);
+                    let cov = (outer - inner).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        self.blend_pixel(px, py, color, cov);
+                    }
+                }
+            } else {
+                for px in min_x..=max_x {
+                    let d = superellipse_box_sdf(
+                        px as f32 + 0.5 - cx,
+                        py_rel,
+                        half_w,
+                        half_h,
+                        radius,
+                        continuous,
+                    );
+                    let outer = (0.75 - d).clamp(0.0, 1.0);
+                    let inner = (0.75 - (d + thickness)).clamp(0.0, 1.0);
+                    let cov = (outer - inner).clamp(0.0, 1.0);
+                    if cov > 0.001 {
+                        self.blend_pixel(px, py, color, cov);
+                    }
                 }
             }
         }
@@ -547,26 +657,82 @@ impl<'a> Canvas<'a> {
         let half_h = clip_h * 0.5;
         let cx = clip_x + half_w;
         let cy = clip_y + half_h;
+        let ext = (if continuous { clip_radius * 1.5 } else { clip_radius }).clamp(0.0, half_w.min(half_h));
+        let inner_x0 = (x.ceil() as i32).max((clip_x + 1.0).ceil() as i32).max(min_x);
+        let inner_x1 = ((x + w).floor() as i32 - 1)
+            .min((clip_x + clip_w - 1.0).floor() as i32)
+            .min(max_x);
+        let inner_y0 = (y.ceil() as i32).max((clip_y + 1.0).ceil() as i32);
+        let inner_y1 = ((y + h).floor() as i32 - 1).min((clip_y + clip_h - 1.0).floor() as i32);
+        let safe_x0 = ((clip_x + ext + 1.0).ceil() as i32).max(inner_x0);
+        let safe_x1 = ((clip_x + clip_w - ext - 1.0).floor() as i32).min(inner_x1);
+        let safe_y0 = (clip_y + ext + 1.0).ceil() as i32;
+        let safe_y1 = (clip_y + clip_h - ext - 1.0).floor() as i32;
+        let opaque = color.a >= 0.999;
+        let solid_px = encode_argb8888(color);
+
         for py in min_y..=max_y {
             let py_f = py as f32 + 0.5;
             if py_f < y || py_f > y + h {
                 continue;
             }
-            for px in min_x..=max_x {
-                let px_f = px as f32 + 0.5;
-                if px_f < x || px_f > x + w {
-                    continue;
+            let (fast_l, fast_r) = if py >= safe_y0 && py <= safe_y1 && py >= inner_y0 && py <= inner_y1 {
+                (inner_x0, inner_x1)
+            } else if py >= inner_y0 && py <= inner_y1 && safe_x0 <= safe_x1 {
+                (safe_x0, safe_x1)
+            } else {
+                (1, 0)
+            };
+
+            if fast_l <= fast_r {
+                for px in min_x..fast_l {
+                    let px_f = px as f32 + 0.5;
+                    if px_f >= x && px_f <= x + w {
+                        let d = superellipse_box_sdf(px_f - cx, py_f - cy, half_w, half_h, clip_radius, continuous);
+                        if d < 0.75 {
+                            self.blend_pixel(px, py, color, (0.75 - d).clamp(0.0, 1.0));
+                        }
+                    }
                 }
-                let d = superellipse_box_sdf(
-                    px_f - cx,
-                    py_f - cy,
-                    half_w,
-                    half_h,
-                    clip_radius,
-                    continuous,
-                );
-                if d < 0.75 {
-                    self.blend_pixel(px, py, color, (0.75 - d).clamp(0.0, 1.0));
+                if opaque {
+                    let row_start = ((py * self.width + fast_l) * 4) as usize;
+                    let row_end = ((py * self.width + fast_r + 1) * 4) as usize;
+                    if row_end <= self.pixels.len() {
+                        for chunk in self.pixels[row_start..row_end].chunks_exact_mut(4) {
+                            chunk.copy_from_slice(&solid_px);
+                        }
+                    }
+                } else {
+                    for px in fast_l..=fast_r {
+                        self.blend_pixel(px, py, color, 1.0);
+                    }
+                }
+                for px in (fast_r + 1)..=max_x {
+                    let px_f = px as f32 + 0.5;
+                    if px_f >= x && px_f <= x + w {
+                        let d = superellipse_box_sdf(px_f - cx, py_f - cy, half_w, half_h, clip_radius, continuous);
+                        if d < 0.75 {
+                            self.blend_pixel(px, py, color, (0.75 - d).clamp(0.0, 1.0));
+                        }
+                    }
+                }
+            } else {
+                for px in min_x..=max_x {
+                    let px_f = px as f32 + 0.5;
+                    if px_f < x || px_f > x + w {
+                        continue;
+                    }
+                    let d = superellipse_box_sdf(
+                        px_f - cx,
+                        py_f - cy,
+                        half_w,
+                        half_h,
+                        clip_radius,
+                        continuous,
+                    );
+                    if d < 0.75 {
+                        self.blend_pixel(px, py, color, (0.75 - d).clamp(0.0, 1.0));
+                    }
                 }
             }
         }
@@ -674,6 +840,16 @@ impl<'a> Canvas<'a> {
             return;
         }
 
+        let ext = (if continuous { radius * 1.5 } else { radius }).clamp(0.0, half_w.min(half_h));
+        let inner_x0 = (x + 1.0).ceil() as i32;
+        let inner_x1 = (x + w - 1.0).floor() as i32;
+        let inner_y0 = (y + 1.0).ceil() as i32;
+        let inner_y1 = (y + h - 1.0).floor() as i32;
+        let safe_x0 = ((x + ext + 1.0).ceil() as i32).max(min_x);
+        let safe_x1 = ((x + w - ext - 1.0).floor() as i32).min(max_x);
+        let safe_y0 = (y + ext + 1.0).ceil() as i32;
+        let safe_y1 = (y + h - ext - 1.0).floor() as i32;
+
         for py in min_y..=max_y {
             let t = ((py as f32 + 0.5 - y) / h).clamp(0.0, 1.0);
             let col = Color {
@@ -682,18 +858,71 @@ impl<'a> Canvas<'a> {
                 b: top_color.b + (bottom_color.b - top_color.b) * t,
                 a: top_color.a + (bottom_color.a - top_color.a) * t,
             };
-            for px in min_x..=max_x {
-                let d = superellipse_box_sdf(
-                    px as f32 + 0.5 - cx,
-                    py as f32 + 0.5 - cy,
-                    half_w,
-                    half_h,
-                    radius,
-                    continuous,
-                );
-                if d < 0.75 {
-                    let cov = (0.75 - d).clamp(0.0, 1.0);
-                    self.blend_pixel(px, py, col, cov);
+            let row_mid = py >= safe_y0 && py <= safe_y1;
+            let row_inside_y = py >= inner_y0 && py <= inner_y1;
+            let (fast_l, fast_r) = if row_mid {
+                (inner_x0.max(min_x), inner_x1.min(max_x))
+            } else if row_inside_y && safe_x0 <= safe_x1 {
+                (safe_x0, safe_x1)
+            } else {
+                (1, 0)
+            };
+
+            if fast_l <= fast_r {
+                for px in min_x..fast_l {
+                    let d = superellipse_box_sdf(
+                        px as f32 + 0.5 - cx,
+                        py as f32 + 0.5 - cy,
+                        half_w,
+                        half_h,
+                        radius,
+                        continuous,
+                    );
+                    if d < 0.75 {
+                        self.blend_pixel(px, py, col, (0.75 - d).clamp(0.0, 1.0));
+                    }
+                }
+                if col.a >= 0.999 {
+                    let solid_px = encode_argb8888(col);
+                    let row_start = ((py * self.width + fast_l) * 4) as usize;
+                    let row_end = ((py * self.width + fast_r + 1) * 4) as usize;
+                    if row_end <= self.pixels.len() {
+                        for chunk in self.pixels[row_start..row_end].chunks_exact_mut(4) {
+                            chunk.copy_from_slice(&solid_px);
+                        }
+                    }
+                } else {
+                    for px in fast_l..=fast_r {
+                        self.blend_pixel(px, py, col, 1.0);
+                    }
+                }
+                for px in (fast_r + 1)..=max_x {
+                    let d = superellipse_box_sdf(
+                        px as f32 + 0.5 - cx,
+                        py as f32 + 0.5 - cy,
+                        half_w,
+                        half_h,
+                        radius,
+                        continuous,
+                    );
+                    if d < 0.75 {
+                        self.blend_pixel(px, py, col, (0.75 - d).clamp(0.0, 1.0));
+                    }
+                }
+            } else {
+                for px in min_x..=max_x {
+                    let d = superellipse_box_sdf(
+                        px as f32 + 0.5 - cx,
+                        py as f32 + 0.5 - cy,
+                        half_w,
+                        half_h,
+                        radius,
+                        continuous,
+                    );
+                    if d < 0.75 {
+                        let cov = (0.75 - d).clamp(0.0, 1.0);
+                        self.blend_pixel(px, py, col, cov);
+                    }
                 }
             }
         }
@@ -896,17 +1125,51 @@ impl<'a> Canvas<'a> {
             return;
         }
 
-        for py in min_y..max_y {
-            for px in min_x..max_x {
-                let u = (((px as f32 + 0.5) - dx) / dw).clamp(0.0, 1.0) * (img.width - 1) as f32;
-                let v = (((py as f32 + 0.5) - dy) / dh).clamp(0.0, 1.0) * (img.height - 1) as f32;
-                let sx = (u.round() as i32).clamp(0, img.width - 1) as usize;
-                let sy = (v.round() as i32).clamp(0, img.height - 1) as usize;
-                let si = (sy * img.width as usize + sx) * 4;
-                let sb = img.data[si] as f32 / 255.0;
-                let sg = img.data[si + 1] as f32 / 255.0;
-                let sr = img.data[si + 2] as f32 / 255.0;
-                let sa = (img.data[si + 3] as f32 / 255.0) * opacity;
+        let max_x_src = (img.width - 1) as f32;
+        let max_y_src = (img.height - 1) as f32;
+        let img_w = img.width as usize;
+        for py in min_y..=max_y {
+            let v = (((py as f32 + 0.5) - dy) / dh * img.height as f32 - 0.5).clamp(0.0, max_y_src);
+            let y0 = v.floor() as usize;
+            let y1 = (y0 + 1).min(img.height as usize - 1);
+            let fy = v - y0 as f32;
+            let row0 = y0 * img_w;
+            let row1 = y1 * img_w;
+            for px in min_x..=max_x {
+                let u = (((px as f32 + 0.5) - dx) / dw * img.width as f32 - 0.5).clamp(0.0, max_x_src);
+                let x0 = u.floor() as usize;
+                let x1 = (x0 + 1).min(img.width as usize - 1);
+                let fx = u - x0 as f32;
+                let w00 = (1.0 - fx) * (1.0 - fy);
+                let w10 = fx * (1.0 - fy);
+                let w01 = (1.0 - fx) * fy;
+                let w11 = fx * fy;
+                let i00 = (row0 + x0) * 4;
+                let i10 = (row0 + x1) * 4;
+                let i01 = (row1 + x0) * 4;
+                let i11 = (row1 + x1) * 4;
+
+                let sb = (img.data[i00] as f32 * w00
+                    + img.data[i10] as f32 * w10
+                    + img.data[i01] as f32 * w01
+                    + img.data[i11] as f32 * w11)
+                    / 255.0;
+                let sg = (img.data[i00 + 1] as f32 * w00
+                    + img.data[i10 + 1] as f32 * w10
+                    + img.data[i01 + 1] as f32 * w01
+                    + img.data[i11 + 1] as f32 * w11)
+                    / 255.0;
+                let sr = (img.data[i00 + 2] as f32 * w00
+                    + img.data[i10 + 2] as f32 * w10
+                    + img.data[i01 + 2] as f32 * w01
+                    + img.data[i11 + 2] as f32 * w11)
+                    / 255.0;
+                let sa = ((img.data[i00 + 3] as f32 * w00
+                    + img.data[i10 + 3] as f32 * w10
+                    + img.data[i01 + 3] as f32 * w01
+                    + img.data[i11 + 3] as f32 * w11)
+                    / 255.0)
+                    * opacity;
                 if sa <= 0.001 {
                     continue;
                 }
@@ -1080,19 +1343,94 @@ impl<'a> Canvas<'a> {
         }
     }
 
-    /// Draws a soft multi-step rounded shadow behind an elevated card or window.
+    /// Draws a soft multi-step rounded shadow behind an elevated card or window in a single composite pass.
     pub fn draw_shadow(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, spread: i32) {
+        if spread <= 0 || w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let s_f = spread as f32;
+        let cy = y + 2.0 + h * 0.5;
+        let cx = x + w * 0.5;
+        let half_w = w * 0.5;
+        let half_h = h * 0.5;
+
+        let min_x = ((x - s_f).floor() as i32 - 1).max(self.clip.0);
+        let min_y = ((y + 2.0 - s_f).floor() as i32 - 1).max(self.clip.1);
+        let max_x = ((x + w + s_f).ceil() as i32 + 1).min(self.clip.2 - 1);
+        let max_y = ((y + 2.0 + h + s_f).ceil() as i32 + 1).min(self.clip.3 - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        let black = Color::from_rgba8(0, 0, 0, 255);
+        let mut inside_rem = 1.0_f32;
         for i in 1..=spread {
-            let expand = i as f32;
-            let alpha = 0.035 * (1.0 - (i as f32 / (spread as f32 + 1.0)));
-            self.fill_continuous_rect(
-                x - expand,
-                y - expand + 2.0,
-                w + expand * 2.0,
-                h + expand * 2.0,
-                radius + expand,
-                Color::from_rgba8(0, 0, 0, 255).with_alpha(alpha),
-            );
+            let a = 0.035 * (1.0 - (i as f32 / (s_f + 1.0)));
+            inside_rem *= 1.0 - a;
+        }
+        let full_inside_alpha = 1.0 - inside_rem;
+
+        let max_ext = ((radius + s_f) * 1.5).clamp(0.0, (half_w + s_f).min(half_h + s_f));
+        let inner_x0 = ((x - 1.0 + 1.0).ceil() as i32).max(min_x);
+        let inner_x1 = ((x + w).floor() as i32 - 1).min(max_x);
+        let inner_y0 = (y + 3.0).ceil() as i32;
+        let inner_y1 = (y + 1.0 + h).floor() as i32;
+        let safe_x0 = ((x + max_ext + 1.0).ceil() as i32).max(min_x);
+        let safe_x1 = ((x + w - max_ext - 1.0).floor() as i32).min(max_x);
+        let safe_y0 = (y + 2.0 + max_ext + 1.0).ceil() as i32;
+        let safe_y1 = (y + 2.0 + h - max_ext - 1.0).floor() as i32;
+
+        let blend_shadow_px = |this: &mut Self, px: i32, py: i32| {
+            let rx = (px as f32 + 0.5) - cx;
+            let ry = (py as f32 + 0.5) - cy;
+            let mut rem = 1.0_f32;
+            for i in 1..=spread {
+                let expand = i as f32;
+                let a = 0.035 * (1.0 - (expand / (s_f + 1.0)));
+                let d = superellipse_box_sdf(
+                    rx,
+                    ry,
+                    half_w + expand,
+                    half_h + expand,
+                    radius + expand,
+                    true,
+                );
+                if d < 0.75 {
+                    let cov = (0.75 - d).clamp(0.0, 1.0);
+                    rem *= 1.0 - (a * cov);
+                }
+            }
+            let alpha = 1.0 - rem;
+            if alpha > 0.001 {
+                this.blend_pixel(px, py, black, alpha);
+            }
+        };
+
+        for py in min_y..=max_y {
+            let row_mid = py >= safe_y0 && py <= safe_y1;
+            let row_inside_y = py >= inner_y0 && py <= inner_y1;
+            let (fast_l, fast_r) = if row_mid {
+                (inner_x0, inner_x1)
+            } else if row_inside_y && safe_x0 <= safe_x1 {
+                (safe_x0, safe_x1)
+            } else {
+                (1, 0)
+            };
+            if fast_l <= fast_r {
+                for px in min_x..fast_l {
+                    blend_shadow_px(self, px, py);
+                }
+                for px in fast_l..=fast_r {
+                    self.blend_pixel(px, py, black, full_inside_alpha);
+                }
+                for px in (fast_r + 1)..=max_x {
+                    blend_shadow_px(self, px, py);
+                }
+            } else {
+                for px in min_x..=max_x {
+                    blend_shadow_px(self, px, py);
+                }
+            }
         }
     }
 
@@ -1297,5 +1635,140 @@ mod tests {
         assert_eq!(buf[center_idx + 1], 119);
         assert_eq!(buf[center_idx + 2], 50);
         assert_eq!(buf[center_idx + 3], 255);
+    }
+
+    #[test]
+    fn stroke_rect_with_interior_skip_matches_full_sdf_scan() {
+        let (w, h) = (96, 80);
+        let col = Color::from_rgba8(240, 120, 40, 200);
+        for continuous in [false, true] {
+            let mut opt_buf = vec![20u8; (w * h * 4) as usize];
+            let mut ref_buf = vec![20u8; (w * h * 4) as usize];
+            {
+                let mut opt = Canvas::new(w, h, &mut opt_buf);
+                opt.stroke_rect_shaped(8.0, 6.0, 80.0, 68.0, 14.0, 2.0, continuous, col);
+            }
+            {
+                let mut ref_c = Canvas::new(w, h, &mut ref_buf);
+                let (x, y, rw, rh, rad, thick) = (8.0_f32, 6.0_f32, 80.0_f32, 68.0_f32, 14.0_f32, 2.0_f32);
+                let hw = rw * 0.5;
+                let hh = rh * 0.5;
+                let cx = x + hw;
+                let cy = y + hh;
+                for py in 5..=75 {
+                    for px in 7..=89 {
+                        let d = superellipse_box_sdf(
+                            px as f32 + 0.5 - cx,
+                            py as f32 + 0.5 - cy,
+                            hw,
+                            hh,
+                            rad,
+                            continuous,
+                        );
+                        let outer = (0.75 - d).clamp(0.0, 1.0);
+                        let inner = (0.75 - (d + thick)).clamp(0.0, 1.0);
+                        let cov = (outer - inner).clamp(0.0, 1.0);
+                        if cov > 0.001 {
+                            ref_c.blend_pixel(px, py, col, cov);
+                        }
+                    }
+                }
+            }
+            assert_eq!(opt_buf, ref_buf, "continuous={continuous}");
+        }
+    }
+
+    #[test]
+    fn fill_continuous_gradient_matches_full_sdf_scan() {
+        let (w, h) = (84, 72);
+        let top = Color::from_rgb_hex(0x4D94FF);
+        let bot = Color::from_rgb_hex(0x2563EB);
+        let mut opt_buf = vec![0u8; (w * h * 4) as usize];
+        let mut ref_buf = vec![0u8; (w * h * 4) as usize];
+        {
+            let mut opt = Canvas::new(w, h, &mut opt_buf);
+            opt.fill_continuous_gradient(6.0, 6.0, 72.0, 60.0, 12.0, top, bot);
+        }
+        {
+            let mut ref_c = Canvas::new(w, h, &mut ref_buf);
+            let (x, y, rw, rh, rad) = (6.0_f32, 6.0_f32, 72.0_f32, 60.0_f32, 12.0_f32);
+            let hw = rw * 0.5;
+            let hh = rh * 0.5;
+            let cx = x + hw;
+            let cy = y + hh;
+            for py in 5..=67 {
+                let t = ((py as f32 + 0.5 - y) / rh).clamp(0.0, 1.0);
+                let col = Color {
+                    r: top.r + (bot.r - top.r) * t,
+                    g: top.g + (bot.g - top.g) * t,
+                    b: top.b + (bot.b - top.b) * t,
+                    a: top.a + (bot.a - top.a) * t,
+                };
+                for px in 5..=79 {
+                    let d = superellipse_box_sdf(
+                        px as f32 + 0.5 - cx,
+                        py as f32 + 0.5 - cy,
+                        hw,
+                        hh,
+                        rad,
+                        true,
+                    );
+                    if d < 0.75 {
+                        let cov = (0.75 - d).clamp(0.0, 1.0);
+                        ref_c.blend_pixel(px, py, col, cov);
+                    }
+                }
+            }
+        }
+        assert_eq!(opt_buf, ref_buf);
+    }
+
+    #[test]
+    fn draw_shadow_single_pass_matches_multipass_alpha() {
+        let (w, h) = (90, 90);
+        let mut opt_buf = vec![240u8; (w * h * 4) as usize];
+        let mut ref_buf = vec![240u8; (w * h * 4) as usize];
+        {
+            let mut opt = Canvas::new(w, h, &mut opt_buf);
+            opt.draw_shadow(20.0, 20.0, 50.0, 46.0, 10.0, 8);
+        }
+        {
+            let mut ref_c = Canvas::new(w, h, &mut ref_buf);
+            for i in 1..=8 {
+                let expand = i as f32;
+                let alpha = 0.035 * (1.0 - (expand / 9.0));
+                ref_c.fill_continuous_rect(
+                    20.0 - expand,
+                    20.0 - expand + 2.0,
+                    50.0 + expand * 2.0,
+                    46.0 + expand * 2.0,
+                    10.0 + expand,
+                    Color::from_rgba8(0, 0, 0, 255).with_alpha(alpha),
+                );
+            }
+        }
+        for (idx, (&a, &b)) in opt_buf.iter().zip(ref_buf.iter()).enumerate() {
+            assert!(
+                a.abs_diff(b) <= 4,
+                "byte mismatch at {idx}: opt={a} ref={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn elide_text_handles_fitting_overflowing_and_unicode() {
+        let mut fonts = FontCache {
+            font: None,
+            display_font: None,
+            bold_font: None,
+            mono_font: None,
+            mono_loaded: true,
+            glyphs: HashMap::new(),
+            tabular_digit_advance: HashMap::new(),
+        };
+        assert_eq!(fonts.elide_text("Привет", 200.0, 14.0, false), "Привет");
+        let elided = fonts.elide_text("ОченьДлинноеНазваниеОкна", 40.0, 14.0, true);
+        assert!(elided.ends_with('…'));
+        assert!(elided.chars().count() < "ОченьДлинноеНазваниеОкна".chars().count());
     }
 }

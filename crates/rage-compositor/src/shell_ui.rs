@@ -7,8 +7,9 @@ use std::time::Instant;
 use rage_sys::desktop_apps::DesktopEntry;
 use rage_theme::{Color, RageTheme, ThemeMode};
 use rage_ui::{
-    draw_desktop_app_icon, draw_glyph_icon, draw_squircle_icon, render_auth_screen, AuthModel,
-    Canvas, FontCache, IconKind, PremulImage, Rect, UiInteraction,
+    draw_desktop_app_icon, draw_desktop_app_icon_cached, draw_glyph_icon, draw_squircle_icon,
+    draw_squircle_icon_cached, render_auth_screen, AuthModel, Canvas, FontCache, IconKind,
+    PremulImage, Rect, UiInteraction,
 };
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
@@ -524,6 +525,8 @@ pub fn render_dock_buffer(
 
     let mut hovered_tooltip: Option<(f32, f32, &str)> = None;
 
+    let mag_raster_px = ((theme.shell.dock_icon_size as f32 * 1.65) * (64.0 / 56.0)).round() as i32;
+
     for (idx, slot) in slots.iter().enumerate() {
         let (cx_w, iy_w, size) = mag_layout.slots[idx];
         let cx = cx_w - buf_x0;
@@ -554,16 +557,27 @@ pub fn render_dock_buffer(
         let ix = cx - draw_sz * 0.5;
         let press_shift = if pressed_idx == Some(idx) { 1.5 } else { 0.0 };
         let draw_iy = iy + press_shift - (draw_sz - size) * 0.5;
+        let raster_px = if mag_ramp > 0.001 {
+            mag_raster_px
+        } else {
+            draw_sz.round() as i32
+        };
         if let Some(desk_icon) = slot.desktop_icon.as_deref() {
-            draw_desktop_app_icon(
+            draw_desktop_app_icon_cached(
                 &mut canvas,
                 Rect::new(ix, draw_iy, draw_sz, draw_sz),
                 Some(desk_icon),
                 &slot.tooltip,
                 &slot.tooltip,
+                raster_px,
             );
         } else {
-            draw_squircle_icon(&mut canvas, Rect::new(ix, draw_iy, draw_sz, draw_sz), slot.icon);
+            draw_squircle_icon_cached(
+                &mut canvas,
+                Rect::new(ix, draw_iy, draw_sz, draw_sz),
+                slot.icon,
+                raster_px,
+            );
         }
         if pressed_idx == Some(idx) {
             canvas.fill_continuous_rect(

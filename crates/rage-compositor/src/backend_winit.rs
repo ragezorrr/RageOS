@@ -250,27 +250,37 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let out_phys = backend.window_size();
             let out_scale = output.current_scale().fractional_scale();
-            {
+            let hide_shell = state.has_fullscreen_window();
+            let cached_wins = {
                 let renderer = backend.renderer();
                 let preview_win_elems =
                     space_render_elements(renderer, [&state.space], &output, out_scale as f32)
-                        .unwrap_or_default();
-                state
-                    .shell
-                    .prepare_backdrop(renderer, out_phys, &preview_win_elems);
-            }
+                        .ok();
+                if !hide_shell {
+                    if let Some(elems_ref) = preview_win_elems.as_deref() {
+                        state
+                            .shell
+                            .prepare_backdrop(renderer, out_phys, elems_ref);
+                    }
+                }
+                preview_win_elems
+            };
 
             let clear_color = state.theme.palette().desktop_fallback_bg.to_array();
             if let Some(pending) = state.take_screenshot_request() {
                 // Render screenshot via offscreen GlesTexture so wl_egl_window never loses its surface mid-frame.
                 let renderer = backend.renderer();
-                let hide_shell = state.has_fullscreen_window();
                 let shell_elems = if hide_shell {
                     Vec::new()
                 } else {
                     state.shell.render_elements(renderer, &state.theme)
                 };
-                let win_elems = space_render_elements(renderer, [&state.space], &output, out_scale as f32)?;
+                let win_elems = if let Some(w) = cached_wins.as_ref() {
+                    let _ = w;
+                    space_render_elements(renderer, [&state.space], &output, out_scale as f32)?
+                } else {
+                    space_render_elements(renderer, [&state.space], &output, out_scale as f32)?
+                };
                 let win_shadows = if hide_shell {
                     Vec::new()
                 } else {
@@ -362,13 +372,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             {
                 let (renderer, mut framebuffer) = backend.bind()?;
-                let hide_shell = state.has_fullscreen_window();
                 let shell_elems = if hide_shell {
                     Vec::new()
                 } else {
                     state.shell.render_elements(renderer, &state.theme)
                 };
-                let win_elems = space_render_elements(renderer, [&state.space], &output, out_scale as f32)?;
+                let win_elems = match cached_wins {
+                    Some(w) => w,
+                    None => space_render_elements(renderer, [&state.space], &output, out_scale as f32)?,
+                };
                 let win_shadows = if hide_shell {
                     Vec::new()
                 } else {

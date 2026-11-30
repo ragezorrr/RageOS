@@ -128,6 +128,15 @@ pub trait RageApp {
     fn custom_animating(&self) -> bool {
         false
     }
+    /// Polls non-visual background channels/timers without forcing continuous frame redraws;
+    /// returns `true` when state changed and a redraw is needed.
+    fn poll_background(&mut self) -> bool {
+        false
+    }
+    /// Returns `true` when background work is active so `poll_background` is checked promptly.
+    fn has_pending_background(&self) -> bool {
+        false
+    }
     /// Optional overlay paint invoked AFTER the CSD window background and `view()` widgets render.
     fn paint_overlay(
         &mut self,
@@ -446,15 +455,27 @@ pub fn run_app<A: RageApp + 'static>(
         shift_down: false,
     };
 
+    let mut prev_animating = false;
     loop {
-        event_loop.dispatch(Duration::from_millis(16), &mut host)?;
+        let timeout = if host.dirty || prev_animating {
+            Duration::from_millis(8)
+        } else if host.app.has_pending_background() {
+            Duration::from_millis(33)
+        } else {
+            Duration::from_millis(100)
+        };
+        event_loop.dispatch(timeout, &mut host)?;
         while let Ok(snap) = host.theme_rx.try_recv() {
             host.synced_theme = Some(snap.clone());
             host.app.on_theme_sync(snap);
             host.dirty = true;
         }
+        if host.app.poll_background() {
+            host.dirty = true;
+        }
         host.ui.now = Instant::now();
         let animating = host.ui.any_animations_active() || host.app.custom_animating();
+        prev_animating = animating;
         if (host.dirty || animating)
             && !host.first_configure
             && host.last_draw.elapsed() >= Duration::from_millis(15)
@@ -761,10 +782,18 @@ impl<A: RageApp + 'static> WindowHandler for AppHost<A> {
         configure: WindowConfigure,
         _: u32,
     ) {
-        self.buffer = None;
+        let mut size_changed = false;
         if let (Some(w), Some(h)) = configure.new_size {
-            self.width = w.get();
-            self.height = h.get();
+            let nw = w.get();
+            let nh = h.get();
+            if nw != self.width || nh != self.height {
+                self.width = nw;
+                self.height = nh;
+                size_changed = true;
+            }
+        }
+        if size_changed || self.first_configure {
+            self.buffer = None;
         }
         self.maximized = configure.is_maximized();
         self.ui.active_window = configure.is_activated();
@@ -980,10 +1009,15 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
             let (px, py) = (event.position.0 as f32, event.position.1 as f32);
             match event.kind {
                 PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                    let prev_x = self.ui.pointer_x;
+                    let prev_y = self.ui.pointer_y;
+                    let moved = (px - prev_x).abs() >= 0.5 || (py - prev_y).abs() >= 0.5;
                     if let Some(act) = handle_pointer_motion(&self.cached_widgets, &mut self.ui, px, py) {
                         self.app.on_action(act);
+                        self.dirty = true;
+                    } else if matches!(event.kind, PointerEventKind::Enter { .. }) || moved {
+                        self.dirty = true;
                     }
-                    self.dirty = true;
                 }
                 PointerEventKind::Leave { .. } => {
                     self.ui.pressed_id = None;

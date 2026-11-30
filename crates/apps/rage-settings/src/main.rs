@@ -193,6 +193,9 @@ const WALLPAPER_FILES: [&str; 12] = [
 
 enum BgUpdate {
     SystemProbe(bool, bool, f64),
+    Volume(f32, bool),
+    Avatar(Option<PremulImage>),
+    WallpaperThumbs(Vec<Option<PremulImage>>),
     Wifi(Vec<(bool, String, String, String)>),
     Bluetooth(Vec<(String, String, bool)>),
     Net(Vec<(String, String, String)>),
@@ -315,13 +318,14 @@ impl Default for SettingsApp {
         let battery_pct = if sys_pct > 0 { sys_pct as f64 } else { 100.0 };
         let username = current_username();
         let local_users = list_local_users();
-        let (volume, muted) = rage_sys::audio::get_sink_volume()
-            .map(|a| (a.volume, a.muted))
-            .unwrap_or((0.65, false));
-
         let (bg_tx, bg_rx) = mpsc::channel();
         let init_tx = bg_tx.clone();
         std::thread::spawn(move || {
+            let (vol, muted) = rage_sys::audio::get_sink_volume()
+                .map(|a| (a.volume, a.muted))
+                .unwrap_or((0.65, false));
+            let _ = init_tx.send(BgUpdate::Volume(vol, muted));
+            let _ = init_tx.send(BgUpdate::Avatar(load_user_avatar()));
             let (wifi_on, bt_on, upower_pct) = probe_system_states();
             let _ = init_tx.send(BgUpdate::SystemProbe(wifi_on, bt_on, upower_pct));
             let _ = init_tx.send(BgUpdate::Wifi(scan_wifi_networks()));
@@ -361,7 +365,7 @@ impl Default for SettingsApp {
             last_height: 600.0,
             bg_tx,
             bg_rx,
-            bg_pending: 6,
+            bg_pending: 8,
             auto_theme: false,
             reduce_transparency: false,
             show_batt_bar: true,
@@ -398,8 +402,8 @@ impl Default for SettingsApp {
             wp_fill_open: false,
             wp_thumbs: Vec::new(),
             wp_thumbs_loaded: false,
-            volume,
-            muted,
+            volume: 0.65,
+            muted: false,
             mic_level: 0.80,
             mic_muted: false,
             alert_idx: 0,
@@ -413,7 +417,7 @@ impl Default for SettingsApp {
             username,
             local_users,
             user_avatar: None,
-            avatar_loaded: false,
+            avatar_loaded: true,
             auto_login: false,
             backlights,
             os_info,
@@ -551,6 +555,23 @@ fn scan_net_interfaces() -> Vec<(String, String, String)> {
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     rows.truncate(5);
     rows
+}
+
+fn load_user_avatar() -> Option<PremulImage> {
+    let mut candidate = None;
+    if let Ok(home) = std::env::var("HOME") {
+        for name in [".face", ".face.icon"] {
+            let p = PathBuf::from(&home).join(name);
+            if p.exists() {
+                candidate = Some(p);
+                break;
+            }
+        }
+    }
+    if candidate.is_none() {
+        candidate = resolve_asset_path("avatars", "1.jpg");
+    }
+    candidate.and_then(|p| load_image_file(&p, 96, 96, true))
 }
 
 fn probe_system_states() -> (bool, bool, f64) {
@@ -803,36 +824,110 @@ impl SettingsApp {
             .collect()
     }
 
-    fn ensure_media_loaded(&mut self) {
-        if !self.wp_thumbs_loaded {
-            self.wp_thumbs_loaded = true;
-            self.wp_thumbs = WALLPAPER_FILES
+    fn maybe_load_wallpaper_thumbs_async(&mut self) {
+        if self.wp_thumbs_loaded {
+            return;
+        }
+        let on_wallpaper_tab = SECTIONS
+            .get(self.tab)
+            .is_some_and(|s| s.title == "Wallpaper");
+        if !on_wallpaper_tab {
+            return;
+        }
+        self.wp_thumbs_loaded = true;
+        self.bg_pending += 1;
+        let tx = self.bg_tx.clone();
+        std::thread::spawn(move || {
+            let thumbs = WALLPAPER_FILES
                 .iter()
                 .map(|file| {
                     let path = resolve_asset_path("wallpapers", file)?;
                     load_image_file(&path, 160, 100, true)
                 })
                 .collect();
-        }
-        if !self.avatar_loaded {
-            self.avatar_loaded = true;
-            let mut candidate = None;
-            if let Ok(home) = std::env::var("HOME") {
-                for name in [".face", ".face.icon"] {
-                    let p = PathBuf::from(&home).join(name);
-                    if p.exists() {
-                        candidate = Some(p);
-                        break;
+            let _ = tx.send(BgUpdate::WallpaperThumbs(thumbs));
+        });
+    }
+
+    fn drain_bg_updates(&mut self) -> bool {
+        let mut changed = false;
+        while let Ok(msg) = self.bg_rx.try_recv() {
+            changed = true;
+            self.bg_pending = self.bg_pending.saturating_sub(1);
+            match msg {
+                BgUpdate::SystemProbe(wifi_on, bt_on, upower_pct) => {
+                    self.wifi_on = wifi_on;
+                    self.bt_on = bt_on;
+                    if self.battery_pct == 100.0 && upower_pct < 100.0 {
+                        self.battery_pct = upower_pct;
+                    }
+                }
+                BgUpdate::Volume(vol, muted) => {
+                    self.volume = vol;
+                    self.muted = muted;
+                }
+                BgUpdate::Avatar(img) => {
+                    self.avatar_loaded = true;
+                    if img.is_some() {
+                        self.user_avatar = img;
+                    }
+                }
+                BgUpdate::WallpaperThumbs(thumbs) => {
+                    self.wp_thumbs = thumbs;
+                }
+                BgUpdate::Wifi(rows) => self.wifi_networks = rows,
+                BgUpdate::Bluetooth(rows) => self.bt_devices = rows,
+                BgUpdate::Net(rows) => self.net_interfaces = rows,
+                BgUpdate::Audio(rows) => self.audio_sinks = rows,
+                BgUpdate::Updates {
+                    items: Ok(list),
+                    from_manual_check: _,
+                } => {
+                    self.update_status = if list.is_empty() {
+                        "RageOS is up to date".into()
+                    } else {
+                        format!("{} package update(s) available", list.len())
+                    };
+                    self.pending_updates = list;
+                }
+                BgUpdate::Updates {
+                    items: Err(e),
+                    from_manual_check: true,
+                } => {
+                    self.update_status = e;
+                }
+                BgUpdate::Updates {
+                    items: Err(_),
+                    from_manual_check: false,
+                } => {}
+                BgUpdate::InstallResult {
+                    res,
+                    reboot_recommended,
+                    remaining,
+                } => {
+                    self.update_installing = false;
+                    match res {
+                        Ok(msg) => {
+                            if let Ok(rem) = remaining {
+                                self.pending_updates = rem;
+                            } else {
+                                self.pending_updates.clear();
+                            }
+                            if reboot_recommended {
+                                self.update_reboot_required = true;
+                                self.update_status = "Updated — restart recommended".into();
+                            } else {
+                                self.update_status = msg;
+                            }
+                        }
+                        Err(err) => {
+                            self.update_status = err;
+                        }
                     }
                 }
             }
-            if candidate.is_none() {
-                candidate = resolve_asset_path("avatars", "1.jpg");
-            }
-            if let Some(p) = candidate {
-                self.user_avatar = load_image_file(&p, 96, 96, true);
-            }
         }
+        changed
     }
 
     fn wallpaper_thumb_rects(&self, x: f32, y: f32, w: f32) -> Vec<Rect> {
@@ -2090,73 +2185,16 @@ impl RageApp for SettingsApp {
         Some(216.0)
     }
 
-    fn custom_animating(&self) -> bool {
+    fn has_pending_background(&self) -> bool {
         self.bg_pending > 0
     }
 
+    fn poll_background(&mut self) -> bool {
+        self.drain_bg_updates()
+    }
+
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
-        while let Ok(msg) = self.bg_rx.try_recv() {
-            self.bg_pending = self.bg_pending.saturating_sub(1);
-            match msg {
-                BgUpdate::SystemProbe(wifi_on, bt_on, upower_pct) => {
-                    self.wifi_on = wifi_on;
-                    self.bt_on = bt_on;
-                    if self.battery_pct == 100.0 && upower_pct < 100.0 {
-                        self.battery_pct = upower_pct;
-                    }
-                }
-                BgUpdate::Wifi(rows) => self.wifi_networks = rows,
-                BgUpdate::Bluetooth(rows) => self.bt_devices = rows,
-                BgUpdate::Net(rows) => self.net_interfaces = rows,
-                BgUpdate::Audio(rows) => self.audio_sinks = rows,
-                BgUpdate::Updates {
-                    items: Ok(list),
-                    from_manual_check: _,
-                } => {
-                    self.update_status = if list.is_empty() {
-                        "RageOS is up to date".into()
-                    } else {
-                        format!("{} package update(s) available", list.len())
-                    };
-                    self.pending_updates = list;
-                }
-                BgUpdate::Updates {
-                    items: Err(e),
-                    from_manual_check: true,
-                } => {
-                    self.update_status = e;
-                }
-                BgUpdate::Updates {
-                    items: Err(_),
-                    from_manual_check: false,
-                } => {}
-                BgUpdate::InstallResult {
-                    res,
-                    reboot_recommended,
-                    remaining,
-                } => {
-                    self.update_installing = false;
-                    match res {
-                        Ok(msg) => {
-                            if let Ok(rem) = remaining {
-                                self.pending_updates = rem;
-                            } else {
-                                self.pending_updates.clear();
-                            }
-                            if reboot_recommended {
-                                self.update_reboot_required = true;
-                                self.update_status = "Updated — restart recommended".into();
-                            } else {
-                                self.update_status = msg;
-                            }
-                        }
-                        Err(err) => {
-                            self.update_status = err;
-                        }
-                    }
-                }
-            }
-        }
+        self.drain_bg_updates();
 
         let sidebar_w = 216.0;
         self.sync_sidebar_scroll(ctx.height);
@@ -2216,7 +2254,7 @@ impl RageApp for SettingsApp {
         width: f32,
         height: f32,
     ) {
-        self.ensure_media_loaded();
+        self.maybe_load_wallpaper_thumbs_async();
         let palette = self.theme.palette();
         let is_dark = matches!(self.theme.mode, ThemeMode::Dark);
         let sidebar_w = 216.0;

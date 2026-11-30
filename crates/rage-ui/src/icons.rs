@@ -2,7 +2,7 @@
 
 use rage_theme::Color;
 
-use crate::{canvas::Canvas, media::load_cached_icon, widgets::Rect};
+use crate::{canvas::Canvas, media::load_cached_icon_arc, widgets::Rect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IconKind {
@@ -217,7 +217,20 @@ pub fn draw_desktop_app_icon(
     app_name: &str,
 ) {
     let px = rect.w.max(rect.h).round() as i32;
-    if px >= 16 {
+    draw_desktop_app_icon_cached(canvas, rect, desktop_icon, app_id, app_name, px);
+}
+
+/// Variant of [`draw_desktop_app_icon`] accepting a fixed `raster_px` cache size so animated
+/// Dock magnification scales one high-res cached icon instead of re-rasterizing per pixel.
+pub fn draw_desktop_app_icon_cached(
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    desktop_icon: Option<&str>,
+    app_id: &str,
+    app_name: &str,
+    raster_px: i32,
+) {
+    if rect.w.max(rect.h).round() as i32 >= 16 {
         let mut candidates: Vec<&str> = Vec::with_capacity(3);
         if let Some(ic) = desktop_icon.map(str::trim).filter(|s| !s.is_empty()) {
             candidates.push(ic);
@@ -227,7 +240,7 @@ pub fn draw_desktop_app_icon(
             candidates.push(id_clean);
         }
         if !candidates.is_empty() {
-            if let Some(img) = load_cached_icon(&candidates, px, None) {
+            if let Some(img) = load_cached_icon_arc(&candidates, raster_px.max(16), None) {
                 canvas.blit_premul_bgra(rect.x, rect.y, rect.w, rect.h, &img, 1.0);
                 return;
             }
@@ -241,14 +254,24 @@ pub fn draw_desktop_app_icon(
             IconKind::from_app_id(app_name)
         }
     };
-    draw_squircle_icon(canvas, rect, kind);
+    draw_squircle_icon_cached(canvas, rect, kind, raster_px);
 }
 
 /// Renders an application squircle icon from the XDG SVG theme (`resvg`), falling back to procedural canvas art.
 pub fn draw_squircle_icon(canvas: &mut Canvas<'_>, rect: Rect, kind: IconKind) {
     let px = rect.w.max(rect.h).round() as i32;
-    if px >= 16 {
-        if let Some(svg_img) = load_cached_icon(kind.xdg_names(), px, None) {
+    draw_squircle_icon_cached(canvas, rect, kind, px);
+}
+
+/// Variant of [`draw_squircle_icon`] using a fixed `raster_px` SVG cache size.
+pub fn draw_squircle_icon_cached(
+    canvas: &mut Canvas<'_>,
+    rect: Rect,
+    kind: IconKind,
+    raster_px: i32,
+) {
+    if rect.w.max(rect.h).round() as i32 >= 16 {
+        if let Some(svg_img) = load_cached_icon_arc(kind.xdg_names(), raster_px.max(16), None) {
             canvas.blit_premul_bgra(rect.x, rect.y, rect.w, rect.h, &svg_img, 1.0);
             return;
         }
@@ -419,7 +442,7 @@ pub fn draw_glyph_icon(
     if px >= 10 {
         let sym_names = kind.symbolic_xdg_names();
         if !sym_names.is_empty() {
-            if let Some(svg_img) = load_cached_icon(sym_names, px, Some(color)) {
+            if let Some(svg_img) = load_cached_icon_arc(sym_names, px, Some(color)) {
                 let pxf = px as f32;
                 canvas.blit_premul_bgra(
                     (cx - pxf * 0.5).round(),

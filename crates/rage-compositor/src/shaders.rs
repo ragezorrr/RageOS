@@ -503,7 +503,8 @@ impl BlurPipeline {
         Ok(())
     }
 
-    /// Captures wallpaper + mapped windows at half-res (crisp Liquid Glass lens) and builds medium/deep Kawase tiers.
+    /// Captures wallpaper + mapped windows at half-res (crisp Liquid Glass lens) and builds medium/deep Kawase tiers
+    /// only when an overlay/popup/toast/OSD needs them (or on initial allocation).
     pub fn update_backdrop<W: RenderElement<GlesRenderer>>(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -511,10 +512,13 @@ impl BlurPipeline {
         output_size: Size<i32, Physical>,
         wallpaper_elem: &W,
         space_elems: &[SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>],
+        need_medium_deep: bool,
     ) -> Option<BackdropTextures> {
+        let had_tiers = self.tex_med.is_some() && self.tex_a.is_some();
         if self.ensure_textures(renderer, output_size).is_err() {
             return None;
         }
+        let build_tiers = need_medium_deep || !had_tiers;
         let hw = self.half_size.w;
         let hh = self.half_size.h;
         let half_phys = Size::from((hw, hh));
@@ -571,6 +575,14 @@ impl BlurPipeline {
                 ],
             );
             let _ = frame.finish();
+        }
+
+        if !build_tiers {
+            return Some(BackdropTextures {
+                crisp: self.half_b.clone()?,
+                medium: self.tex_med.clone()?,
+                deep: self.tex_a.clone()?,
+            });
         }
 
         // Quarter-res downsample -> Medium tier (2 passes [0.85, 1.35]) & Deep tier (+2 passes [2.25, 3.25])
@@ -769,8 +781,8 @@ impl Element for BlurredGlassElement {
         OpaqueRegions::default()
     }
 
-    fn damage_since(&self, _scale: Scale<f64>, _commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
-        DamageSet::from_slice(&[Rectangle::from_size(self.area.size.to_physical_precise_round(_scale))])
+    fn damage_since(&self, scale: Scale<f64>, commit: Option<CommitCounter>) -> DamageSet<i32, Physical> {
+        glass_damage_since(self.area, self.commit, scale, commit)
     }
 
     fn kind(&self) -> Kind {
@@ -815,5 +827,41 @@ impl RenderElement<GlesRenderer> for BlurredGlassElement {
                 Uniform::new("u_glass_params", self.glass_params),
             ],
         )
+    }
+}
+
+/// Computes incremental damage for a `BlurredGlassElement` against the last presented commit counter.
+pub(crate) fn glass_damage_since(
+    area: Rectangle<i32, Logical>,
+    element_commit: CommitCounter,
+    scale: Scale<f64>,
+    commit: Option<CommitCounter>,
+) -> DamageSet<i32, Physical> {
+    if commit == Some(element_commit) {
+        DamageSet::default()
+    } else {
+        DamageSet::from_slice(&[Rectangle::from_size(
+            area.size.to_physical_precise_round(scale),
+        )])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn commit_matching_skips_redundant_damage_and_reports_changed_damage() {
+        let mut c1 = CommitCounter::default();
+        c1.increment();
+        let mut c2 = CommitCounter::default();
+        c2.increment();
+        c2.increment();
+        let area = Rectangle::new((0, 0).into(), (200, 80).into());
+        let scale = Scale::from(1.0);
+
+        assert!(glass_damage_since(area, c1, scale, Some(c1)).is_empty());
+        assert_eq!(glass_damage_since(area, c1, scale, Some(c2)).len(), 1);
+        assert_eq!(glass_damage_since(area, c1, scale, None).len(), 1);
     }
 }

@@ -83,7 +83,9 @@ impl CompositorHandler for RageState {
         on_commit_buffer_handler::<Self>(surface);
         self.popups.commit(surface);
         self.surface_committed = true;
-        self.shell.mark_backdrop_dirty();
+        if !self.has_fullscreen_window() {
+            self.shell.mark_backdrop_dirty();
+        }
         let found = self
             .space
             .elements()
@@ -562,6 +564,7 @@ impl SeatHandler for RageState {
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
         self.cursor_status = image;
+        self.cursor_dirty = true;
     }
 }
 
@@ -659,6 +662,9 @@ impl RageState {
                 kbd.set_focus(self, Some(surface), serial);
             }
         }
+        if !self.has_fullscreen_window() {
+            self.shell.mark_backdrop_dirty();
+        }
     }
 
     /// Focuses and raises the top-most window under the current pointer location.
@@ -686,10 +692,13 @@ impl RageState {
             .focused_window()
             .map(|w| window_title_and_app_id(&w))
             .unwrap_or((None, None));
-        self.shell
+        let top_changed = self
+            .shell
             .set_focused_app_info(top_title.as_deref().unwrap_or("RageOS"), top_app_id.as_deref());
-        self.shell.rebuild_dock_slots(&self.theme, &running_ids);
-        self.shell.mark_backdrop_dirty();
+        let dock_changed = self.shell.sync_dock_running_apps(&self.theme, &running_ids);
+        if (top_changed || dock_changed) && !self.has_fullscreen_window() {
+            self.shell.mark_backdrop_dirty();
+        }
     }
 
     /// Returns the currently focused (or top-most mapped) window.

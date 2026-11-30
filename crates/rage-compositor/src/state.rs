@@ -102,6 +102,7 @@ pub struct RageState {
     pub shell: ShellState,
     pub should_exit: bool,
     pub surface_committed: bool,
+    pub cursor_dirty: bool,
     pub greeter_mode: bool,
     pub greeter_child: Option<std::process::Child>,
     pub fullscreen_window: Option<(Window, Point<i32, Logical>, smithay::utils::Size<i32, Logical>)>,
@@ -269,6 +270,7 @@ impl RageState {
             shell,
             should_exit: false,
             surface_committed: true,
+            cursor_dirty: true,
             greeter_mode: std::env::var_os("RAGE_GREETER").is_some(),
             greeter_child: None,
             fullscreen_window: None,
@@ -888,6 +890,11 @@ impl RageState {
 
     pub fn take_screenshot_request(&mut self) -> Option<PendingScreenshot> {
         self.pending_screenshot.take()
+    }
+
+    /// Consumes pending cursor status dirty flag for idle frame skipping.
+    pub fn take_cursor_dirty(&mut self) -> bool {
+        std::mem::take(&mut self.cursor_dirty)
     }
 
     /// Consumes pending libinput preference updates (natural scroll, tap-to-click, speed).

@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 use image::imageops::FilterType;
@@ -244,12 +244,19 @@ struct IconCacheKey {
     tint_rgb: Option<[u8; 3]>,
 }
 
-static ICON_CACHE: OnceLock<Mutex<HashMap<IconCacheKey, Option<PremulImage>>>> = OnceLock::new();
+static ICON_CACHE: OnceLock<Mutex<HashMap<IconCacheKey, Option<Arc<PremulImage>>>>> =
+    OnceLock::new();
+static ICON_PATH_CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
 
 /// Clears cached icon-lookup misses (`None`) so newly installed applications immediately get icons.
 pub fn invalidate_missing_icons() {
     if let Some(cache) = ICON_CACHE.get() {
         if let Ok(mut guard) = cache.lock() {
+            guard.retain(|_, val| val.is_some());
+        }
+    }
+    if let Some(paths) = ICON_PATH_CACHE.get() {
+        if let Ok(mut guard) = paths.lock() {
             guard.retain(|_, val| val.is_some());
         }
     }
@@ -260,6 +267,20 @@ fn find_icon_file(name: &str) -> Option<PathBuf> {
     if trimmed.is_empty() || trimmed.contains("..") || trimmed.contains('\\') {
         return None;
     }
+    let path_cache = ICON_PATH_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = path_cache.lock() {
+        if let Some(hit) = guard.get(trimmed) {
+            return hit.clone();
+        }
+    }
+    let found = find_icon_file_uncached(trimmed);
+    if let Ok(mut guard) = path_cache.lock() {
+        guard.insert(trimmed.to_string(), found.clone());
+    }
+    found
+}
+
+fn find_icon_file_uncached(trimmed: &str) -> Option<PathBuf> {
     // Support absolute paths directly specified in `.desktop` `Icon=` fields.
     if trimmed.starts_with('/') {
         let p = PathBuf::from(trimmed);
@@ -296,7 +317,8 @@ fn find_icon_file(name: &str) -> Option<PathBuf> {
         "64x64/apps",
         "48x48/apps",
     ];
-    for root in icon_search_roots() {
+    let roots = icon_search_roots();
+    for root in &roots {
         for sub in svg_subdirs {
             let p = root.join(sub).join(format!("{clean}.svg"));
             if p.exists() {
@@ -308,7 +330,7 @@ fn find_icon_file(name: &str) -> Option<PathBuf> {
             return Some(direct_svg);
         }
     }
-    for root in icon_search_roots() {
+    for root in &roots {
         for sub in png_subdirs {
             let p = root.join(sub).join(format!("{clean}.png"));
             if p.exists() {
@@ -323,12 +345,12 @@ fn find_icon_file(name: &str) -> Option<PathBuf> {
     None
 }
 
-/// Looks up and caches a rasterized XDG SVG icon at `size_px x size_px`.
-pub fn load_cached_icon(
+/// Looks up and caches a shared rasterized XDG icon at `size_px x size_px`.
+pub fn load_cached_icon_arc(
     icon_names: &[&str],
     size_px: i32,
     tint_color: Option<Color>,
-) -> Option<PremulImage> {
+) -> Option<Arc<PremulImage>> {
     let px = size_px.max(8);
     let tint_rgb = tint_color.map(|c| {
         [
@@ -358,12 +380,12 @@ pub fn load_cached_icon(
             if path.extension().and_then(|e| e.to_str()) == Some("svg") {
                 if let Ok(bytes) = fs::read(&path) {
                     if let Some(img) = render_svg_bytes(&bytes, px, px, tint_color) {
-                        rendered = Some(img);
+                        rendered = Some(Arc::new(img));
                         break;
                     }
                 }
             } else if let Some(img) = load_image_file(&path, px, px, false) {
-                rendered = Some(img);
+                rendered = Some(Arc::new(img));
                 break;
             }
         }
@@ -373,6 +395,15 @@ pub fn load_cached_icon(
         guard.insert(key, rendered.clone());
     }
     rendered
+}
+
+/// Looks up and caches a rasterized XDG SVG icon at `size_px x size_px`.
+pub fn load_cached_icon(
+    icon_names: &[&str],
+    size_px: i32,
+    tint_color: Option<Color>,
+) -> Option<PremulImage> {
+    load_cached_icon_arc(icon_names, size_px, tint_color).map(|a| (*a).clone())
 }
 
 /// Saves raw RGBA8888 pixels to a PNG file in pure Rust (optionally flipping rows vertically for GL FBOs).

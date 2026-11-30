@@ -2,6 +2,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     process::Command,
+    sync::mpsc,
     time::{Duration, Instant},
 };
 
@@ -623,6 +624,54 @@ pub struct ShellState {
     backdrop_dirty: bool,
     last_backdrop_update: Instant,
     last_clock_tick: Instant,
+    backdrop_tiers_valid: bool,
+    apps_tx: mpsc::Sender<(u64, Vec<DesktopEntry>)>,
+    apps_rx: mpsc::Receiver<(u64, Vec<DesktopEntry>)>,
+    apps_scan_in_flight: bool,
+    init_vol_rx: mpsc::Receiver<f32>,
+    volume_tx: mpsc::Sender<(f32, Option<bool>)>,
+    backlight_tx: mpsc::Sender<(BacklightDevice, f32)>,
+}
+
+fn spawn_volume_worker() -> mpsc::Sender<(f32, Option<bool>)> {
+    let (tx, rx) = mpsc::channel::<(f32, Option<bool>)>();
+    if !cfg!(test) {
+        std::thread::spawn(move || {
+            while let Ok(mut latest) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    if latest.1.is_some() && newer.1.is_none() {
+                        latest = (newer.0, latest.1);
+                    } else {
+                        latest = newer;
+                    }
+                }
+                if let Some(mute) = latest.1 {
+                    let _ = set_sink_mute(mute);
+                    if !mute {
+                        let _ = set_sink_volume(latest.0);
+                    }
+                } else {
+                    let _ = set_sink_volume(latest.0);
+                }
+            }
+        });
+    }
+    tx
+}
+
+fn spawn_backlight_worker() -> mpsc::Sender<(BacklightDevice, f32)> {
+    let (tx, rx) = mpsc::channel::<(BacklightDevice, f32)>();
+    if !cfg!(test) {
+        std::thread::spawn(move || {
+            while let Ok(mut latest) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    latest = newer;
+                }
+                let _ = set_backlight_ratio(&latest.0, latest.1);
+            }
+        });
+    }
+    tx
 }
 
 #[derive(Debug, Clone)]
@@ -668,9 +717,18 @@ impl ShellState {
         if let Some(bl) = backlights.first() {
             model.brightness = bl.ratio();
         }
-        if let Some(aud) = get_sink_volume() {
-            model.volume = if aud.muted { 0.0 } else { aud.volume.clamp(0.0, 1.0) };
+        let (init_vol_tx, init_vol_rx) = mpsc::channel();
+        if !cfg!(test) {
+            std::thread::spawn(move || {
+                if let Some(aud) = get_sink_volume() {
+                    let v = if aud.muted { 0.0 } else { aud.volume.clamp(0.0, 1.0) };
+                    let _ = init_vol_tx.send(v);
+                }
+            });
         }
+        let (apps_tx, apps_rx) = mpsc::channel();
+        let volume_tx = spawn_volume_worker();
+        let backlight_tx = spawn_backlight_worker();
 
         let user_avatar = load_user_avatar_image();
         let mut auth_model = AuthModel::new(model.username.clone(), list_local_users(), false);
@@ -775,6 +833,13 @@ impl ShellState {
             backdrop_dirty: true,
             last_backdrop_update: now - Duration::from_secs(1),
             last_clock_tick: now,
+            backdrop_tiers_valid: false,
+            apps_tx,
+            apps_rx,
+            apps_scan_in_flight: false,
+            init_vol_rx,
+            volume_tx,
+            backlight_tx,
         };
         state.rebuild_dock_slots(theme, &[]);
         state
@@ -909,6 +974,56 @@ impl ShellState {
         self.sync_theme_and_size(theme, self.output_size);
     }
 
+    /// Triggers an asynchronous XDG `.desktop` scan so the compositor main thread never blocks on disk I/O.
+    pub fn trigger_apps_refresh_async(&mut self, force: bool) {
+        if self.apps_scan_in_flight {
+            return;
+        }
+        self.apps_scan_in_flight = true;
+        let prev_fp = self.apps_fingerprint;
+        let tx = self.apps_tx.clone();
+        std::thread::spawn(move || {
+            let fp = applications_fingerprint();
+            if force || fp != prev_fp {
+                rage_ui::invalidate_missing_icons();
+                let fresh = scan_applications();
+                let _ = tx.send((fp, fresh));
+            } else {
+                let _ = tx.send((fp, Vec::new()));
+            }
+        });
+    }
+
+    fn apply_scanned_apps(&mut self, fp: u64, fresh: Vec<DesktopEntry>) -> bool {
+        self.apps_scan_in_flight = false;
+        let changed_fp = fp != self.apps_fingerprint;
+        self.apps_fingerprint = fp;
+        if (fresh.is_empty() && !changed_fp) || fresh == self.apps {
+            return false;
+        }
+        if !fresh.is_empty() || changed_fp {
+            self.apps = fresh;
+            let items = self.build_launchpad_items();
+            let m = LaunchpadMetrics::compute(
+                self.layout.launcher.size.w as f32,
+                self.layout.launcher.size.h as f32,
+            );
+            let total_pages = items.len().div_ceil(m.per_page).max(1);
+            if self.launchpad_page >= total_pages {
+                self.launchpad_page = total_pages.saturating_sub(1);
+            }
+            if let Some(folder_idx) = self.launchpad_folder_open {
+                if !matches!(items.get(folder_idx), Some(LaunchpadItem::Folder { .. })) {
+                    self.launchpad_folder_open = None;
+                }
+            }
+            self.overlay_dirty = true;
+            self.dock_dirty = true;
+            return true;
+        }
+        false
+    }
+
     /// Rescans XDG `.desktop` directories when files changed (or unconditionally when `force` is true),
     /// invalidating missing icon cache entries so newly installed apps appear immediately without rebooting.
     pub fn refresh_apps(&mut self, force: bool) -> bool {
@@ -937,7 +1052,6 @@ impl ShellState {
             }
             self.overlay_dirty = true;
             self.dock_dirty = true;
-            self.ui_dirty = true;
             return true;
         }
         false
@@ -961,7 +1075,7 @@ impl ShellState {
         }
         self.overlay = next;
         if self.overlay == ActiveOverlay::Launcher {
-            self.refresh_apps(true);
+            self.trigger_apps_refresh_async(true);
         } else {
             self.model.launcher_query.clear();
             self.launchpad_page = 0;
@@ -1063,7 +1177,7 @@ impl ShellState {
         std::mem::take(&mut self.screenshot_cancelled)
     }
 
-    pub fn set_focused_app_info(&mut self, name: &str, app_id: Option<&str>) {
+    pub fn set_focused_app_info(&mut self, name: &str, app_id: Option<&str>) -> bool {
         let friendly = app_id.and_then(|id| {
             let norm = id
                 .trim_end_matches(".desktop")
@@ -1092,8 +1206,10 @@ impl ShellState {
         if self.model.focused_app_name != clean || self.model.focused_app_id != next_id {
             self.model.focused_app_name = clean.to_string();
             self.model.focused_app_id = next_id;
-            self.ui_dirty = true;
+            self.topbar_dirty = true;
+            return true;
         }
+        false
     }
 
     pub fn tick_clock(&mut self) {
@@ -1236,12 +1352,24 @@ impl ShellState {
             }
         }
 
+        let mut vol_changed = false;
+        while let Ok(v) = self.init_vol_rx.try_recv() {
+            if (self.model.volume - v).abs() > 0.005 {
+                self.model.volume = v;
+                self.topbar_dirty = true;
+                vol_changed = true;
+            }
+        }
+
         let mut apps_changed = false;
-        if now.duration_since(self.last_apps_check) >= Duration::from_secs(2) {
-            self.last_apps_check = now;
-            if self.refresh_apps(false) {
+        while let Ok((fp, fresh)) = self.apps_rx.try_recv() {
+            if self.apply_scanned_apps(fp, fresh) {
                 apps_changed = true;
             }
+        }
+        if now.duration_since(self.last_apps_check) >= Duration::from_secs(2) {
+            self.last_apps_check = now;
+            self.trigger_apps_refresh_async(false);
         }
 
         if dock_changed {
@@ -1256,7 +1384,13 @@ impl ShellState {
         if osd_changed {
             self.osd_dirty = true;
         }
-        dock_changed || waiting_dwell || overlay_changed || toasts_changed || osd_changed || apps_changed
+        dock_changed
+            || waiting_dwell
+            || overlay_changed
+            || toasts_changed
+            || osd_changed
+            || apps_changed
+            || vol_changed
     }
 
     pub fn mark_backdrop_dirty(&mut self) {
@@ -1321,10 +1455,7 @@ impl ShellState {
     pub fn adjust_volume(&mut self, delta: f32) {
         let next = (self.model.volume + delta).clamp(0.0, 1.0);
         self.model.volume = next;
-        std::thread::spawn(move || {
-            let _ = set_sink_mute(false);
-            let _ = set_sink_volume(next);
-        });
+        let _ = self.volume_tx.send((next, Some(false)));
         self.topbar_dirty = true;
         if self.overlay == ActiveOverlay::ControlCenter {
             self.overlay_dirty = true;
@@ -1340,12 +1471,7 @@ impl ShellState {
             self.model.volume = 0.5;
         }
         let next = self.model.volume;
-        std::thread::spawn(move || {
-            let _ = set_sink_mute(muting);
-            if !muting {
-                let _ = set_sink_volume(next);
-            }
-        });
+        let _ = self.volume_tx.send((next, Some(muting)));
         self.topbar_dirty = true;
         if self.overlay == ActiveOverlay::ControlCenter {
             self.overlay_dirty = true;
@@ -1357,8 +1483,8 @@ impl ShellState {
     pub fn adjust_brightness(&mut self, delta: f32) {
         let next = (self.model.brightness + delta).clamp(0.05, 1.0);
         self.model.brightness = next;
-        if let Some(bl) = self.backlights.first() {
-            let _ = set_backlight_ratio(bl, next);
+        if let Some(bl) = self.backlights.first().cloned() {
+            let _ = self.backlight_tx.send((bl, next));
         }
         if self.overlay == ActiveOverlay::ControlCenter {
             self.overlay_dirty = true;
@@ -1714,6 +1840,28 @@ impl ShellState {
         self.rebuild_dock_slots(theme, &running);
     }
 
+    /// Updates Dock running indicators & launch bounces only when the active app list actually changed.
+    pub fn sync_dock_running_apps(&mut self, theme: &RageTheme, running_app_ids: &[String]) -> bool {
+        let now = Instant::now();
+        let mut bounce_updated = false;
+        for (key, b) in self.dock_bounces.iter_mut() {
+            if b.launching && running_app_ids.iter().any(|r| dock_app_matches(r, key)) {
+                b.launching = false;
+                let elapsed = now.duration_since(b.started).as_secs_f32();
+                b.stop_at = Some(((elapsed / 0.64).floor() + 1.0) * 0.64);
+                bounce_updated = true;
+            }
+        }
+        if self.last_running_app_ids == running_app_ids && !self.dock_slots.is_empty() {
+            if bounce_updated {
+                self.dock_dirty = true;
+            }
+            return false;
+        }
+        self.rebuild_dock_slots(theme, running_app_ids);
+        true
+    }
+
     pub fn rebuild_dock_slots(&mut self, theme: &RageTheme, running_app_ids: &[String]) {
         self.last_running_app_ids = running_app_ids.to_vec();
         let now = Instant::now();
@@ -1892,7 +2040,6 @@ impl ShellState {
 
         self.dock_slots = slots;
         self.dock_dirty = true;
-        self.ui_dirty = true;
     }
 
     fn build_launchpad_items(&self) -> Vec<LaunchpadItem> {
@@ -2117,17 +2264,25 @@ impl ShellState {
         }
         self.ui_dirty = true;
         self.backdrop_dirty = true;
+        self.blur_commit.increment();
     }
 
     /// Runs the 2-pass offscreen Kawase Blur pipeline ONLY when backdrop content changed
-    /// (cached when idle, rate-limited to ~30Hz while dragging windows).
+    /// (cached when idle, rate-limited to ~60Hz while dragging windows, and skipping medium/deep
+    /// quarter-res tiers when no overlay/popup/toast/OSD needs them).
     pub fn prepare_backdrop(
         &mut self,
         renderer: &mut GlesRenderer,
         output_phys: Size<i32, Physical>,
         space_elems: &[SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>],
     ) {
+        let need_medium_deep = self.overlay != ActiveOverlay::None
+            || self.open_menu.is_some()
+            || !self.toasts.is_empty()
+            || self.osd.is_some();
+        let missing_tiers = need_medium_deep && !self.backdrop_tiers_valid;
         if self.blur_tex.is_some()
+            && !missing_tiers
             && (!self.backdrop_dirty
                 || self.last_backdrop_update.elapsed() < Duration::from_millis(16))
         {
@@ -2141,7 +2296,9 @@ impl ShellState {
                 output_phys,
                 wp_el,
                 space_elems,
+                need_medium_deep,
             );
+            self.backdrop_tiers_valid = need_medium_deep || self.backdrop_tiers_valid;
             self.blur_commit.increment();
             self.backdrop_dirty = false;
             self.last_backdrop_update = Instant::now();
@@ -2288,19 +2445,17 @@ impl ShellState {
                     let v = ((lx - reg.brightness_slider.x) / reg.brightness_slider.w.max(1.0))
                         .clamp(0.0, 1.0);
                     self.model.brightness = v;
-                    if let Some(bl) = self.backlights.first() {
-                        let _ = set_backlight_ratio(bl, v);
+                    if let Some(bl) = self.backlights.first().cloned() {
+                        let _ = self.backlight_tx.send((bl, v));
                     }
-                    self.ui_dirty = true;
+                    self.overlay_dirty = true;
                     return true;
                 } else if active == "cc_volume" {
                     let v = ((lx - reg.volume_slider.x) / reg.volume_slider.w.max(1.0))
                         .clamp(0.0, 1.0);
                     self.model.volume = v;
-                    std::thread::spawn(move || {
-                        let _ = set_sink_volume(v);
-                    });
-                    self.ui_dirty = true;
+                    let _ = self.volume_tx.send((v, None));
+                    self.overlay_dirty = true;
                     return true;
                 }
             }
@@ -2993,8 +3148,8 @@ impl ShellState {
                 let v = ((lx - reg.brightness_slider.x) / reg.brightness_slider.w.max(1.0))
                     .clamp(0.0, 1.0);
                 self.model.brightness = v;
-                if let Some(bl) = self.backlights.first() {
-                    let _ = set_backlight_ratio(bl, v);
+                if let Some(bl) = self.backlights.first().cloned() {
+                    let _ = self.backlight_tx.send((bl, v));
                 }
             } else if reg.volume_slider.contains(lx, ly) {
                 if lx >= reg.volume_slider.x + reg.volume_slider.w - 30.0 {
@@ -3004,10 +3159,7 @@ impl ShellState {
                     let v = ((lx - reg.volume_slider.x) / reg.volume_slider.w.max(1.0))
                         .clamp(0.0, 1.0);
                     self.model.volume = v;
-                    std::thread::spawn(move || {
-                        let _ = set_sink_volume(v);
-                        let _ = set_sink_mute(v <= 0.005);
-                    });
+                    let _ = self.volume_tx.send((v, Some(v <= 0.005)));
                 }
             } else if reg.media_prev.contains(lx, ly) {
                 std::thread::spawn(|| {
@@ -3601,24 +3753,32 @@ impl ShellState {
         }
 
         if self.overlay_dirty {
-            let launchpad_items = self.build_launchpad_items();
-            self.overlay_ui_buf = render_overlay_buffer(
-                self.overlay,
-                &self.layout,
-                theme,
-                &mut self.fonts,
-                &self.model,
-                self.cc_subpanel,
-                &launchpad_items,
-                self.launchpad_page,
-                self.launchpad_folder_open,
-                &mut self.auth_model,
-                self.polkit_prompt.as_ref(),
-                self.screenshot_select.as_ref(),
-                &self.notif_history,
-                &self.ui,
-                Instant::now(),
-            );
+            if self.overlay == ActiveOverlay::None {
+                self.overlay_ui_buf = None;
+            } else {
+                let launchpad_items = if self.overlay == ActiveOverlay::Launcher {
+                    self.build_launchpad_items()
+                } else {
+                    Vec::new()
+                };
+                self.overlay_ui_buf = render_overlay_buffer(
+                    self.overlay,
+                    &self.layout,
+                    theme,
+                    &mut self.fonts,
+                    &self.model,
+                    self.cc_subpanel,
+                    &launchpad_items,
+                    self.launchpad_page,
+                    self.launchpad_folder_open,
+                    &mut self.auth_model,
+                    self.polkit_prompt.as_ref(),
+                    self.screenshot_select.as_ref(),
+                    &self.notif_history,
+                    &self.ui,
+                    Instant::now(),
+                );
+            }
             self.overlay_dirty = false;
         }
 
@@ -4734,6 +4894,28 @@ mod tests {
         assert!(rc.consumed);
         assert_eq!(shell.overlay, ActiveOverlay::None);
         assert!(shell.take_screenshot_cancelled());
+    }
+
+    #[test]
+    fn sync_dock_running_apps_skips_rebuild_when_unchanged() {
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        let running = vec!["org.rageos.Terminal".to_string()];
+        assert!(shell.sync_dock_running_apps(&theme, &running));
+        shell.ui_dirty = false;
+        shell.dock_dirty = false;
+        shell.topbar_dirty = false;
+
+        // Calling again with identical running app IDs must not rebuild or dirty any buffer
+        assert!(!shell.sync_dock_running_apps(&theme, &running));
+        assert!(!shell.ui_dirty);
+        assert!(!shell.dock_dirty);
+        assert!(!shell.topbar_dirty);
+
+        // Changing focused app name updates only TopBar, not ui_dirty
+        assert!(shell.set_focused_app_info("Terminal", Some("org.rageos.Terminal")));
+        assert!(shell.topbar_dirty);
+        assert!(!shell.ui_dirty);
     }
 }
 

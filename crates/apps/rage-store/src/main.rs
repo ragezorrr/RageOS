@@ -197,12 +197,14 @@ impl RageStoreApp {
         });
     }
 
-    fn poll_background(&mut self) {
+    fn poll_background(&mut self) -> bool {
+        let mut changed = false;
         if let Some(rx) = &self.installed_rx {
             if let Ok((snap, list)) = rx.try_recv() {
                 self.installed_snap = snap;
                 self.installed_list = list;
                 self.installed_rx = None;
+                changed = true;
             }
         }
         if let Some(rx) = &self.search_rx {
@@ -210,6 +212,7 @@ impl RageStoreApp {
                 self.search_results = results;
                 self.searching = false;
                 self.search_rx = None;
+                changed = true;
             }
         }
         if let Some(rx) = &self.updates_rx {
@@ -217,6 +220,7 @@ impl RageStoreApp {
                 self.updates = updates;
                 self.checking_updates = false;
                 self.updates_rx = None;
+                changed = true;
             }
         }
         if let Some(rx) = &self.detail_rx {
@@ -224,11 +228,13 @@ impl RageStoreApp {
                 self.detail_data = details;
                 self.detail_loading = false;
                 self.detail_rx = None;
+                changed = true;
             }
         }
         let mut finished_ok: Option<bool> = None;
         if let Some(rx) = &self.task_rx {
             while let Ok(msg) = rx.try_recv() {
+                changed = true;
                 if let Some(task) = self.active_task.as_mut() {
                     match msg {
                         TaskMessage::LogLine(line) => {
@@ -266,6 +272,7 @@ impl RageStoreApp {
                 }
             }
         }
+        changed
     }
 
     fn execute_hit(&mut self, action: HitAction) {
@@ -415,11 +422,22 @@ impl RageApp for RageStoreApp {
         apply_theme_snapshot(&mut self.theme, &snap);
     }
 
-    fn custom_animating(&self) -> bool {
+    fn has_pending_background(&self) -> bool {
         self.searching
             || self.checking_updates
             || self.detail_loading
             || self.installed_rx.is_some()
+            || self.active_task.as_ref().is_some_and(|t| t.running)
+    }
+
+    fn poll_background(&mut self) -> bool {
+        RageStoreApp::poll_background(self)
+    }
+
+    fn custom_animating(&self) -> bool {
+        self.searching
+            || self.detail_loading
+            || (self.checking_updates && self.nav == NavSection::Updates)
             || self.active_task.as_ref().is_some_and(|t| t.running)
     }
 
