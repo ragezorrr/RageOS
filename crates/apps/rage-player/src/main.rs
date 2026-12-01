@@ -125,27 +125,34 @@ impl RageApp for PlayerApp {
                 self.status = "Playback finished".into();
             }
         }
+        let accent = self.theme.palette().accent;
         let bar_w = (ctx.width - 40.0).clamp(260.0, 480.0);
         let bar_x = (ctx.width - bar_w) * 0.5;
         let bar_y = ctx.height - 96.0;
 
         vec![
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(bar_x + 14.0, bar_y + 14.0, 64.0, 28.0),
                 id: "mute".into(),
                 label: if self.muted { "Muted" } else { "Sound" }.into(),
-                primary: false,
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
             },
             Widget::Slider {
                 rect: Rect::new(bar_x + 86.0, bar_y + 17.0, 82.0, 22.0),
                 id: "volume".into(),
                 value: self.volume,
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(bar_x + bar_w * 0.5 - 38.0, bar_y + 10.0, 76.0, 34.0),
                 id: "play".into(),
                 label: if self.playing { "Stop" } else { "Play" }.into(),
-                primary: true,
+                tint: Some(accent),
+                icon: Some(IconKind::Player),
+                destructive: false,
+                loading: false,
             },
             Widget::Slider {
                 rect: Rect::new(bar_x + 16.0, bar_y + 54.0, bar_w - 32.0, 20.0),

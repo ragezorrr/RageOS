@@ -111,6 +111,7 @@ struct MonitorApp {
     disks: Vec<DiskMountInfo>,
     proc_filter: String,
     selected_pid: Option<u32>,
+    confirm_end_pid: Option<(u32, String)>,
     scroll_row: usize,
     status: String,
     prev_cpu: Option<(u64, u64)>,
@@ -133,6 +134,7 @@ impl MonitorApp {
             disks: sample_disk_mounts(),
             proc_filter: String::new(),
             selected_pid: None,
+            confirm_end_pid: None,
             scroll_row: 0,
             status: "Live metrics (auto-refresh 1s)".into(),
             prev_cpu: None,
@@ -256,11 +258,14 @@ impl RageApp for MonitorApp {
         let cx = sb_w + 18.0;
         let cw = (ctx.width - cx - 18.0).max(240.0);
 
-        let mut widgets = vec![Widget::Button {
+        let mut widgets = vec![Widget::GlassButton {
             rect: Rect::new(ctx.width - ctx.titlebar_right_inset - 84.0, 6.0, 84.0, 28.0),
             id: "refresh".into(),
             label: "Refresh".into(),
-            primary: false,
+            tint: None,
+            icon: None,
+            destructive: false,
+            loading: false,
         }];
 
         match self.page {
@@ -271,11 +276,14 @@ impl RageApp for MonitorApp {
                     text: self.proc_filter.clone(),
                     placeholder: "Search processes...".into(),
                 });
-                widgets.push(Widget::Button {
+                widgets.push(Widget::GlassButton {
                     rect: Rect::new(cx + cw - 106.0, top, 106.0, 30.0),
                     id: "end_task".into(),
                     label: "End Process".into(),
-                    primary: self.selected_pid.is_some(),
+                    tint: None,
+                    icon: None,
+                    destructive: self.selected_pid.is_some(),
+                    loading: false,
                 });
                 let table_y = top + 40.0;
                 let table_h = (ctx.height - table_y - 34.0).max(140.0);
@@ -404,6 +412,19 @@ impl RageApp for MonitorApp {
                     children,
                 });
             }
+        }
+        if let Some((pid, name)) = &self.confirm_end_pid {
+            let dw = 328.0_f32.min((ctx.width - 32.0).max(240.0));
+            let dh = 148.0;
+            widgets.push(Widget::ConfirmDialog {
+                rect: Rect::new((ctx.width - dw) * 0.5, (ctx.height - dh) * 0.5, dw, dh),
+                id: "confirm_end_task".into(),
+                title: format!("End \"{name}\"?"),
+                message: format!("Send SIGTERM to process PID {pid}."),
+                confirm_label: "End Process".into(),
+                cancel_label: "Cancel".into(),
+                destructive: true,
+            });
         }
         widgets
     }
@@ -696,12 +717,25 @@ impl RageApp for MonitorApp {
             }
             ("end_task", ActionValue::Trigger) => {
                 if let Some(pid) = self.selected_pid {
-                    if terminate_process(pid) {
-                        self.status = format!("Sent SIGTERM to PID {pid}");
-                        self.selected_pid = None;
-                        self.refresh();
-                    } else {
-                        self.status = format!("Cannot signal PID {pid}");
+                    let name = self
+                        .procs
+                        .iter()
+                        .find(|p| p.pid == pid)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| format!("PID {pid}"));
+                    self.confirm_end_pid = Some((pid, name));
+                }
+            }
+            ("confirm_end_task", ActionValue::Bool(confirmed)) => {
+                if let Some((pid, _)) = self.confirm_end_pid.take() {
+                    if confirmed {
+                        if terminate_process(pid) {
+                            self.status = format!("Sent SIGTERM to PID {pid}");
+                            self.selected_pid = None;
+                            self.refresh();
+                        } else {
+                            self.status = format!("Cannot signal PID {pid}");
+                        }
                     }
                 }
             }

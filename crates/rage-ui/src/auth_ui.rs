@@ -1,6 +1,6 @@
 //! Unified pure-Rust Lock Screen & Login Greeter (`AuthView`) matching the reference layout:
-//! Top-right status bar, top `20px` Date + `84px` Clock, bottom `240px` pod with `64px` Avatar,
-//! `32px` frosted glass pill PasswordField with horizontal shake on failure, and User Grid switcher.
+//! Top-right status bar, top `20px` Date + `84px` Clock, bottom `248px` pod with `64px` Avatar,
+//! `38px` optical glass pill PasswordField with horizontal shake on failure, and User Grid switcher.
 
 use std::time::{Duration, Instant};
 
@@ -43,6 +43,7 @@ pub struct AuthModel {
     pub show_session_pill: bool,
     pub session_name: String,
     pub shake_start: Option<Instant>,
+    pub backdrop_glass_pill: bool,
     avatar_cache: Vec<(String, Option<PremulImage>)>,
 }
 
@@ -64,6 +65,7 @@ impl AuthModel {
             show_session_pill: is_greeter,
             session_name: "RageOS Wayland".into(),
             shake_start: None,
+            backdrop_glass_pill: false,
             avatar_cache: Vec::new(),
         }
     }
@@ -147,9 +149,9 @@ impl AuthHitRegions {
 
     pub fn compute(width: f32, height: f32, model: &AuthModel) -> Self {
         let layout_pill = Self::layout_pill_rect(width);
-        let pod_w = (width - 48.0).min(240.0).max(160.0);
+        let pod_w = (width - 48.0).min(248.0).max(160.0);
         let pod_x = (width - pod_w) * 0.5;
-        let pod_h = if model.is_greeter { 174.0 } else { 150.0 };
+        let pod_h = if model.is_greeter { 182.0 } else { 158.0 };
         let pod_y = (height - 64.0 - pod_h).max(200.0);
 
         let avatar_cx = width * 0.5;
@@ -157,8 +159,8 @@ impl AuthHitRegions {
         let avatar_circle = Rect::new(avatar_cx - avatar_r, pod_y, 64.0, 64.0);
 
         let pill_y = pod_y + 64.0 + 10.0 + 22.0 + 12.0;
-        let password_pill = Rect::new(pod_x, pill_y, pod_w, 32.0);
-        let submit_btn = Rect::new(pod_x + pod_w - 28.0, pill_y + 4.0, 24.0, 24.0);
+        let password_pill = Rect::new(pod_x, pill_y, pod_w, 38.0);
+        let submit_btn = Rect::new(pod_x + pod_w - 33.0, pill_y + 5.0, 28.0, 28.0);
 
         let restart_btn = Rect::new(width - 178.0, height - 42.0, 76.0, 26.0);
         let power_btn = Rect::new(width - 94.0, height - 42.0, 78.0, 26.0);
@@ -347,7 +349,7 @@ pub fn render_auth_screen(
     canvas.draw_text_bold(fonts, &model.username, (width - uw) * 0.5, uy + 1.0, 16.0, shadow);
     canvas.draw_text_bold(fonts, &model.username, (width - uw) * 0.5, uy, 16.0, white);
 
-    // 32px Frosted Glass Pill Password Box + horizontal shake
+    // 38px Optical Glass Capsule Password Box + horizontal shake
     let shake = model.shake_offset_x(now);
     let pr = Rect::new(
         regions.password_pill.x + shake,
@@ -355,47 +357,86 @@ pub fn render_auth_screen(
         regions.password_pill.w,
         regions.password_pill.h,
     );
-    canvas.fill_continuous_rect(pr.x, pr.y, pr.w, pr.h, 16.0, white.with_alpha(0.24));
-    canvas.stroke_continuous_rect(pr.x, pr.y, pr.w, pr.h, 16.0, 1.0, white.with_alpha(0.45));
+    let pr_r = pr.h * 0.5;
+    canvas.draw_outer_pill_shadow(pr.x, pr.y, pr.w, pr.h, pr_r, 8, 2.0, 0.22, true);
+    if !model.backdrop_glass_pill {
+        canvas.fill_rounded_rect(pr.x, pr.y, pr.w, pr.h, pr_r, Color::from_rgba8(116, 118, 124, 92));
+        canvas.fill_rounded_gradient(
+            pr.x,
+            pr.y,
+            pr.w,
+            pr.h,
+            pr_r,
+            Color::from_rgba8(0, 0, 0, 16),
+            Color::from_rgba8(255, 255, 255, 24),
+        );
+        canvas.stroke_rounded_rect(pr.x, pr.y, pr.w, pr.h, pr_r, 0.75, Color::from_rgba8(0, 0, 0, 56));
+    }
+    canvas.stroke_rounded_rect(
+        pr.x + 0.75,
+        pr.y + 0.75,
+        (pr.w - 1.5).max(1.0),
+        (pr.h - 1.5).max(1.0),
+        (pr_r - 0.75).max(1.0),
+        0.75,
+        white.with_alpha(if model.backdrop_glass_pill { 0.30 } else { 0.36 }),
+    );
 
     if model.password.is_empty() {
         canvas.draw_text(
             fonts,
             "Enter Password",
-            pr.x + 14.0,
-            pr.y + 20.5,
-            13.0,
-            white.with_alpha(0.75),
+            pr.x + 16.0,
+            pr.y + pr.h * 0.5 + 13.5 * 0.36,
+            13.5,
+            white.with_alpha(0.72),
         );
     } else {
-        let max_dots = (((pr.w - 48.0) / 8.5).floor().max(4.0)) as usize;
-        let masked = "•".repeat(model.password.chars().count().min(max_dots));
-        canvas.draw_text_bold(fonts, &masked, pr.x + 14.0, pr.y + 21.0, 14.0, white);
+        let mut dx = pr.x + 18.0;
+        let max_dx = pr.x + pr.w - 44.0;
+        for _ in 0..model.password.chars().count().min(28) {
+            if dx > max_dx {
+                break;
+            }
+            canvas.fill_circle(dx, pr.y + pr.h * 0.5, 3.2, white);
+            dx += 10.0;
+        }
+        let caret_h = 18.0;
+        canvas.fill_rounded_rect(
+            (dx - 3.0).min(max_dx + 2.0),
+            pr.y + (pr.h - caret_h) * 0.5,
+            1.5,
+            caret_h,
+            0.75,
+            white.with_alpha(0.78),
+        );
     }
 
-    // 24x24 circular Go button inside right edge
-    let go_cx = regions.submit_btn.x + 12.0 + shake;
-    let go_cy = regions.submit_btn.y + 12.0;
+    // 28x28 circular Go button inside right edge
+    let go_r = regions.submit_btn.w * 0.5;
+    let go_cx = regions.submit_btn.x + go_r + shake;
+    let go_cy = regions.submit_btn.y + regions.submit_btn.h * 0.5;
     let go_hov = regions.submit_btn.contains(pointer_x, pointer_y);
     let go_alpha = if model.password.is_empty() && model.hint_text.is_none() {
-        0.16
+        0.12
     } else if go_hov {
-        0.38
+        0.34
     } else {
-        0.24
+        0.22
     };
-    canvas.fill_circle(go_cx, go_cy, 12.0, white.with_alpha(go_alpha));
+    canvas.fill_circle(go_cx, go_cy, go_r, white.with_alpha(go_alpha));
+    canvas.stroke_circle(go_cx, go_cy, go_r, 0.75, white.with_alpha(0.28));
     draw_glyph_icon(
         canvas,
         go_cx,
         go_cy,
-        13.0,
+        14.0,
         IconKind::ArrowRight,
-        white.with_alpha(if model.password.is_empty() { 0.55 } else { 1.0 }),
+        white.with_alpha(if model.password.is_empty() { 0.62 } else { 1.0 }),
     );
 
     // Error label or hint
-    let cap_y = pr.y + 52.0;
+    let cap_y = pr.y + pr.h + 20.0;
     if let Some(err) = &model.error_message {
         let ew = fonts.measure_width(err, 12.5);
         let err_col = Color::from_rgb_hex(0xFFB8B8);
@@ -410,19 +451,21 @@ pub fn render_auth_screen(
     if model.is_greeter {
         if model.show_session_pill {
             let sw = fonts.measure_width(&model.session_name, 12.5) + 28.0;
-            canvas.fill_continuous_rect(18.0, height - 42.0, sw, 26.0, 13.0, white.with_alpha(0.18));
+            canvas.fill_rounded_rect(18.0, height - 42.0, sw, 26.0, 13.0, white.with_alpha(0.18));
+            canvas.stroke_rounded_rect(18.0, height - 42.0, sw, 26.0, 13.0, 0.75, white.with_alpha(0.28));
             canvas.draw_text(fonts, &model.session_name, 32.0, height - 24.5, 12.5, white);
         }
         for (rect, label) in [(regions.restart_btn, "Restart"), (regions.power_btn, "Shut Down")] {
             let hov = rect.contains(pointer_x, pointer_y);
-            canvas.fill_continuous_rect(
+            canvas.fill_rounded_rect(
                 rect.x,
                 rect.y,
                 rect.w,
                 rect.h,
-                13.0,
+                rect.h * 0.5,
                 white.with_alpha(if hov { 0.30 } else { 0.18 }),
             );
+            canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, rect.h * 0.5, 0.75, white.with_alpha(0.28));
             let lw = fonts.measure_width(label, 12.0);
             canvas.draw_text(fonts, label, rect.x + (rect.w - lw) * 0.5, rect.y + 17.5, 12.0, white);
         }

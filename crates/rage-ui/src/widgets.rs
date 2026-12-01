@@ -198,11 +198,62 @@ pub enum Widget {
         cancel_label: String,
         destructive: bool,
     },
+    /// Centered optical glass modal dialog with backdrop scrim, title, close button, and nested children.
+    Modal {
+        rect: Rect,
+        id: String,
+        title: String,
+        children: Vec<Widget>,
+    },
+    /// Bottom-anchored sliding glass sheet with backdrop scrim, grab handle, title, and nested children.
+    Sheet {
+        rect: Rect,
+        id: String,
+        title: String,
+        children: Vec<Widget>,
+    },
     /// Floating right-click context menu (`(label, is_destructive)`; `"---"` renders a separator).
     ContextMenu {
         rect: Rect,
         id: String,
         items: Vec<(String, bool)>,
+    },
+    /// Capsule glass action button with optional icon, custom tint, destructive styling, or spinner.
+    GlassButton {
+        rect: Rect,
+        id: String,
+        label: String,
+        tint: Option<Color>,
+        icon: Option<IconKind>,
+        destructive: bool,
+        loading: bool,
+    },
+    /// Capsule navigation tab bar with icon+label tabs and lifting glass selection pill.
+    TabBar {
+        rect: Rect,
+        id: String,
+        items: Vec<(String, IconKind)>,
+        selected: usize,
+    },
+    /// Dual-button capsule stepper (`-` | `+`) emitting `Bool(false)` on decrement and `Bool(true)` on increment.
+    Stepper {
+        rect: Rect,
+        id: String,
+        value: i32,
+        min: i32,
+        max: i32,
+    },
+    /// Radio button group in vertical or horizontal layout emitting `ActionValue::Index(idx)`.
+    RadioGroup {
+        rect: Rect,
+        id: String,
+        options: Vec<String>,
+        selected: usize,
+        horizontal: bool,
+    },
+    /// Radial spoke activity indicator animated via `UiInteraction::now`.
+    Spinner {
+        rect: Rect,
     },
 }
 
@@ -260,6 +311,133 @@ pub struct HitResult {
     pub needs_redraw: bool,
 }
 
+fn lens_expanded_rect(rect: Rect, lift_t: f32, opaque_rest: bool) -> Rect {
+    let lift = lift_t.clamp(0.0, 1.0);
+    let grow = if opaque_rest { 0.45 } else { 0.16 };
+    let w = rect.w * (1.0 + grow * lift);
+    let h = rect.h * (1.0 + grow * lift);
+    Rect::new(
+        rect.x - (w - rect.w) * 0.5,
+        rect.y - (h - rect.h) * 0.5,
+        w,
+        h,
+    )
+}
+
+fn toggle_visual_rect(rect: Rect) -> Rect {
+    let sh = rect.h.clamp(26.0, 28.0);
+    let sw = (sh * (160.0 / 67.0)).round().max(rect.w);
+    let sx = if sw > rect.w {
+        rect.x + rect.w - sw
+    } else {
+        rect.x + (rect.w - sw) * 0.5
+    };
+    let sy = rect.y + (rect.h - sh) * 0.5;
+    Rect::new(sx, sy, sw, sh)
+}
+
+fn paint_pill_lens(canvas: &mut Canvas<'_>, rect: Rect, lift_t: f32, is_dark: bool, opaque_rest: bool) {
+    let lift = lift_t.clamp(0.0, 1.0);
+    let lens = lens_expanded_rect(rect, lift, opaque_rest);
+    let (x, y, w, h) = (lens.x, lens.y, lens.w, lens.h);
+    let r = h * 0.5;
+
+    let clear_shadow = !opaque_rest || lift > 0.04;
+    let sh_spread = if opaque_rest {
+        (6.0 + 7.0 * lift).round() as i32
+    } else {
+        (8.0 * lift).round() as i32
+    };
+    let sh_alpha = if opaque_rest {
+        0.18 + 0.05 * lift
+    } else {
+        0.16 * lift
+    };
+    canvas.draw_outer_pill_shadow(x, y, w, h, r, sh_spread, 1.8 + 2.8 * lift, sh_alpha, clear_shadow);
+
+    let white = Color::from_rgb_hex(0xFFFFFF);
+    if opaque_rest && lift < 0.99 {
+        let face_alpha = (1.0 - lift).clamp(0.0, 1.0);
+        canvas.fill_rounded_rect(x, y, w, h, r, white.with_alpha(face_alpha));
+    }
+
+    if lift > 0.02 {
+        let wash_a = if opaque_rest {
+            if is_dark { 0.08 * lift } else { 0.06 * lift }
+        } else if is_dark {
+            0.10 * lift
+        } else {
+            0.09 * lift
+        };
+        if wash_a > 0.005 {
+            canvas.fill_rounded_rect(x, y, w, h, r, white.with_alpha(wash_a));
+        }
+        canvas.fill_rounded_gradient(
+            x,
+            y,
+            w,
+            h,
+            r,
+            white.with_alpha(0.28 * lift),
+            white.with_alpha(0.02 * lift),
+        );
+        // Subtle inner bottom gleam + crisp 1.5px specular bevel rim
+        canvas.stroke_rounded_rect(
+            x + 1.0,
+            y + 1.0,
+            (w - 2.0).max(1.0),
+            (h - 2.0).max(1.0),
+            (r - 1.0).max(1.0),
+            0.9,
+            white.with_alpha(0.42 * lift),
+        );
+        canvas.stroke_rounded_rect(
+            x,
+            y,
+            w,
+            h,
+            r,
+            1.4,
+            white.with_alpha(0.88 * lift),
+        );
+    } else if opaque_rest && is_dark {
+        canvas.stroke_rounded_rect(x, y, w, h, r, 0.75, white.with_alpha(0.45));
+    }
+}
+
+/// Renders a thumb pill that smoothly morphs from opaque white at rest (`lift_t = 0.0`)
+/// into a clear specular glass lens (`lift_t = 1.0`) letting underlying track shine through.
+pub fn draw_glass_pill_lens(canvas: &mut Canvas<'_>, rect: Rect, lift_t: f32, is_dark: bool) {
+    paint_pill_lens(canvas, rect, lift_t, is_dark, true);
+}
+
+/// Renders an 8-spoke radial spinner centered at `(cx, cy)`.
+pub fn draw_radial_spinner(canvas: &mut Canvas<'_>, cx: f32, cy: f32, radius: f32, color: Color, now: Instant) {
+    let spokes = 8_usize;
+    let phase = ((now.elapsed().as_millis() / 90) % spokes as u128) as usize;
+    let r_in = (radius * 0.42).max(2.0);
+    let r_out = (radius * 0.88).max(r_in + 2.0);
+    let stroke = (radius * 0.16).clamp(1.25, 2.2);
+    for i in 0..spokes {
+        let ang = i as f32 * std::f32::consts::TAU / spokes as f32;
+        let dist = (spokes + i - phase) % spokes;
+        let alpha = match dist {
+            0 => 0.95,
+            1 => 0.72,
+            2 => 0.52,
+            _ => 0.24,
+        };
+        canvas.draw_line(
+            cx + ang.cos() * r_in,
+            cy + ang.sin() * r_in,
+            cx + ang.cos() * r_out,
+            cy + ang.sin() * r_out,
+            stroke,
+            color.with_alpha(color.a * alpha),
+        );
+    }
+}
+
 impl Widget {
     /// Returns the outer bounding rectangle of this widget.
     pub fn rect_bounds(&self) -> Rect {
@@ -287,7 +465,14 @@ impl Widget {
             | Self::ProgressBar { rect, .. }
             | Self::Toast { rect, .. }
             | Self::ConfirmDialog { rect, .. }
-            | Self::ContextMenu { rect, .. } => *rect,
+            | Self::Modal { rect, .. }
+            | Self::Sheet { rect, .. }
+            | Self::ContextMenu { rect, .. }
+            | Self::GlassButton { rect, .. }
+            | Self::TabBar { rect, .. }
+            | Self::Stepper { rect, .. }
+            | Self::RadioGroup { rect, .. }
+            | Self::Spinner { rect } => *rect,
         }
     }
 
@@ -316,7 +501,14 @@ impl Widget {
             | Self::ProgressBar { rect, .. }
             | Self::Toast { rect, .. }
             | Self::ConfirmDialog { rect, .. }
-            | Self::ContextMenu { rect, .. } => *rect = new_rect,
+            | Self::Modal { rect, .. }
+            | Self::Sheet { rect, .. }
+            | Self::ContextMenu { rect, .. }
+            | Self::GlassButton { rect, .. }
+            | Self::TabBar { rect, .. }
+            | Self::Stepper { rect, .. }
+            | Self::RadioGroup { rect, .. }
+            | Self::Spinner { rect } => *rect = new_rect,
         }
     }
 
@@ -325,14 +517,16 @@ impl Widget {
         let geom = theme.geometry;
         let is_dark = matches!(theme.mode, ThemeMode::Dark);
         let fill_shape = |c: &mut Canvas<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, col: Color| {
-            if geom.continuous_corners {
+            let is_capsule = r >= w.min(h) * 0.5 - 0.5;
+            if geom.continuous_corners && !is_capsule {
                 c.fill_continuous_rect(x, y, w, h, r, col);
             } else {
                 c.fill_rounded_rect(x, y, w, h, r, col);
             }
         };
         let stroke_shape = |c: &mut Canvas<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, bw: f32, col: Color| {
-            if geom.continuous_corners {
+            let is_capsule = r >= w.min(h) * 0.5 - 0.5;
+            if geom.continuous_corners && !is_capsule {
                 c.stroke_continuous_rect(x, y, w, h, r, bw, col);
             } else {
                 c.stroke_rounded_rect(x, y, w, h, r, bw, col);
@@ -452,9 +646,26 @@ impl Widget {
                 }
             }
             Self::ScrollArea { rect, children } => {
+                let scrolled_top = children.iter().any(|c| c.rect_bounds().y < rect.y - 1.0);
+                let has_more_bottom = children
+                    .iter()
+                    .any(|c| c.rect_bounds().y + c.rect_bounds().h > rect.y + rect.h + 1.0);
                 let prev = canvas.push_clip(rect.x, rect.y, rect.w, rect.h);
                 for child in children {
                     child.draw(canvas, fonts, theme, ui);
+                }
+                if scrolled_top {
+                    // Layered scroll-edge fade bands matching reference gradient feather
+                    for (band_h, a) in [(22.0_f32, 0.14_f32), (14.0, 0.22), (8.0, 0.34), (4.0, 0.46)] {
+                        canvas.fill_rounded_rect(rect.x, rect.y, rect.w, band_h, 0.0, palette.window_bg.with_alpha(a));
+                    }
+                    canvas.fill_rounded_rect(rect.x + 6.0, rect.y, (rect.w - 12.0).max(0.0), 0.75, 0.0, palette.separator);
+                }
+                if has_more_bottom {
+                    for (band_h, a) in [(16.0_f32, 0.12_f32), (10.0, 0.20), (5.0, 0.32)] {
+                        let fy = (rect.y + rect.h - band_h).max(rect.y);
+                        canvas.fill_rounded_rect(rect.x, fy, rect.w, band_h, 0.0, palette.window_bg.with_alpha(a));
+                    }
                 }
                 canvas.restore_clip(prev);
             }
@@ -600,73 +811,140 @@ impl Widget {
                 let hovered = rect.contains(ui.pointer_x, ui.pointer_y);
                 let pressed = ui.pressed_id.as_deref() == Some(id.as_str());
                 let focused = ui.focused_widget_id.as_deref() == Some(id.as_str());
+                let lift = ui.animate(
+                    &format!("btn_s:{id}"),
+                    if pressed { 1.0 } else if hovered { 0.35 } else { 0.0 },
+                    200.0,
+                    Easing::SpringSnappy,
+                );
+                let bx = rect.x - 1.4 * lift;
+                let by = rect.y - 0.8 * lift;
+                let bw = rect.w + 2.8 * lift;
+                let bh = rect.h + 1.6 * lift;
+                let radius = bh * 0.5;
                 let bg = if *primary {
                     if pressed {
-                        palette.accent.with_alpha(0.82)
+                        palette.accent.with_alpha(0.84)
                     } else if hovered {
                         palette.accent.with_alpha(0.92)
                     } else {
                         palette.accent
                     }
                 } else if pressed {
-                    if is_dark { Color::from_rgb_hex(0x424243) } else { Color::from_rgb_hex(0xCACBCC) }
+                    if is_dark { Color::from_rgba8(150, 150, 150, 102) } else { Color::from_rgba8(236, 236, 240, 204) }
                 } else if hovered {
-                    if is_dark { Color::from_rgb_hex(0x484849) } else { Color::from_rgb_hex(0xDCDEDF) }
+                    if is_dark { Color::from_rgba8(135, 135, 140, 96) } else { Color::from_rgba8(242, 242, 246, 184) }
+                } else if is_dark {
+                    Color::from_rgba8(110, 110, 110, 89)
                 } else {
-                    palette.alt_surface_bg
+                    Color::from_rgba8(252, 252, 252, 168)
                 };
-                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, geom.medium_radius, bg);
+                if lift > 0.05 {
+                    fill_shape(
+                        canvas,
+                        bx,
+                        by + 1.5,
+                        bw,
+                        bh,
+                        radius,
+                        Color::from_rgba8(0, 0, 0, (22.0 * lift) as u8),
+                    );
+                }
+                fill_shape(canvas, bx, by, bw, bh, radius, bg);
+                if !*primary {
+                    let rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.24 } else { 0.72 });
+                    let outline = if is_dark { Color::from_rgba8(0, 0, 0, 51) } else { Color::from_rgba8(0, 0, 0, 18) };
+                    stroke_shape(canvas, bx, by, bw, bh, radius, 0.75, outline);
+                    stroke_shape(canvas, bx + 0.5, by + 0.5, (bw - 1.0).max(1.0), (bh - 1.0).max(1.0), (radius - 0.5).max(1.0), 0.75, rim);
+                }
                 if focused {
                     stroke_shape(
                         canvas,
-                        rect.x,
-                        rect.y,
-                        rect.w,
-                        rect.h,
-                        geom.medium_radius,
+                        bx - 1.5,
+                        by - 1.5,
+                        bw + 3.0,
+                        bh + 3.0,
+                        radius + 1.5,
                         1.5,
                         palette.accent.with_alpha(0.55),
                     );
                 }
-                let elided = fonts.elide_text(label, (rect.w - 12.0).max(16.0), 12.5, false);
-                let tw = fonts.measure_width(&elided, 12.5);
-                let tx = rect.x + (rect.w - tw) * 0.5;
-                let ty = rect.y + rect.h * 0.5 + 12.5 * 0.36;
+                let elided = fonts.elide_text(label, (bw - 14.0).max(16.0), 12.5, *primary);
+                let tw = if *primary {
+                    fonts.measure_width_bold(&elided, 12.5)
+                } else {
+                    fonts.measure_width(&elided, 12.5)
+                };
+                let tx = bx + (bw - tw) * 0.5;
+                let ty = by + bh * 0.5 + 12.5 * 0.36;
                 let fg = if *primary {
                     Color::from_rgb_hex(0xFFFFFF)
                 } else {
                     palette.text_primary
                 };
-                canvas.draw_text(fonts, &elided, tx, ty, 12.5, fg);
+                if *primary {
+                    canvas.draw_text_bold(fonts, &elided, tx, ty, 12.5, fg);
+                } else {
+                    canvas.draw_text(fonts, &elided, tx, ty, 12.5, fg);
+                }
             }
             Self::Toggle { rect, id, checked } => {
-                // Exact 38x20 Switch with animated 16px handle (250ms OutSine) & track blend (125ms InOutCubic)
-                let sw = 38.0_f32.min(rect.w.max(24.0));
-                let sh = 20.0_f32.min(rect.h.max(14.0));
-                let sx = rect.x + (rect.w - sw) * 0.5;
-                let sy = rect.y + (rect.h - sh) * 0.5;
+                // Reference-proportioned elongated capsule Switch (62x26) with 37x22 capsule thumb
+                let sw_rect = toggle_visual_rect(*rect);
+                let (sx, sy, sw, sh) = (sw_rect.x, sw_rect.y, sw_rect.w, sw_rect.h);
                 let target = if *checked { 1.0 } else { 0.0 };
-                let pos_t = ui.animate(&format!("sw_pos:{id}"), target, 250.0, Easing::OutSine);
-                let col_t = ui.animate(&format!("sw_col:{id}"), target, 125.0, Easing::InOutCubic);
+                let pos_t = ui.animate(&format!("sw_pos:{id}"), target, 240.0, Easing::Spring);
+                let col_t = ui.animate(&format!("sw_col:{id}"), target, 140.0, Easing::InOutCubic);
+                let pressed = ui.pressed_id.as_deref() == Some(id.as_str());
+                let lift_t = ui.animate(
+                    &format!("sw_lift:{id}"),
+                    if pressed { 1.0 } else { 0.0 },
+                    220.0,
+                    Easing::Spring,
+                );
 
                 let off_col = if is_dark {
-                    Color::from_rgba8(255, 255, 255, 51)
+                    Color::from_rgba8(235, 235, 245, 76)
                 } else {
-                    Color::from_rgba8(50, 50, 56, 51)
+                    Color::from_rgba8(120, 120, 128, 72)
                 };
+                let on_col = Color::from_rgb_hex(if is_dark { 0x30D158 } else { 0x34C759 });
                 let track = Color {
-                    r: off_col.r + (palette.accent.r - off_col.r) * col_t,
-                    g: off_col.g + (palette.accent.g - off_col.g) * col_t,
-                    b: off_col.b + (palette.accent.b - off_col.b) * col_t,
-                    a: off_col.a + (palette.accent.a - off_col.a) * col_t,
+                    r: off_col.r + (on_col.r - off_col.r) * col_t,
+                    g: off_col.g + (on_col.g - off_col.g) * col_t,
+                    b: off_col.b + (on_col.b - off_col.b) * col_t,
+                    a: off_col.a + (on_col.a - off_col.a) * col_t,
                 };
                 canvas.fill_rounded_rect(sx, sy, sw, sh, sh * 0.5, track);
-                let knob_r = (sh - 4.0) * 0.5;
-                let travel = (sw - 4.0 - knob_r * 2.0).max(0.0);
-                let knob_cx = sx + 2.0 + knob_r + travel * pos_t;
-                let knob_cy = sy + sh * 0.5;
-                canvas.fill_circle(knob_cx, knob_cy + 1.0, knob_r + 0.5, Color::from_rgba8(0, 0, 0, 32));
-                canvas.fill_circle(knob_cx, knob_cy, knob_r, Color::from_rgb_hex(0xFFFFFF));
+
+                let thumb_h = (sh - 4.0).max(12.0);
+                let thumb_w = (sw * 0.597).round().clamp(thumb_h, sw - 6.0);
+                let travel = (sw - 4.0 - thumb_w).max(0.0);
+                let thumb_x = sx + 2.0 + travel * pos_t.clamp(-0.08, 1.08);
+                let thumb_y = sy + (sh - thumb_h) * 0.5;
+                let thumb_r = Rect::new(thumb_x, thumb_y, thumb_w, thumb_h);
+
+                if lift_t > 0.02 {
+                    // Draw magnified inset track slice clipped strictly inside the lifted lens
+                    let lens = lens_expanded_rect(thumb_r, lift_t, true);
+                    let mag_h = sh * (0.76 + 0.16 * lift_t);
+                    let mag_y = sy + (sh - mag_h) * 0.5;
+                    canvas.fill_rect_clipped_rounded(
+                        sx + 2.0,
+                        mag_y,
+                        (sw - 4.0).max(4.0),
+                        mag_h,
+                        lens.x,
+                        lens.y,
+                        lens.w,
+                        lens.h,
+                        lens.h * 0.5,
+                        false,
+                        track.with_alpha((track.a * (0.35 + 0.45 * lift_t)).clamp(0.0, 0.95)),
+                    );
+                }
+
+                draw_glass_pill_lens(canvas, thumb_r, lift_t, is_dark);
 
                 if ui.focused_widget_id.as_deref() == Some(id.as_str()) {
                     canvas.stroke_rounded_rect(
@@ -682,37 +960,84 @@ impl Widget {
             }
             Self::Slider { rect, id, value } => {
                 let v = value.clamp(0.0, 1.0);
-                let track_h = 4.0;
+                let track_h = 6.0;
                 let track_y = rect.y + (rect.h - track_h) * 0.5;
                 let track_off = if is_dark {
-                    Color::from_rgba8(255, 255, 255, 76)
+                    Color::from_rgba8(255, 255, 255, 26)
                 } else {
                     Color::from_rgba8(0, 0, 0, 26)
                 };
-                canvas.fill_rounded_rect(rect.x, track_y, rect.w, track_h, 2.0, track_off);
-                canvas.fill_rounded_rect(rect.x, track_y, rect.w * v, track_h, 2.0, palette.accent);
+                canvas.fill_rounded_rect(rect.x, track_y, rect.w, track_h, 3.0, track_off);
+                let knob_w = slider_thumb_w(*rect);
+                let half_kw = knob_w * 0.5;
+                let knob_cx = rect.x + half_kw + (rect.w - knob_w).max(0.0) * v;
+                let fill_end = knob_cx.max(rect.x + track_h);
+                canvas.fill_rounded_rect(rect.x, track_y, fill_end - rect.x, track_h, 3.0, palette.accent);
 
-                let knob_r = 10.5;
-                let knob_x = rect.x + knob_r + (rect.w - knob_r * 2.0).max(0.0) * v;
-                let knob_y = rect.y + rect.h * 0.5;
+                let knob_h = 24.0_f32.min(rect.h.max(18.0));
                 let pressed = ui.active_slider_id.as_deref() == Some(id.as_str());
-                canvas.fill_circle(
-                    knob_x,
-                    knob_y + 2.5,
-                    knob_r + 1.0,
-                    Color::from_rgba8(0, 0, 0, if pressed { 60 } else { 36 }),
+                let lift_t = ui.animate(
+                    &format!("sl_lift:{id}"),
+                    if pressed { 1.0 } else { 0.0 },
+                    220.0,
+                    Easing::Spring,
                 );
-                canvas.fill_circle(
-                    knob_x,
-                    knob_y,
-                    knob_r,
-                    if pressed {
-                        Color::from_rgb_hex(0xFAFAFA)
-                    } else {
-                        Color::from_rgb_hex(0xFFFFFF)
-                    },
+                let thumb_r = Rect::new(
+                    knob_cx - half_kw,
+                    rect.y + (rect.h - knob_h) * 0.5,
+                    knob_w,
+                    knob_h,
                 );
-                canvas.stroke_circle(knob_x, knob_y, knob_r, 0.75, Color::from_rgba8(0, 0, 0, 14));
+
+                if lift_t > 0.02 {
+                    // Clear magnified interior + 1.5x thickened track inside the lifted lens
+                    let lens = lens_expanded_rect(thumb_r, lift_t, true);
+                    let mag_h = track_h + 3.5 * lift_t;
+                    let mag_y = rect.y + (rect.h - mag_h) * 0.5;
+                    canvas.fill_rect_clipped_rounded(
+                        lens.x,
+                        lens.y,
+                        lens.w,
+                        lens.h,
+                        lens.x,
+                        lens.y,
+                        lens.w,
+                        lens.h,
+                        lens.h * 0.5,
+                        false,
+                        palette.surface_bg.with_alpha(0.75 * lift_t),
+                    );
+                    if knob_cx < rect.x + rect.w {
+                        canvas.fill_rect_clipped_rounded(
+                            knob_cx,
+                            mag_y,
+                            (rect.x + rect.w - knob_cx).max(0.0),
+                            mag_h,
+                            lens.x,
+                            lens.y,
+                            lens.w,
+                            lens.h,
+                            lens.h * 0.5,
+                            false,
+                            track_off,
+                        );
+                    }
+                    canvas.fill_rect_clipped_rounded(
+                        rect.x,
+                        mag_y,
+                        (knob_cx - rect.x).max(0.0),
+                        mag_h,
+                        lens.x,
+                        lens.y,
+                        lens.w,
+                        lens.h,
+                        lens.h * 0.5,
+                        false,
+                        palette.accent,
+                    );
+                }
+
+                draw_glass_pill_lens(canvas, thumb_r, lift_t, is_dark);
             }
             Self::TextInput {
                 rect,
@@ -724,24 +1049,64 @@ impl Widget {
                     || ui.focused_widget_id.as_deref() == Some(id.as_str());
                 let is_search = placeholder.to_lowercase().contains("search")
                     || placeholder.to_lowercase().contains("filter");
-                let radius = if is_search { rect.h * 0.5 } else { geom.control_radius };
-                let fill = if is_search { palette.surface_bg } else { palette.alt_surface_bg };
-                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, radius, fill);
+                let radius = rect.h * 0.5;
+                let fill = if is_dark {
+                    if focused {
+                        Color::from_rgba8(150, 150, 150, 102)
+                    } else {
+                        Color::from_rgba8(110, 110, 110, 89)
+                    }
+                } else if is_search {
+                    if focused {
+                        Color::from_rgba8(245, 245, 247, 245)
+                    } else {
+                        Color::from_rgba8(232, 231, 230, 238)
+                    }
+                } else if focused {
+                    Color::from_rgba8(255, 255, 255, 250)
+                } else {
+                    Color::from_rgba8(244, 244, 246, 240)
+                };
+                canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, fill);
+                // Soft recessed top inner depth + lower glass highlight matching optical field well
+                canvas.fill_rounded_gradient(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    radius,
+                    Color::from_rgba8(0, 0, 0, if is_dark { 18 } else { 8 }),
+                    Color::from_rgba8(255, 255, 255, if is_dark { 12 } else { 32 }),
+                );
 
                 if focused {
-                    stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, radius, 1.2, palette.accent);
-                    stroke_shape(
-                        canvas,
+                    canvas.stroke_rounded_rect(
                         rect.x - 2.0,
                         rect.y - 2.0,
                         rect.w + 4.0,
                         rect.h + 4.0,
                         radius + 2.0,
-                        2.0,
-                        palette.accent.with_alpha(0.25),
+                        2.2,
+                        palette.accent.with_alpha(0.30),
                     );
-                } else if is_search {
-                    stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, radius, 1.0, palette.separator);
+                    canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, 1.35, palette.accent);
+                } else {
+                    let inner_rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.16 } else { 0.58 });
+                    canvas.stroke_rounded_rect(
+                        rect.x + 0.75,
+                        rect.y + 0.75,
+                        (rect.w - 1.5).max(1.0),
+                        (rect.h - 1.5).max(1.0),
+                        (radius - 0.75).max(1.0),
+                        0.75,
+                        inner_rim,
+                    );
+                    let outer = if is_dark {
+                        Color::from_rgba8(0, 0, 0, 64)
+                    } else {
+                        Color::from_rgba8(0, 0, 0, 24)
+                    };
+                    canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, 0.75, outer);
                 }
 
                 let col = if text.is_empty() {
@@ -752,27 +1117,27 @@ impl Widget {
                 let text_x = if is_search {
                     draw_glyph_icon(
                         canvas,
-                        rect.x + 17.0,
+                        rect.x + 15.5,
                         rect.y + rect.h * 0.5,
-                        14.0,
+                        13.5,
                         IconKind::Search,
-                        palette.text_secondary,
+                        palette.placeholder_text,
                     );
                     if !text.is_empty() {
                         draw_glyph_icon(
                             canvas,
-                            rect.x + rect.w - 17.0,
+                            rect.x + rect.w - 16.0,
                             rect.y + rect.h * 0.5,
-                            14.0,
+                            13.5,
                             IconKind::Clear,
-                            palette.text_secondary,
+                            palette.placeholder_text,
                         );
                     }
-                    rect.x + 32.0
+                    rect.x + 31.0
                 } else {
-                    rect.x + 12.0
+                    rect.x + 14.0
                 };
-                let pad_right = if is_search && !text.is_empty() { 30.0 } else { 10.0 };
+                let pad_right = if is_search && !text.is_empty() { 30.0 } else { 14.0 };
                 let max_text_w = (rect.x + rect.w - pad_right - text_x).max(16.0);
                 let visible_text = if text.is_empty() {
                     fonts.elide_text(placeholder, max_text_w, 12.5, false)
@@ -1042,31 +1407,52 @@ impl Widget {
                     return;
                 }
                 let r = rect.h * 0.5;
-                let track_col = palette.control_bg;
+                let track_col = if is_dark {
+                    Color::from_rgba8(255, 255, 255, 28)
+                } else {
+                    Color::from_rgba8(118, 118, 128, 31)
+                };
                 fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, track_col);
+                let rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.14 } else { 0.45 });
+                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, 0.75, rim);
+
                 let count = items.len();
                 let seg_w = (rect.w - 4.0) / count as f32;
                 let sel_idx = (*selected).min(count - 1);
-                let glide_idx = ui.animate(&format!("seg:{id}"), sel_idx as f32, 240.0, Easing::OutCubic);
+                let glide_idx = ui.animate(&format!("seg:{id}"), sel_idx as f32, 240.0, Easing::Spring);
+                let pressed = ui.pressed_id.as_deref() == Some(id.as_str());
+                let lift_t = ui.animate(
+                    &format!("seg_lift:{id}"),
+                    if pressed { 1.0 } else { 0.0 },
+                    220.0,
+                    Easing::Spring,
+                );
 
-                let plate_x = rect.x + 2.0 + glide_idx * seg_w;
+                let plate_x = rect.x + 2.0 + glide_idx.clamp(-0.08, count as f32 - 0.92) * seg_w;
                 let plate_y = rect.y + 2.0;
                 let plate_h = (rect.h - 4.0).max(8.0);
-                let plate_col = if is_dark {
-                    palette.alt_surface_bg
-                } else {
-                    palette.surface_bg
-                };
-                fill_shape(
-                    canvas,
-                    plate_x,
-                    plate_y + 1.0,
-                    seg_w,
-                    plate_h,
-                    plate_h * 0.5,
-                    Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 30 }),
-                );
-                fill_shape(canvas, plate_x, plate_y, seg_w, plate_h, plate_h * 0.5, plate_col);
+                let plate_rect = Rect::new(plate_x, plate_y, seg_w, plate_h);
+
+                if lift_t < 0.85 {
+                    let fade = (1.0 - lift_t).clamp(0.0, 1.0);
+                    let plate_col = if is_dark {
+                        Color::from_rgba8(235, 235, 245, (77.0 * fade) as u8)
+                    } else {
+                        Color::from_rgb_hex(0xFFFFFF).with_alpha(fade)
+                    };
+                    if !is_dark {
+                        fill_shape(
+                            canvas,
+                            plate_x,
+                            plate_y + 1.0,
+                            seg_w,
+                            plate_h,
+                            plate_h * 0.5,
+                            Color::from_rgba8(0, 0, 0, (18.0 * fade) as u8),
+                        );
+                    }
+                    fill_shape(canvas, plate_x, plate_y, seg_w, plate_h, plate_h * 0.5, plate_col);
+                }
 
                 for (i, label) in items.iter().enumerate() {
                     let sx = rect.x + 2.0 + i as f32 * seg_w;
@@ -1085,6 +1471,10 @@ impl Widget {
                         canvas.draw_text(fonts, &elided, tx, ty, 12.5, palette.text_secondary);
                     }
                 }
+
+                if lift_t >= 0.05 {
+                    paint_pill_lens(canvas, plate_rect, lift_t, is_dark, false);
+                }
             }
             Self::CheckBox {
                 rect,
@@ -1092,6 +1482,7 @@ impl Widget {
                 label,
                 checked,
             } => {
+                let hovered = rect.contains(ui.pointer_x, ui.pointer_y);
                 let box_sz = 20.0;
                 let bx = rect.x + 4.0;
                 let by = rect.y + (rect.h - box_sz) * 0.5;
@@ -1101,15 +1492,34 @@ impl Widget {
                     140.0,
                     Easing::InOutCubic,
                 );
+                let glass_base = if is_dark {
+                    Color::from_rgba8(110, 110, 110, if hovered { 124 } else { 96 })
+                } else {
+                    Color::from_rgba8(252, 252, 252, if hovered { 220 } else { 188 })
+                };
                 let fill = Color {
-                    r: palette.surface_bg.r + (palette.accent.r - palette.surface_bg.r) * anim_t,
-                    g: palette.surface_bg.g + (palette.accent.g - palette.surface_bg.g) * anim_t,
-                    b: palette.surface_bg.b + (palette.accent.b - palette.surface_bg.b) * anim_t,
-                    a: 1.0,
+                    r: glass_base.r + (palette.accent.r - glass_base.r) * anim_t,
+                    g: glass_base.g + (palette.accent.g - glass_base.g) * anim_t,
+                    b: glass_base.b + (palette.accent.b - glass_base.b) * anim_t,
+                    a: glass_base.a + (1.0 - glass_base.a) * anim_t,
                 };
                 fill_shape(canvas, bx, by, box_sz, box_sz, 6.0, fill);
-                let rim = if *checked { palette.accent } else { palette.control_border };
-                stroke_shape(canvas, bx, by, box_sz, box_sz, 6.0, 1.0, rim);
+                let outline = if *checked {
+                    palette.accent
+                } else if is_dark {
+                    Color::from_rgba8(0, 0, 0, 56)
+                } else {
+                    Color::from_rgba8(0, 0, 0, 26)
+                };
+                stroke_shape(canvas, bx, by, box_sz, box_sz, 6.0, 0.85, outline);
+                let rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if *checked {
+                    0.32
+                } else if is_dark {
+                    0.22
+                } else {
+                    0.70
+                });
+                stroke_shape(canvas, bx + 0.5, by + 0.5, box_sz - 1.0, box_sz - 1.0, 5.5, 0.75, rim);
                 if anim_t > 0.25 {
                     draw_glyph_icon(
                         canvas,
@@ -1143,20 +1553,41 @@ impl Widget {
             } => {
                 let hovered = rect.contains(ui.pointer_x, ui.pointer_y);
                 let bg = if hovered {
-                    if is_dark { Color::from_rgb_hex(0x464648) } else { Color::from_rgb_hex(0xE6E8EA) }
+                    if is_dark {
+                        Color::from_rgba8(135, 135, 140, 96)
+                    } else {
+                        Color::from_rgba8(242, 242, 246, 184)
+                    }
+                } else if is_dark {
+                    Color::from_rgba8(110, 110, 110, 89)
                 } else {
-                    palette.alt_surface_bg
+                    Color::from_rgba8(252, 252, 252, 168)
                 };
-                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, geom.control_radius, bg);
+                let r = rect.h * 0.5;
+                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, bg);
                 if *expanded {
-                    stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, geom.control_radius, 1.2, palette.accent);
+                    stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, 1.35, palette.accent);
+                } else {
+                    let outline = if is_dark { Color::from_rgba8(0, 0, 0, 51) } else { Color::from_rgba8(0, 0, 0, 18) };
+                    let rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.24 } else { 0.72 });
+                    stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, 0.75, outline);
+                    stroke_shape(
+                        canvas,
+                        rect.x + 0.5,
+                        rect.y + 0.5,
+                        (rect.w - 1.0).max(1.0),
+                        (rect.h - 1.0).max(1.0),
+                        (r - 0.5).max(1.0),
+                        0.75,
+                        rim,
+                    );
                 }
                 let current_txt = options.get(*selected).map(String::as_str).unwrap_or("");
                 let elided = fonts.elide_text(current_txt, (rect.w - 36.0).max(20.0), 12.5, false);
                 canvas.draw_text(
                     fonts,
                     &elided,
-                    rect.x + 12.0,
+                    rect.x + 14.0,
                     rect.y + rect.h * 0.5 + 12.5 * 0.36,
                     12.5,
                     palette.text_primary,
@@ -1177,10 +1608,36 @@ impl Widget {
                 ..
             } => {
                 let r = rect.h * 0.5;
-                let bg = palette.alt_surface_bg;
-                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, bg);
-                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, 0.75, palette.separator);
                 let half = rect.w * 0.5;
+                let bg = if is_dark {
+                    Color::from_rgba8(110, 110, 110, 89)
+                } else {
+                    Color::from_rgba8(252, 252, 252, 168)
+                };
+                let hov_fill = if is_dark {
+                    Color::from_rgba8(255, 255, 255, 28)
+                } else {
+                    Color::from_rgba8(0, 0, 0, 14)
+                };
+                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, bg);
+                if *can_back && Rect::new(rect.x, rect.y, half, rect.h).contains(ui.pointer_x, ui.pointer_y) {
+                    fill_shape(canvas, rect.x + 1.0, rect.y + 1.0, half - 1.5, rect.h - 2.0, r - 1.0, hov_fill);
+                } else if *can_forward && Rect::new(rect.x + half, rect.y, half, rect.h).contains(ui.pointer_x, ui.pointer_y) {
+                    fill_shape(canvas, rect.x + half + 0.5, rect.y + 1.0, half - 1.5, rect.h - 2.0, r - 1.0, hov_fill);
+                }
+                let outline = if is_dark { Color::from_rgba8(0, 0, 0, 51) } else { Color::from_rgba8(0, 0, 0, 18) };
+                let rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.24 } else { 0.72 });
+                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, 0.75, outline);
+                stroke_shape(
+                    canvas,
+                    rect.x + 0.5,
+                    rect.y + 0.5,
+                    (rect.w - 1.0).max(1.0),
+                    (rect.h - 1.0).max(1.0),
+                    (r - 0.5).max(1.0),
+                    0.75,
+                    rim,
+                );
                 canvas.fill_rounded_rect(rect.x + half - 0.5, rect.y + 6.0, 1.0, (rect.h - 12.0).max(4.0), 0.5, palette.separator);
                 let c_back = if *can_back { palette.text_primary } else { palette.text_secondary.with_alpha(0.35) };
                 let c_fwd = if *can_forward { palette.text_primary } else { palette.text_secondary.with_alpha(0.35) };
@@ -1228,34 +1685,306 @@ impl Widget {
                     palette.text_primary,
                 );
             }
-            Self::ConfirmDialog {
+            Self::ConfirmDialog { .. } | Self::Modal { .. } | Self::Sheet { .. } => {}
+            Self::GlassButton {
                 rect,
-                title,
-                message,
-                confirm_label,
-                cancel_label,
+                id,
+                label,
+                tint,
+                icon,
                 destructive,
+                loading,
+            } => {
+                let hovered = rect.contains(ui.pointer_x, ui.pointer_y) && !*loading;
+                let pressed = ui.pressed_id.as_deref() == Some(id.as_str()) && !*loading;
+                let lift = ui.animate(
+                    &format!("gbtn:{id}"),
+                    if pressed { 1.0 } else if hovered { 0.4 } else { 0.0 },
+                    210.0,
+                    Easing::SpringSnappy,
+                );
+                let bx = rect.x - 1.5 * lift;
+                let by = rect.y - 0.8 * lift;
+                let bw = rect.w + 3.0 * lift;
+                let bh = rect.h + 1.6 * lift;
+                let rad = bh * 0.5;
+                let tinted = *destructive || tint.is_some();
+                let bg = if *destructive {
+                    let b = palette.destructive;
+                    if pressed { b.with_alpha(0.84) } else if hovered { b.with_alpha(0.92) } else { b }
+                } else if let Some(t) = tint {
+                    if pressed { t.with_alpha((t.a * 0.84).max(0.22)) } else if hovered { t.with_alpha((t.a * 0.92).max(0.28)) } else { *t }
+                } else if pressed {
+                    if is_dark { Color::from_rgba8(150, 150, 150, 102) } else { Color::from_rgba8(236, 236, 240, 204) }
+                } else if hovered {
+                    if is_dark { Color::from_rgba8(135, 135, 140, 96) } else { Color::from_rgba8(242, 242, 246, 184) }
+                } else if is_dark {
+                    Color::from_rgba8(110, 110, 110, 89)
+                } else {
+                    Color::from_rgba8(252, 252, 252, 168)
+                };
+                if lift > 0.05 {
+                    fill_shape(canvas, bx, by + 1.5, bw, bh, rad, Color::from_rgba8(0, 0, 0, (22.0 * lift) as u8));
+                }
+                fill_shape(canvas, bx, by, bw, bh, rad, bg);
+                let white = Color::from_rgb_hex(0xFFFFFF);
+                if tinted {
+                    stroke_shape(
+                        canvas,
+                        bx + 0.5,
+                        by + 0.5,
+                        (bw - 1.0).max(1.0),
+                        (bh - 1.0).max(1.0),
+                        (rad - 0.5).max(1.0),
+                        0.75,
+                        white.with_alpha(0.32),
+                    );
+                } else {
+                    let outline = if is_dark { Color::from_rgba8(0, 0, 0, 51) } else { Color::from_rgba8(0, 0, 0, 18) };
+                    let rim = white.with_alpha(if is_dark { 0.24 } else { 0.72 });
+                    stroke_shape(canvas, bx, by, bw, bh, rad, 0.75, outline);
+                    stroke_shape(
+                        canvas,
+                        bx + 0.5,
+                        by + 0.5,
+                        (bw - 1.0).max(1.0),
+                        (bh - 1.0).max(1.0),
+                        (rad - 0.5).max(1.0),
+                        0.75,
+                        rim,
+                    );
+                }
+                let fg = if *destructive || tint.is_some() {
+                    white
+                } else {
+                    palette.text_primary
+                };
+                let cy = by + bh * 0.5;
+                if *loading {
+                    draw_radial_spinner(canvas, bx + bw * 0.5, cy, (bh * 0.28).clamp(5.0, 9.0), fg, ui.now);
+                } else if label.is_empty() {
+                    if let Some(ic) = icon {
+                        draw_glyph_icon(canvas, bx + bw * 0.5, cy, (bh * 0.45).clamp(12.0, 18.0), *ic, fg);
+                    }
+                } else {
+                    let tw = fonts.measure_width(label, 12.5);
+                    if let Some(ic) = icon {
+                        let gap = 6.0;
+                        let ic_sz = 14.0;
+                        let total = ic_sz + gap + tw;
+                        let sx = bx + (bw - total) * 0.5;
+                        draw_glyph_icon(canvas, sx + ic_sz * 0.5, cy, ic_sz, *ic, fg);
+                        canvas.draw_text(fonts, label, sx + ic_sz + gap, cy + 4.4, 12.5, fg);
+                    } else {
+                        canvas.draw_text(fonts, label, bx + (bw - tw) * 0.5, cy + 4.4, 12.5, fg);
+                    }
+                }
+            }
+            Self::TabBar {
+                rect,
+                id,
+                items,
+                selected,
+            } => {
+                if items.is_empty() {
+                    return;
+                }
+                let r = rect.h * 0.5;
+                let track_col = if is_dark {
+                    Color::from_rgba8(28, 30, 36, 210)
+                } else {
+                    Color::from_rgba8(245, 247, 250, 215)
+                };
+                canvas.draw_shadow(rect.x, rect.y, rect.w, rect.h, r, 10);
+                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, track_col);
+                let rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.18 } else { 0.72 });
+                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, 1.0, rim);
+
+                let count = items.len();
+                let tab_w = (rect.w - 6.0).max(1.0) / count as f32;
+                let sel_idx = (*selected).min(count - 1);
+                let glide = ui.animate(&format!("tab:{id}"), sel_idx as f32, 240.0, Easing::Spring);
+                let pressed = ui.pressed_id.as_deref() == Some(id.as_str());
+                let lift_t = ui.animate(
+                    &format!("tab_lift:{id}"),
+                    if pressed { 1.0 } else { 0.0 },
+                    220.0,
+                    Easing::Spring,
+                );
+                let pill_rect = Rect::new(
+                    rect.x + 3.0 + glide.clamp(-0.08, count as f32 - 0.92) * tab_w,
+                    rect.y + 3.0,
+                    tab_w,
+                    (rect.h - 6.0).max(12.0),
+                );
+                if lift_t < 0.85 {
+                    let fade = (1.0 - lift_t).clamp(0.0, 1.0);
+                    let pill_r = pill_rect.h * 0.5;
+                    if !is_dark {
+                        fill_shape(
+                            canvas,
+                            pill_rect.x,
+                            pill_rect.y + 1.0,
+                            pill_rect.w,
+                            pill_rect.h,
+                            pill_r,
+                            Color::from_rgba8(0, 0, 0, (20.0 * fade) as u8),
+                        );
+                    }
+                    let pill_bg = if is_dark {
+                        Color::from_rgba8(235, 235, 245, (56.0 * fade) as u8)
+                    } else {
+                        Color::from_rgb_hex(0xFFFFFF).with_alpha(fade)
+                    };
+                    fill_shape(canvas, pill_rect.x, pill_rect.y, pill_rect.w, pill_rect.h, pill_r, pill_bg);
+                    stroke_shape(
+                        canvas,
+                        pill_rect.x + 0.5,
+                        pill_rect.y + 0.5,
+                        (pill_rect.w - 1.0).max(1.0),
+                        (pill_rect.h - 1.0).max(1.0),
+                        (pill_r - 0.5).max(1.0),
+                        0.75,
+                        Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.14 * fade } else { 0.70 * fade }),
+                    );
+                }
+
+                for (i, (label, icon)) in items.iter().enumerate() {
+                    let sx = rect.x + 3.0 + i as f32 * tab_w;
+                    let is_sel = i == sel_idx;
+                    let fg = if is_sel { palette.accent } else { palette.text_primary };
+                    let cx = sx + tab_w * 0.5;
+                    let icon_y = rect.y + rect.h * 0.36;
+                    draw_glyph_icon(canvas, cx, icon_y, 16.0, *icon, fg);
+                    let short = fonts.elide_text(label, (tab_w - 8.0).max(16.0), 10.5, is_sel);
+                    let tw = if is_sel {
+                        fonts.measure_width_bold(&short, 10.5)
+                    } else {
+                        fonts.measure_width(&short, 10.5)
+                    };
+                    if is_sel {
+                        canvas.draw_text_bold(fonts, &short, cx - tw * 0.5, rect.y + rect.h - 7.0, 10.5, fg);
+                    } else {
+                        canvas.draw_text(fonts, &short, cx - tw * 0.5, rect.y + rect.h - 7.0, 10.5, fg);
+                    }
+                }
+                if lift_t >= 0.05 {
+                    paint_pill_lens(canvas, pill_rect, lift_t, is_dark, false);
+                }
+            }
+            Self::Stepper {
+                rect,
+                value,
+                min,
+                max,
                 ..
             } => {
-                canvas.draw_shadow(rect.x, rect.y, rect.w, rect.h, geom.window_radius, 14);
-                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, geom.window_radius, palette.elevated_bg);
-                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, geom.window_radius, 1.0, palette.shell_border);
-
-                canvas.draw_text_bold(fonts, title, rect.x + 20.0, rect.y + 34.0, 14.5, palette.text_primary);
-                canvas.draw_text(fonts, message, rect.x + 20.0, rect.y + 58.0, 12.5, palette.text_secondary);
-
-                let btn_h = 30.0;
-                let btn_w = ((rect.w - 48.0) * 0.5).max(80.0);
-                let by = rect.y + rect.h - btn_h - 16.0;
-                fill_shape(canvas, rect.x + 16.0, by, btn_w, btn_h, geom.control_radius, palette.alt_surface_bg);
-                let cw = fonts.measure_width(cancel_label, 12.5);
-                canvas.draw_text(fonts, cancel_label, rect.x + 16.0 + (btn_w - cw) * 0.5, by + 20.0, 12.5, palette.text_primary);
-
-                let act_col = if *destructive { palette.destructive } else { palette.accent };
-                let ax = rect.x + rect.w - 16.0 - btn_w;
-                fill_shape(canvas, ax, by, btn_w, btn_h, geom.control_radius, act_col);
-                let aw = fonts.measure_width_bold(confirm_label, 12.5);
-                canvas.draw_text_bold(fonts, confirm_label, ax + (btn_w - aw) * 0.5, by + 20.0, 12.5, Color::from_rgb_hex(0xFFFFFF));
+                let r = rect.h * 0.5;
+                let half = rect.w * 0.5;
+                let bg = if is_dark {
+                    Color::from_rgba8(110, 110, 110, 89)
+                } else {
+                    Color::from_rgba8(252, 252, 252, 168)
+                };
+                let hov_fill = if is_dark {
+                    Color::from_rgba8(255, 255, 255, 28)
+                } else {
+                    Color::from_rgba8(0, 0, 0, 14)
+                };
+                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, bg);
+                let can_dec = *value > *min;
+                let can_inc = *value < *max;
+                if can_dec && Rect::new(rect.x, rect.y, half, rect.h).contains(ui.pointer_x, ui.pointer_y) {
+                    fill_shape(canvas, rect.x + 1.0, rect.y + 1.0, half - 1.5, rect.h - 2.0, r - 1.0, hov_fill);
+                } else if can_inc && Rect::new(rect.x + half, rect.y, half, rect.h).contains(ui.pointer_x, ui.pointer_y) {
+                    fill_shape(canvas, rect.x + half + 0.5, rect.y + 1.0, half - 1.5, rect.h - 2.0, r - 1.0, hov_fill);
+                }
+                let outline = if is_dark { Color::from_rgba8(0, 0, 0, 51) } else { Color::from_rgba8(0, 0, 0, 18) };
+                let rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.24 } else { 0.72 });
+                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, 0.75, outline);
+                stroke_shape(
+                    canvas,
+                    rect.x + 0.5,
+                    rect.y + 0.5,
+                    (rect.w - 1.0).max(1.0),
+                    (rect.h - 1.0).max(1.0),
+                    (r - 0.5).max(1.0),
+                    0.75,
+                    rim,
+                );
+                canvas.fill_rounded_rect(rect.x + half - 0.5, rect.y + 6.0, 1.0, (rect.h - 12.0).max(4.0), 0.5, palette.separator);
+                let cy = rect.y + rect.h * 0.5;
+                let c_dec = if can_dec { palette.text_primary } else { palette.text_secondary.with_alpha(0.35) };
+                let c_inc = if can_inc { palette.text_primary } else { palette.text_secondary.with_alpha(0.35) };
+                let lx = rect.x + half * 0.5;
+                let rx = rect.x + half * 1.5;
+                canvas.draw_line(lx - 4.5, cy, lx + 4.5, cy, 1.6, c_dec);
+                canvas.draw_line(rx - 4.5, cy, rx + 4.5, cy, 1.6, c_inc);
+                canvas.draw_line(rx, cy - 4.5, rx, cy + 4.5, 1.6, c_inc);
+            }
+            Self::RadioGroup {
+                rect,
+                options,
+                selected,
+                horizontal,
+                ..
+            } => {
+                if options.is_empty() {
+                    return;
+                }
+                let n = options.len();
+                for (i, label) in options.iter().enumerate() {
+                    let row_r = if *horizontal {
+                        let cw = rect.w / n as f32;
+                        Rect::new(rect.x + i as f32 * cw, rect.y, cw, rect.h)
+                    } else {
+                        Rect::new(rect.x, rect.y + i as f32 * 28.0, rect.w, 28.0)
+                    };
+                    let cx = row_r.x + 12.0;
+                    let cy = row_r.y + row_r.h * 0.5;
+                    let hovered = row_r.contains(ui.pointer_x, ui.pointer_y);
+                    let is_sel = i == *selected;
+                    let white = Color::from_rgb_hex(0xFFFFFF);
+                    if is_sel {
+                        canvas.fill_circle(cx, cy, 9.0, palette.accent);
+                        canvas.stroke_circle(cx, cy, 8.6, 0.75, white.with_alpha(0.32));
+                        canvas.fill_circle(cx, cy, 3.6, white);
+                    } else {
+                        let fill = if is_dark {
+                            Color::from_rgba8(110, 110, 110, if hovered { 128 } else { 96 })
+                        } else {
+                            Color::from_rgba8(252, 252, 252, if hovered { 224 } else { 190 })
+                        };
+                        let outline = if is_dark {
+                            Color::from_rgba8(0, 0, 0, 56)
+                        } else {
+                            Color::from_rgba8(0, 0, 0, 26)
+                        };
+                        canvas.fill_circle(cx, cy, 9.0, fill);
+                        canvas.stroke_circle(cx, cy, 9.0, 0.85, outline);
+                        canvas.stroke_circle(
+                            cx,
+                            cy,
+                            8.4,
+                            0.75,
+                            white.with_alpha(if is_dark { 0.22 } else { 0.70 }),
+                        );
+                    }
+                    let max_w = (row_r.w - 30.0).max(16.0);
+                    let elided = fonts.elide_text(label, max_w, 12.5, false);
+                    canvas.draw_text(fonts, &elided, row_r.x + 27.0, cy + 4.3, 12.5, palette.text_primary);
+                }
+            }
+            Self::Spinner { rect } => {
+                let rad = (rect.w.min(rect.h) * 0.44).max(6.0);
+                draw_radial_spinner(
+                    canvas,
+                    rect.x + rect.w * 0.5,
+                    rect.y + rect.h * 0.5,
+                    rad,
+                    palette.text_secondary,
+                    ui.now,
+                );
             }
             Self::ContextMenu { .. } => {}
         }
@@ -1271,8 +2000,10 @@ impl Widget {
     ) {
         let palette = theme.palette();
         let geom = theme.geometry;
+        let is_dark = matches!(theme.mode, ThemeMode::Dark);
         let fill_shape = |c: &mut Canvas<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, col: Color| {
-            if geom.continuous_corners {
+            let is_capsule = r >= w.min(h) * 0.5 - 0.5;
+            if geom.continuous_corners && !is_capsule {
                 c.fill_continuous_rect(x, y, w, h, r, col);
             } else {
                 c.fill_rounded_rect(x, y, w, h, r, col);
@@ -1280,7 +2011,8 @@ impl Widget {
         };
         let stroke_shape =
             |c: &mut Canvas<'_>, x: f32, y: f32, w: f32, h: f32, r: f32, bw: f32, col: Color| {
-                if geom.continuous_corners {
+                let is_capsule = r >= w.min(h) * 0.5 - 0.5;
+                if geom.continuous_corners && !is_capsule {
                     c.stroke_continuous_rect(x, y, w, h, r, bw, col);
                 } else {
                     c.stroke_rounded_rect(x, y, w, h, r, bw, col);
@@ -1295,64 +2027,247 @@ impl Widget {
                 expanded,
                 ..
             } if *expanded && !options.is_empty() => {
-                let row_h = 28.0;
+                let row_h = COMBO_ROW_H;
+                let pop_r = geom.card_radius.max(20.0);
+                let hover_wash = if is_dark {
+                    Color::from_rgba8(235, 235, 245, 34)
+                } else {
+                    Color::from_rgba8(60, 60, 67, 24)
+                };
                 let pop_rect = combobox_popup_rect(*rect, options.len(), canvas.height as f32);
-                canvas.draw_shadow(pop_rect.x, pop_rect.y, pop_rect.w, pop_rect.h, geom.card_radius, 8);
-                fill_shape(canvas, pop_rect.x, pop_rect.y, pop_rect.w, pop_rect.h, geom.card_radius, palette.elevated_bg);
-                stroke_shape(canvas, pop_rect.x, pop_rect.y, pop_rect.w, pop_rect.h, geom.card_radius, 1.0, palette.shell_border);
+                canvas.draw_shadow(pop_rect.x, pop_rect.y, pop_rect.w, pop_rect.h, pop_r, 10);
+                fill_shape(canvas, pop_rect.x, pop_rect.y, pop_rect.w, pop_rect.h, pop_r, palette.elevated_bg);
+                stroke_shape(canvas, pop_rect.x, pop_rect.y, pop_rect.w, pop_rect.h, pop_r, 0.85, palette.shell_border);
                 for (i, opt) in options.iter().enumerate() {
-                    let ry = pop_rect.y + 5.0 + i as f32 * row_h;
-                    let r = Rect::new(pop_rect.x + 5.0, ry, (pop_rect.w - 10.0).max(8.0), row_h);
+                    let ry = pop_rect.y + COMBO_PAD_Y + i as f32 * row_h;
+                    let r = Rect::new(pop_rect.x + 6.0, ry, (pop_rect.w - 12.0).max(8.0), row_h);
                     let item_hov = r.contains(ui.pointer_x, ui.pointer_y);
-                    if i == *selected || item_hov {
-                        fill_shape(
-                            canvas,
-                            r.x,
-                            r.y,
-                            r.w,
-                            r.h,
-                            geom.control_radius - 1.0,
-                            if item_hov { palette.accent } else { palette.separator },
-                        );
+                    let is_sel = i == *selected;
+                    if item_hov || is_sel {
+                        let bg = if item_hov { hover_wash } else { palette.separator.with_alpha(0.35) };
+                        fill_shape(canvas, r.x, r.y, r.w, r.h, r.h * 0.5, bg);
                     }
-                    let fg = if item_hov { Color::from_rgb_hex(0xFFFFFF) } else { palette.text_primary };
-                    let elided = fonts.elide_text(opt, (r.w - 20.0).max(16.0), 12.5, false);
-                    canvas.draw_text(fonts, &elided, r.x + 10.0, r.y + 18.5, 12.5, fg);
+                    if is_sel {
+                        draw_glyph_icon(canvas, r.x + 14.0, r.y + r.h * 0.5, 11.5, IconKind::Check, palette.text_primary);
+                    }
+                    let elided = fonts.elide_text(opt, (r.w - 34.0).max(16.0), 12.5, is_sel);
+                    canvas.draw_text(fonts, &elided, r.x + 26.0, r.y + 19.0, 12.5, palette.text_primary);
                 }
             }
             Self::ContextMenu { rect, items, .. } if !items.is_empty() => {
-                let total_h: f32 = 12.0
-                    + items
-                        .iter()
-                        .map(|(l, _)| if l == "---" { 9.0 } else { 28.0 })
-                        .sum::<f32>();
-                let pop_h = total_h.max(rect.h);
-                canvas.draw_shadow(rect.x, rect.y, rect.w, pop_h, geom.card_radius, 10);
-                fill_shape(canvas, rect.x, rect.y, rect.w, pop_h, geom.card_radius, palette.elevated_bg);
-                stroke_shape(canvas, rect.x, rect.y, rect.w, pop_h, geom.card_radius, 1.0, palette.shell_border);
-                let mut y = rect.y + 6.0;
+                let pop_h = context_menu_total_h(items).max(rect.h);
+                let pop_r = geom.card_radius.max(20.0);
+                let hover_wash = if is_dark {
+                    Color::from_rgba8(235, 235, 245, 34)
+                } else {
+                    Color::from_rgba8(60, 60, 67, 24)
+                };
+                canvas.draw_shadow(rect.x, rect.y, rect.w, pop_h, pop_r, 12);
+                fill_shape(canvas, rect.x, rect.y, rect.w, pop_h, pop_r, palette.elevated_bg);
+                stroke_shape(canvas, rect.x, rect.y, rect.w, pop_h, pop_r, 0.85, palette.shell_border);
+                let mut y = rect.y + MENU_PAD_Y;
                 for (label, destructive) in items {
                     if label == "---" {
-                        canvas.fill_rounded_rect(rect.x + 10.0, y + 4.0, (rect.w - 20.0).max(8.0), 1.0, 0.0, palette.separator);
-                        y += 9.0;
+                        canvas.fill_rounded_rect(rect.x + 12.0, y + 4.5, (rect.w - 24.0).max(8.0), 0.75, 0.35, palette.separator);
+                        y += MENU_SEP_H;
                         continue;
                     }
-                    let r = Rect::new(rect.x + 5.0, y, (rect.w - 10.0).max(8.0), 28.0);
+                    let r = Rect::new(rect.x + 6.0, y, (rect.w - 12.0).max(8.0), MENU_ROW_H);
                     let hov = r.contains(ui.pointer_x, ui.pointer_y);
                     if hov {
-                        let bg = if *destructive { palette.destructive } else { palette.accent };
-                        fill_shape(canvas, r.x, r.y, r.w, r.h, geom.control_radius - 1.0, bg);
+                        let bg = if *destructive {
+                            palette.destructive.with_alpha(if is_dark { 0.22 } else { 0.14 })
+                        } else {
+                            hover_wash
+                        };
+                        fill_shape(canvas, r.x, r.y, r.w, r.h, r.h * 0.5, bg);
                     }
-                    let fg = if hov {
-                        Color::from_rgb_hex(0xFFFFFF)
-                    } else if *destructive {
+                    let fg = if *destructive {
                         palette.destructive
                     } else {
                         palette.text_primary
                     };
-                    let elided = fonts.elide_text(label, (r.w - 20.0).max(16.0), 12.5, false);
-                    canvas.draw_text(fonts, &elided, r.x + 10.0, r.y + 18.5, 12.5, fg);
-                    y += 28.0;
+                    let elided = fonts.elide_text(label, (r.w - 22.0).max(16.0), 12.5, false);
+                    canvas.draw_text(fonts, &elided, r.x + 11.0, r.y + 19.0, 12.5, fg);
+                    y += MENU_ROW_H;
+                }
+            }
+            Self::ConfirmDialog {
+                rect,
+                id,
+                title,
+                message,
+                confirm_label,
+                cancel_label,
+                destructive,
+            } => {
+                let white = Color::from_rgb_hex(0xFFFFFF);
+                let scrim = Color::from_rgba8(0, 0, 0, if is_dark { 108 } else { 52 });
+                canvas.fill_rounded_rect(0.0, 0.0, canvas.width as f32, canvas.height as f32, 0.0, scrim);
+
+                let card_r = geom.window_radius.max(28.0);
+                canvas.draw_shadow(rect.x, rect.y, rect.w, rect.h, card_r, 16);
+                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, card_r, palette.elevated_bg);
+                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, card_r, 0.85, palette.shell_border);
+                stroke_shape(
+                    canvas,
+                    rect.x + 0.5,
+                    rect.y + 0.5,
+                    (rect.w - 1.0).max(1.0),
+                    (rect.h - 1.0).max(1.0),
+                    (card_r - 0.5).max(1.0),
+                    0.75,
+                    white.with_alpha(if is_dark { 0.16 } else { 0.55 }),
+                );
+
+                canvas.draw_text_bold(fonts, title, rect.x + 22.0, rect.y + 34.0, 14.5, palette.text_primary);
+                canvas.draw_text(fonts, message, rect.x + 22.0, rect.y + 58.0, 12.5, palette.text_secondary);
+
+                let btn_h = 36.0;
+                let btn_r = btn_h * 0.5;
+                let btn_w = ((rect.w - 48.0) * 0.5).max(80.0);
+                let by = rect.y + rect.h - btn_h - 16.0;
+
+                let cancel_r = Rect::new(rect.x + 16.0, by, btn_w, btn_h);
+                let c_hov = cancel_r.contains(ui.pointer_x, ui.pointer_y);
+                let c_press = ui.pressed_id.as_deref() == Some(format!("{id}#cancel").as_str());
+                let cancel_bg = if c_press {
+                    if is_dark { Color::from_rgba8(150, 150, 150, 108) } else { Color::from_rgba8(232, 232, 238, 212) }
+                } else if c_hov {
+                    if is_dark { Color::from_rgba8(135, 135, 140, 102) } else { Color::from_rgba8(242, 242, 246, 196) }
+                } else if is_dark {
+                    Color::from_rgba8(110, 110, 110, 89)
+                } else {
+                    Color::from_rgba8(252, 252, 252, 168)
+                };
+                fill_shape(canvas, cancel_r.x, cancel_r.y, cancel_r.w, cancel_r.h, btn_r, cancel_bg);
+                let outline = if is_dark { Color::from_rgba8(0, 0, 0, 51) } else { Color::from_rgba8(0, 0, 0, 18) };
+                stroke_shape(canvas, cancel_r.x, cancel_r.y, cancel_r.w, cancel_r.h, btn_r, 0.75, outline);
+                stroke_shape(
+                    canvas,
+                    cancel_r.x + 0.5,
+                    cancel_r.y + 0.5,
+                    cancel_r.w - 1.0,
+                    cancel_r.h - 1.0,
+                    btn_r - 0.5,
+                    0.75,
+                    white.with_alpha(if is_dark { 0.24 } else { 0.72 }),
+                );
+                let cw = fonts.measure_width(cancel_label, 12.5);
+                canvas.draw_text(
+                    fonts,
+                    cancel_label,
+                    cancel_r.x + (cancel_r.w - cw) * 0.5,
+                    cancel_r.y + 22.5,
+                    12.5,
+                    palette.text_primary,
+                );
+
+                let confirm_r = Rect::new(rect.x + rect.w - 16.0 - btn_w, by, btn_w, btn_h);
+                let a_hov = confirm_r.contains(ui.pointer_x, ui.pointer_y);
+                let a_press = ui.pressed_id.as_deref() == Some(format!("{id}#confirm").as_str());
+                let base_act = if *destructive { palette.destructive } else { palette.accent };
+                let act_col = if a_press {
+                    base_act.with_alpha(0.84)
+                } else if a_hov {
+                    base_act.with_alpha(0.92)
+                } else {
+                    base_act
+                };
+                fill_shape(canvas, confirm_r.x, confirm_r.y, confirm_r.w, confirm_r.h, btn_r, act_col);
+                stroke_shape(
+                    canvas,
+                    confirm_r.x + 0.5,
+                    confirm_r.y + 0.5,
+                    confirm_r.w - 1.0,
+                    confirm_r.h - 1.0,
+                    btn_r - 0.5,
+                    0.75,
+                    white.with_alpha(0.32),
+                );
+                let aw = fonts.measure_width_bold(confirm_label, 12.5);
+                canvas.draw_text_bold(
+                    fonts,
+                    confirm_label,
+                    confirm_r.x + (confirm_r.w - aw) * 0.5,
+                    confirm_r.y + 22.5,
+                    12.5,
+                    white,
+                );
+            }
+            Self::Modal {
+                rect,
+                title,
+                children,
+                ..
+            }
+            | Self::Sheet {
+                rect,
+                title,
+                children,
+                ..
+            } => {
+                let is_sheet = matches!(self, Self::Sheet { .. });
+                let white = Color::from_rgb_hex(0xFFFFFF);
+                let scrim = Color::from_rgba8(0, 0, 0, if is_dark { 108 } else { 52 });
+                canvas.fill_rounded_rect(0.0, 0.0, canvas.width as f32, canvas.height as f32, 0.0, scrim);
+
+                let card_r = geom.window_radius.max(26.0);
+                canvas.draw_shadow(rect.x, rect.y, rect.w, rect.h, card_r, 16);
+                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, card_r, palette.elevated_bg);
+                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, card_r, 0.85, palette.shell_border);
+                stroke_shape(
+                    canvas,
+                    rect.x + 0.5,
+                    rect.y + 0.5,
+                    (rect.w - 1.0).max(1.0),
+                    (rect.h - 1.0).max(1.0),
+                    (card_r - 0.5).max(1.0),
+                    0.75,
+                    white.with_alpha(if is_dark { 0.16 } else { 0.55 }),
+                );
+
+                if is_sheet {
+                    canvas.fill_rounded_rect(
+                        rect.x + (rect.w - 36.0) * 0.5,
+                        rect.y + 8.0,
+                        36.0,
+                        4.0,
+                        2.0,
+                        Color::from_rgba8(128, 128, 136, 110),
+                    );
+                }
+
+                if !title.is_empty() {
+                    let ty = if is_sheet { rect.y + 34.0 } else { rect.y + 30.0 };
+                    let short = fonts.elide_text(title, (rect.w - 64.0).max(40.0), 14.5, true);
+                    canvas.draw_text_bold(fonts, &short, rect.x + 20.0, ty, 14.5, palette.text_primary);
+                }
+
+                let close_r = Rect::new(rect.x + rect.w - 36.0, rect.y + 12.0, 24.0, 24.0);
+                let close_hov = close_r.contains(ui.pointer_x, ui.pointer_y);
+                let close_bg = if is_dark {
+                    Color::from_rgba8(255, 255, 255, if close_hov { 46 } else { 26 })
+                } else {
+                    Color::from_rgba8(0, 0, 0, if close_hov { 28 } else { 14 })
+                };
+                let cx = close_r.x + 12.0;
+                let cy = close_r.y + 12.0;
+                canvas.fill_circle(cx, cy, 12.0, close_bg);
+                canvas.stroke_circle(
+                    cx,
+                    cy,
+                    11.5,
+                    0.75,
+                    white.with_alpha(if is_dark { 0.18 } else { 0.52 }),
+                );
+                draw_glyph_icon(canvas, cx, cy, 10.0, IconKind::Close, palette.text_primary);
+
+                for c in children {
+                    c.draw(canvas, fonts, theme, ui);
+                }
+                for c in children {
+                    c.draw_popups(canvas, fonts, theme, ui);
                 }
             }
             Self::Card { children, .. }
@@ -1401,15 +2316,21 @@ pub fn collect_focusable_ids(widgets: &[Widget], out: &mut Vec<String>) {
     for w in widgets {
         match w {
             Widget::Button { id, .. }
+            | Widget::GlassButton { id, .. }
             | Widget::Toggle { id, .. }
             | Widget::TextInput { id, .. }
             | Widget::SegmentedControl { id, .. }
+            | Widget::TabBar { id, .. }
+            | Widget::Stepper { id, .. }
+            | Widget::RadioGroup { id, .. }
             | Widget::CheckBox { id, .. }
             | Widget::ComboBox { id, .. } => out.push(id.clone()),
             Widget::Card { children, .. }
             | Widget::ScrollArea { children, .. }
             | Widget::Grid { children, .. }
-            | Widget::Popover { children, .. } => collect_focusable_ids(children, out),
+            | Widget::Popover { children, .. }
+            | Widget::Modal { children, .. }
+            | Widget::Sheet { children, .. } => collect_focusable_ids(children, out),
             _ => {}
         }
     }
@@ -1430,7 +2351,7 @@ pub fn handle_pointer_press(
     ui.focused_widget_id = None;
 
     for w in widgets.iter().rev() {
-        if hit_press_popups(w, ui.viewport_height, px, py, &mut res) {
+        if hit_press_popups(w, theme, ui, px, py, &mut res) {
             return res;
         }
     }
@@ -1442,9 +2363,14 @@ pub fn handle_pointer_press(
     res
 }
 
+const COMBO_ROW_H: f32 = 30.0;
+const COMBO_PAD_Y: f32 = 6.0;
+const MENU_ROW_H: f32 = 30.0;
+const MENU_SEP_H: f32 = 10.0;
+const MENU_PAD_Y: f32 = 6.0;
+
 fn combobox_popup_rect(rect: Rect, option_count: usize, viewport_h: f32) -> Rect {
-    let row_h = 28.0;
-    let pop_h = option_count as f32 * row_h + 10.0;
+    let pop_h = option_count as f32 * COMBO_ROW_H + COMBO_PAD_Y * 2.0;
     let fits_below = rect.y + rect.h + 4.0 + pop_h <= viewport_h - 8.0;
     let pop_y = if !fits_below && rect.y - 4.0 - pop_h >= 8.0 {
         rect.y - 4.0 - pop_h
@@ -1454,37 +2380,93 @@ fn combobox_popup_rect(rect: Rect, option_count: usize, viewport_h: f32) -> Rect
     Rect::new(rect.x, pop_y, rect.w, pop_h)
 }
 
+fn context_menu_total_h(items: &[(String, bool)]) -> f32 {
+    MENU_PAD_Y * 2.0
+        + items
+            .iter()
+            .map(|(l, _)| if l == "---" { MENU_SEP_H } else { MENU_ROW_H })
+            .sum::<f32>()
+}
+
+fn context_menu_item_at(rect: Rect, items: &[(String, bool)], px: f32, py: f32) -> Option<usize> {
+    let pop_rect = Rect::new(rect.x, rect.y, rect.w, context_menu_total_h(items).max(rect.h));
+    if !pop_rect.contains(px, py) {
+        return None;
+    }
+    let mut y = pop_rect.y + MENU_PAD_Y;
+    for (idx, (label, _)) in items.iter().enumerate() {
+        let h = if label == "---" { MENU_SEP_H } else { MENU_ROW_H };
+        if label != "---" && py >= y && py < y + h {
+            return Some(idx);
+        }
+        y += h;
+    }
+    None
+}
+
 fn hit_press_popups(
     widget: &Widget,
-    viewport_h: f32,
+    theme: &RageTheme,
+    ui: &mut UiInteraction,
     px: f32,
     py: f32,
     res: &mut HitResult,
 ) -> bool {
+    let viewport_h = ui.viewport_height;
     match widget {
+        Widget::Modal { rect, id, children, .. } | Widget::Sheet { rect, id, children, .. } => {
+            for c in children.iter().rev() {
+                if hit_press_popups(c, theme, ui, px, py, res) {
+                    return true;
+                }
+            }
+            let close_r = Rect::new(rect.x + rect.w - 36.0, rect.y + 12.0, 24.0, 24.0);
+            if close_r.contains(px, py) || !rect.contains(px, py) {
+                res.action = Some(WidgetAction {
+                    id: id.clone(),
+                    value: ActionValue::Trigger,
+                });
+                res.needs_redraw = true;
+                return true;
+            }
+            for c in children.iter().rev() {
+                if hit_press_node(c, theme, ui, px, py, res) {
+                    return true;
+                }
+            }
+            true
+        }
+        Widget::ConfirmDialog { rect, id, .. } => {
+            let btn_h = 36.0;
+            let btn_w = ((rect.w - 48.0) * 0.5).max(80.0);
+            let by = rect.y + rect.h - btn_h - 16.0;
+            let cancel_r = Rect::new(rect.x + 16.0, by, btn_w, btn_h);
+            let confirm_r = Rect::new(rect.x + rect.w - 16.0 - btn_w, by, btn_w, btn_h);
+            if confirm_r.contains(px, py) {
+                ui.pressed_id = Some(format!("{id}#confirm"));
+                res.action = Some(WidgetAction {
+                    id: id.clone(),
+                    value: ActionValue::Bool(true),
+                });
+                res.needs_redraw = true;
+            } else if cancel_r.contains(px, py) {
+                ui.pressed_id = Some(format!("{id}#cancel"));
+                res.action = Some(WidgetAction {
+                    id: id.clone(),
+                    value: ActionValue::Bool(false),
+                });
+                res.needs_redraw = true;
+            }
+            true
+        }
         Widget::ContextMenu { rect, id, items } if !items.is_empty() => {
-            let total_h: f32 = 12.0
-                + items
-                    .iter()
-                    .map(|(l, _)| if l == "---" { 9.0 } else { 28.0 })
-                    .sum::<f32>();
-            let pop_rect = Rect::new(rect.x, rect.y, rect.w, total_h.max(rect.h));
+            let pop_rect = Rect::new(rect.x, rect.y, rect.w, context_menu_total_h(items).max(rect.h));
             if pop_rect.contains(px, py) {
-                let mut y = pop_rect.y + 6.0;
-                for (idx, (label, _)) in items.iter().enumerate() {
-                    if label == "---" {
-                        y += 9.0;
-                        continue;
-                    }
-                    if py >= y && py < y + 28.0 {
-                        res.action = Some(WidgetAction {
-                            id: id.clone(),
-                            value: ActionValue::Index(idx),
-                        });
-                        res.needs_redraw = true;
-                        return true;
-                    }
-                    y += 28.0;
+                if let Some(idx) = context_menu_item_at(*rect, items, px, py) {
+                    res.action = Some(WidgetAction {
+                        id: id.clone(),
+                        value: ActionValue::Index(idx),
+                    });
                 }
                 res.needs_redraw = true;
                 return true;
@@ -1503,12 +2485,11 @@ fn hit_press_popups(
             expanded,
             ..
         } if *expanded && !options.is_empty() => {
-            let row_h = 28.0;
             let pop_rect = combobox_popup_rect(*rect, options.len(), viewport_h);
             if pop_rect.contains(px, py) {
-                let rel_y = py - (pop_rect.y + 5.0);
+                let rel_y = py - (pop_rect.y + COMBO_PAD_Y);
                 if rel_y >= 0.0 {
-                    let idx = (rel_y / row_h).floor() as usize;
+                    let idx = (rel_y / COMBO_ROW_H).floor() as usize;
                     if idx < options.len() {
                         res.action = Some(WidgetAction {
                             id: id.clone(),
@@ -1533,7 +2514,7 @@ fn hit_press_popups(
         | Widget::Grid { children, .. }
         | Widget::Popover { children, .. } => {
             for c in children.iter().rev() {
-                if hit_press_popups(c, viewport_h, px, py, res) {
+                if hit_press_popups(c, theme, ui, px, py, res) {
                     return true;
                 }
             }
@@ -1574,20 +2555,10 @@ fn detect_hovered_widget(
 fn hover_node_target(w: &Widget, viewport_h: f32, px: f32, py: f32) -> Option<String> {
     match w {
         Widget::ContextMenu { rect, id, items } if !items.is_empty() => {
-            let total_h: f32 = 12.0
-                + items
-                    .iter()
-                    .map(|(l, _)| if l == "---" { 9.0 } else { 28.0 })
-                    .sum::<f32>();
-            let pop_rect = Rect::new(rect.x, rect.y, rect.w, total_h.max(rect.h));
+            let pop_rect = Rect::new(rect.x, rect.y, rect.w, context_menu_total_h(items).max(rect.h));
             if pop_rect.contains(px, py) {
-                let mut y = pop_rect.y + 6.0;
-                for (idx, (label, _)) in items.iter().enumerate() {
-                    let h = if label == "---" { 9.0 } else { 28.0 };
-                    if label != "---" && py >= y && py < y + h {
-                        return Some(format!("{id}#{idx}"));
-                    }
-                    y += h;
+                if let Some(idx) = context_menu_item_at(*rect, items, px, py) {
+                    return Some(format!("{id}#{idx}"));
                 }
                 return Some(id.clone());
             }
@@ -1603,9 +2574,9 @@ fn hover_node_target(w: &Widget, viewport_h: f32, px: f32, py: f32) -> Option<St
             if *expanded && !options.is_empty() {
                 let pop_rect = combobox_popup_rect(*rect, options.len(), viewport_h);
                 if pop_rect.contains(px, py) {
-                    let rel_y = py - (pop_rect.y + 5.0);
+                    let rel_y = py - (pop_rect.y + COMBO_PAD_Y);
                     if rel_y >= 0.0 {
-                        let idx = ((rel_y / 28.0).floor() as usize).min(options.len() - 1);
+                        let idx = ((rel_y / COMBO_ROW_H).floor() as usize).min(options.len() - 1);
                         return Some(format!("{id}#opt{idx}"));
                     }
                     return Some(id.clone());
@@ -1624,6 +2595,32 @@ fn hover_node_target(w: &Widget, viewport_h: f32, px: f32, py: f32) -> Option<St
                 Some("__titlebar__".into())
             }
         }
+        Widget::Modal { rect, id, children, .. } | Widget::Sheet { rect, id, children, .. } => {
+            let close_r = Rect::new(rect.x + rect.w - 36.0, rect.y + 12.0, 24.0, 24.0);
+            if close_r.contains(px, py) {
+                return Some(format!("{id}#close"));
+            }
+            for c in children.iter().rev() {
+                if let Some(cid) = hover_node_target(c, viewport_h, px, py) {
+                    return Some(cid);
+                }
+            }
+            Some(id.clone())
+        }
+        Widget::ConfirmDialog { rect, id, .. } => {
+            let btn_h = 36.0;
+            let btn_w = ((rect.w - 48.0) * 0.5).max(80.0);
+            let by = rect.y + rect.h - btn_h - 16.0;
+            let cancel_r = Rect::new(rect.x + 16.0, by, btn_w, btn_h);
+            let confirm_r = Rect::new(rect.x + rect.w - 16.0 - btn_w, by, btn_w, btn_h);
+            if confirm_r.contains(px, py) {
+                Some(format!("{id}#confirm"))
+            } else if cancel_r.contains(px, py) {
+                Some(format!("{id}#cancel"))
+            } else {
+                Some(id.clone())
+            }
+        }
         Widget::ScrollArea { children, .. }
         | Widget::Card { children, .. }
         | Widget::Grid { children, .. }
@@ -1635,16 +2632,17 @@ fn hover_node_target(w: &Widget, viewport_h: f32, px: f32, py: f32) -> Option<St
             }
             None
         }
+        Widget::Toggle { rect, id, .. } if toggle_visual_rect(*rect).contains(px, py) => Some(id.clone()),
         Widget::Button { rect, id, .. }
+        | Widget::GlassButton { rect, id, .. }
         | Widget::Swatch { rect, id, .. }
         | Widget::ThemePreview { rect, id, .. }
         | Widget::IconTile { rect, id, .. }
-        | Widget::Toggle { rect, id, .. }
         | Widget::CheckBox { rect, id, .. }
         | Widget::Slider { rect, id, .. }
         | Widget::TextInput { rect, id, .. }
         | Widget::NavigationButtons { rect, id, .. }
-        | Widget::ConfirmDialog { rect, id, .. }
+        | Widget::Stepper { rect, id, .. }
             if rect.contains(px, py) =>
         {
             Some(id.clone())
@@ -1654,6 +2652,20 @@ fn hover_node_target(w: &Widget, viewport_h: f32, px: f32, py: f32) -> Option<St
             let idx = (((px - rect.x - 2.0) / seg_w).floor().max(0.0) as usize).min(items.len() - 1);
             Some(format!("{id}#seg{idx}"))
         }
+        Widget::TabBar { rect, id, items, .. } if rect.contains(px, py) && !items.is_empty() => {
+            let tab_w = (rect.w - 6.0).max(1.0) / items.len() as f32;
+            let idx = (((px - rect.x - 3.0) / tab_w).floor().max(0.0) as usize).min(items.len() - 1);
+            Some(format!("{id}#tab{idx}"))
+        }
+        Widget::RadioGroup { rect, id, options, horizontal, .. } if rect.contains(px, py) && !options.is_empty() => {
+            let idx = if *horizontal {
+                let cw = (rect.w / options.len() as f32).max(1.0);
+                (((px - rect.x) / cw).floor().max(0.0) as usize).min(options.len() - 1)
+            } else {
+                (((py - rect.y) / 28.0).floor().max(0.0) as usize).min(options.len() - 1)
+            };
+            Some(format!("{id}#rad{idx}"))
+        }
         Widget::Sidebar { rect, id, .. } if rect.contains(px, py) => {
             let idx = ((py - rect.y - 8.0) / 38.0).floor().max(0.0) as usize;
             Some(format!("{id}#row{idx}"))
@@ -1662,10 +2674,15 @@ fn hover_node_target(w: &Widget, viewport_h: f32, px: f32, py: f32) -> Option<St
     }
 }
 
+fn slider_thumb_w(rect: Rect) -> f32 {
+    36.0_f32.min((rect.w * 0.34).max(24.0))
+}
+
 fn slider_ratio_from_x(rect: Rect, px: f32) -> f32 {
-    let knob_r = 10.5_f32;
-    let span = (rect.w - knob_r * 2.0).max(1.0);
-    ((px - (rect.x + knob_r)) / span).clamp(0.0, 1.0)
+    let thumb_w = slider_thumb_w(rect);
+    let half_kw = thumb_w * 0.5;
+    let span = (rect.w - thumb_w).max(1.0);
+    ((px - (rect.x + half_kw)) / span).clamp(0.0, 1.0)
 }
 
 fn find_slider_value(widgets: &[Widget], target_id: &str, px: f32) -> Option<WidgetAction> {
@@ -1679,7 +2696,9 @@ fn find_slider_value(widgets: &[Widget], target_id: &str, px: f32) -> Option<Wid
             }
             Widget::Card { children, .. }
             | Widget::ScrollArea { children, .. }
-            | Widget::Popover { children, .. } => {
+            | Widget::Popover { children, .. }
+            | Widget::Modal { children, .. }
+            | Widget::Sheet { children, .. } => {
                 if let Some(a) = find_slider_value(children, target_id, px) {
                     return Some(a);
                 }
@@ -1764,7 +2783,20 @@ fn hit_press_node(
             res.needs_redraw = true;
             return true;
         }
-        Widget::Toggle { rect, id, checked } if rect.contains(px, py) => {
+        Widget::GlassButton { rect, id, loading, .. } if rect.contains(px, py) => {
+            if !*loading {
+                ui.pressed_id = Some(id.clone());
+                ui.focused_widget_id = Some(id.clone());
+                res.action = Some(WidgetAction {
+                    id: id.clone(),
+                    value: ActionValue::Trigger,
+                });
+                res.needs_redraw = true;
+            }
+            return true;
+        }
+        Widget::Toggle { rect, id, checked } if toggle_visual_rect(*rect).contains(px, py) => {
+            ui.pressed_id = Some(id.clone());
             ui.focused_widget_id = Some(id.clone());
             res.action = Some(WidgetAction {
                 id: id.clone(),
@@ -1783,9 +2815,50 @@ fn hit_press_node(
             return true;
         }
         Widget::SegmentedControl { rect, id, items, .. } if rect.contains(px, py) && !items.is_empty() => {
+            ui.pressed_id = Some(id.clone());
             ui.focused_widget_id = Some(id.clone());
             let seg_w = (rect.w - 4.0).max(1.0) / items.len() as f32;
             let idx = (((px - rect.x - 2.0) / seg_w).floor().max(0.0) as usize).min(items.len() - 1);
+            res.action = Some(WidgetAction {
+                id: id.clone(),
+                value: ActionValue::Index(idx),
+            });
+            res.needs_redraw = true;
+            return true;
+        }
+        Widget::TabBar { rect, id, items, .. } if rect.contains(px, py) && !items.is_empty() => {
+            ui.pressed_id = Some(id.clone());
+            ui.focused_widget_id = Some(id.clone());
+            let tab_w = (rect.w - 6.0).max(1.0) / items.len() as f32;
+            let idx = (((px - rect.x - 3.0) / tab_w).floor().max(0.0) as usize).min(items.len() - 1);
+            res.action = Some(WidgetAction {
+                id: id.clone(),
+                value: ActionValue::Index(idx),
+            });
+            res.needs_redraw = true;
+            return true;
+        }
+        Widget::Stepper { rect, id, value, min, max } if rect.contains(px, py) => {
+            let is_inc = px >= rect.x + rect.w * 0.5;
+            if (!is_inc && *value > *min) || (is_inc && *value < *max) {
+                ui.pressed_id = Some(id.clone());
+                ui.focused_widget_id = Some(id.clone());
+                res.action = Some(WidgetAction {
+                    id: id.clone(),
+                    value: ActionValue::Bool(is_inc),
+                });
+                res.needs_redraw = true;
+            }
+            return true;
+        }
+        Widget::RadioGroup { rect, id, options, horizontal, .. } if rect.contains(px, py) && !options.is_empty() => {
+            ui.focused_widget_id = Some(id.clone());
+            let idx = if *horizontal {
+                let cw = (rect.w / options.len() as f32).max(1.0);
+                (((px - rect.x) / cw).floor().max(0.0) as usize).min(options.len() - 1)
+            } else {
+                (((py - rect.y) / 28.0).floor().max(0.0) as usize).min(options.len() - 1)
+            };
             res.action = Some(WidgetAction {
                 id: id.clone(),
                 value: ActionValue::Index(idx),
@@ -1801,12 +2874,11 @@ fn hit_press_node(
             ..
         } => {
             if *expanded && !options.is_empty() {
-                let row_h = 28.0;
                 let pop_rect = combobox_popup_rect(*rect, options.len(), ui.viewport_height);
                 if pop_rect.contains(px, py) {
-                    let rel_y = py - pop_rect.y - 5.0;
+                    let rel_y = py - pop_rect.y - COMBO_PAD_Y;
                     if rel_y >= 0.0 {
-                        let idx = (rel_y / row_h) as usize;
+                        let idx = (rel_y / COMBO_ROW_H) as usize;
                         if idx < options.len() {
                             res.action = Some(WidgetAction {
                                 id: id.clone(),
@@ -1839,27 +2911,6 @@ fn hit_press_node(
                 res.action = Some(WidgetAction {
                     id: id.clone(),
                     value: ActionValue::Index(if is_back { 0 } else { 1 }),
-                });
-                res.needs_redraw = true;
-            }
-            return true;
-        }
-        Widget::ConfirmDialog { rect, id, .. } if rect.contains(px, py) => {
-            let btn_h = 30.0;
-            let btn_w = ((rect.w - 48.0) * 0.5).max(80.0);
-            let by = rect.y + rect.h - btn_h - 16.0;
-            let cancel_r = Rect::new(rect.x + 16.0, by, btn_w, btn_h);
-            let confirm_r = Rect::new(rect.x + rect.w - 16.0 - btn_w, by, btn_w, btn_h);
-            if confirm_r.contains(px, py) {
-                res.action = Some(WidgetAction {
-                    id: id.clone(),
-                    value: ActionValue::Bool(true),
-                });
-                res.needs_redraw = true;
-            } else if cancel_r.contains(px, py) {
-                res.action = Some(WidgetAction {
-                    id: id.clone(),
-                    value: ActionValue::Bool(false),
                 });
                 res.needs_redraw = true;
             }
@@ -2046,6 +3097,170 @@ mod tests {
             Some(WidgetAction {
                 id: "tz".into(),
                 value: ActionValue::Bool(false),
+            })
+        );
+    }
+
+    #[test]
+    fn tab_bar_stepper_radio_and_glass_controls_render_and_dispatch() {
+        let theme = RageTheme::default();
+        let mut ui = UiInteraction::default();
+        let tree = vec![
+            Widget::TabBar {
+                rect: Rect::new(20.0, 10.0, 240.0, 48.0),
+                id: "tabs".into(),
+                items: vec![
+                    ("Home".into(), IconKind::Home),
+                    ("Search".into(), IconKind::Search),
+                    ("Files".into(), IconKind::Folder),
+                ],
+                selected: 0,
+            },
+            Widget::Stepper {
+                rect: Rect::new(20.0, 70.0, 88.0, 32.0),
+                id: "qty".into(),
+                value: 2,
+                min: 0,
+                max: 5,
+            },
+            Widget::RadioGroup {
+                rect: Rect::new(20.0, 112.0, 180.0, 56.0),
+                id: "rad".into(),
+                options: vec!["One".into(), "Two".into()],
+                selected: 0,
+                horizontal: false,
+            },
+            Widget::GlassButton {
+                rect: Rect::new(20.0, 180.0, 110.0, 34.0),
+                id: "busy".into(),
+                label: "Wait".into(),
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: true,
+            },
+        ];
+
+        let mut pixels = vec![0u8; 300 * 240 * 4];
+        let mut canvas = Canvas::new(300, 240, &mut pixels);
+        let mut fonts = FontCache::new();
+        ui.active_slider_id = Some("qty".into());
+        for w in &tree {
+            w.draw(&mut canvas, &mut fonts, &theme, &ui);
+        }
+
+        let hit_tab = handle_pointer_press(&tree, &theme, &mut ui, 220.0, 32.0);
+        assert_eq!(
+            hit_tab.action,
+            Some(WidgetAction {
+                id: "tabs".into(),
+                value: ActionValue::Index(2),
+            })
+        );
+        let hit_inc = handle_pointer_press(&tree, &theme, &mut ui, 88.0, 85.0);
+        assert_eq!(
+            hit_inc.action,
+            Some(WidgetAction {
+                id: "qty".into(),
+                value: ActionValue::Bool(true),
+            })
+        );
+        let hit_rad = handle_pointer_press(&tree, &theme, &mut ui, 40.0, 150.0);
+        assert_eq!(
+            hit_rad.action,
+            Some(WidgetAction {
+                id: "rad".into(),
+                value: ActionValue::Index(1),
+            })
+        );
+        // Loading GlassButton ignores clicks while showing radial spinner
+        let hit_busy = handle_pointer_press(&tree, &theme, &mut ui, 60.0, 196.0);
+        assert_eq!(hit_busy.action, None);
+    }
+
+    #[test]
+    fn confirm_dialog_and_modal_sheet_hit_testing() {
+        let theme = RageTheme::default();
+        let mut ui = UiInteraction::default();
+        let dlg = vec![Widget::ConfirmDialog {
+            rect: Rect::new(40.0, 40.0, 280.0, 150.0),
+            id: "del_confirm".into(),
+            title: "Delete Item?".into(),
+            message: "This cannot be undone.".into(),
+            confirm_label: "Delete".into(),
+            cancel_label: "Cancel".into(),
+            destructive: true,
+        }];
+        // btn_h = 36, by = 40 + 150 - 36 - 16 = 138; btn_w = 116
+        let hit_cancel = handle_pointer_press(&dlg, &theme, &mut ui, 80.0, 156.0);
+        assert_eq!(
+            hit_cancel.action,
+            Some(WidgetAction {
+                id: "del_confirm".into(),
+                value: ActionValue::Bool(false),
+            })
+        );
+        let hit_ok = handle_pointer_press(&dlg, &theme, &mut ui, 260.0, 156.0);
+        assert_eq!(
+            hit_ok.action,
+            Some(WidgetAction {
+                id: "del_confirm".into(),
+                value: ActionValue::Bool(true),
+            })
+        );
+
+        let modal_and_sheet = vec![
+            Widget::Button {
+                rect: Rect::new(10.0, 10.0, 80.0, 30.0),
+                id: "behind".into(),
+                label: "Behind".into(),
+                primary: false,
+            },
+            Widget::Modal {
+                rect: Rect::new(60.0, 50.0, 260.0, 160.0),
+                id: "info_modal".into(),
+                title: "Details".into(),
+                children: vec![Widget::GlassButton {
+                    rect: Rect::new(90.0, 140.0, 120.0, 32.0),
+                    id: "modal_ok".into(),
+                    label: "OK".into(),
+                    tint: None,
+                    icon: None,
+                    destructive: false,
+                    loading: false,
+                }],
+            },
+            Widget::Sheet {
+                rect: Rect::new(40.0, 120.0, 300.0, 140.0),
+                id: "share_sheet".into(),
+                title: "Export".into(),
+                children: vec![Widget::GlassButton {
+                    rect: Rect::new(80.0, 190.0, 120.0, 32.0),
+                    id: "sheet_go".into(),
+                    label: "Go".into(),
+                    tint: None,
+                    icon: None,
+                    destructive: false,
+                    loading: false,
+                }],
+            },
+        ];
+        // Child button inside top Sheet fires child action
+        let hit_child = handle_pointer_press(&modal_and_sheet, &theme, &mut ui, 120.0, 204.0);
+        assert_eq!(
+            hit_child.action,
+            Some(WidgetAction {
+                id: "sheet_go".into(),
+                value: ActionValue::Trigger,
+            })
+        );
+        // Clicking scrim outside top Sheet triggers Sheet dismiss without hitting underlying "behind" button
+        let hit_scrim = handle_pointer_press(&modal_and_sheet, &theme, &mut ui, 20.0, 20.0);
+        assert_eq!(
+            hit_scrim.action,
+            Some(WidgetAction {
+                id: "share_sheet".into(),
+                value: ActionValue::Trigger,
             })
         );
     }

@@ -335,6 +335,7 @@ impl RageApp for CalendarApp {
         let input_x = sb_w + mode_w + 18.0;
         let input_w = (add_x - input_x - 8.0).max(0.0);
 
+        let accent = self.theme.palette().accent;
         let mut widgets = vec![
             Widget::SegmentedControl {
                 rect: Rect::new(sb_w + 12.0, 6.0, mode_w, 28.0),
@@ -342,11 +343,14 @@ impl RageApp for CalendarApp {
                 items: vec!["Month".into(), "Agenda".into()],
                 selected: self.view_mode,
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(add_x, 6.0, 62.0, 28.0),
                 id: "add_event".into(),
                 label: "+ Add".into(),
-                primary: true,
+                tint: Some(accent),
+                icon: None,
+                destructive: false,
+                loading: false,
             },
             Widget::NavigationButtons {
                 rect: Rect::new(nav_x, 6.0, 56.0, 28.0),
@@ -354,11 +358,14 @@ impl RageApp for CalendarApp {
                 can_back: true,
                 can_forward: true,
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(today_x, 6.0, 76.0, 28.0),
                 id: "today".into(),
                 label: "Today".into(),
-                primary: false,
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
             },
             Widget::TextInput {
                 rect: Rect::new(12.0, ctx.titlebar_height + 6.0, sb_w - 24.0, 28.0),

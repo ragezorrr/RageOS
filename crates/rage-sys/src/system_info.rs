@@ -421,24 +421,80 @@ pub fn sample_disk_mounts() -> Vec<DiskMountInfo> {
     disks
 }
 
-/// Checks `/sys/class/net` synchronously for an active (`operstate == "up"`) wireless interface.
-pub fn is_wifi_connected() -> bool {
-    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
-        return false;
-    };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if p.join("wireless").exists() || name_str.starts_with("wl") {
-            if let Ok(state) = std::fs::read_to_string(p.join("operstate")) {
-                if state.trim().eq_ignore_ascii_case("up") {
-                    return true;
+/// Live TopBar network state read without blocking subprocesses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct NetworkBarStatus {
+    pub wifi_connected: bool,
+    pub ethernet_connected: bool,
+    pub wifi_signal_pct: u8,
+}
+
+/// Parses `/proc/net/wireless` contents into `[0..=100]` link signal percentage for the strongest active link.
+pub fn parse_proc_net_wireless(content: &str) -> u8 {
+    let mut best = 0u8;
+    for line in content.lines().skip(2) {
+        let Some((_iface, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let mut cols = rest.split_whitespace();
+        let _status = cols.next();
+        if let Some(link_raw) = cols.next() {
+            let clean = link_raw.trim_end_matches('.');
+            if let Ok(val) = clean.parse::<f32>() {
+                // Linux wireless extensions typically report 0..70 link quality; 0..100 values are clamped.
+                let pct = if val <= 70.0 {
+                    ((val / 70.0) * 100.0).round()
+                } else {
+                    val.round()
+                }
+                .clamp(0.0, 100.0) as u8;
+                best = best.max(pct);
+            }
+        }
+    }
+    best
+}
+
+/// Reads active Wi-Fi vs physical wired Ethernet link state from `/sys/class/net` and `/proc/net/wireless`.
+pub fn read_network_bar_status() -> NetworkBarStatus {
+    let mut status = NetworkBarStatus::default();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/net") {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if name_str == "lo" {
+                continue;
+            }
+            let Ok(oper) = std::fs::read_to_string(p.join("operstate")) else {
+                continue;
+            };
+            if !oper.trim().eq_ignore_ascii_case("up") {
+                continue;
+            }
+            if p.join("wireless").exists() || name_str.starts_with("wl") {
+                status.wifi_connected = true;
+            } else if p.join("device").exists() {
+                let is_ether = name_str.starts_with("en")
+                    || name_str.starts_with("eth")
+                    || std::fs::read_to_string(p.join("type")).is_ok_and(|t| t.trim() == "1");
+                if is_ether {
+                    status.ethernet_connected = true;
                 }
             }
         }
     }
-    false
+    if status.wifi_connected {
+        if let Ok(proc_wireless) = std::fs::read_to_string("/proc/net/wireless") {
+            status.wifi_signal_pct = parse_proc_net_wireless(&proc_wireless);
+        }
+    }
+    status
+}
+
+/// Checks `/sys/class/net` synchronously for an active (`operstate == "up"`) wireless interface.
+pub fn is_wifi_connected() -> bool {
+    read_network_bar_status().wifi_connected
 }
 
 /// Returns the current local `(year, month, day, hour, minute, second)` via `localtime_r`.

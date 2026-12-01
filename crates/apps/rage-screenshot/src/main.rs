@@ -267,6 +267,7 @@ impl RageApp for ScreenshotApp {
                 self.status = format!("Capturing in {rem}s…");
             }
         }
+        let accent = self.theme.palette().accent;
         let top = ctx.titlebar_height + 12.0;
         let w = (ctx.width - 28.0).max(240.0);
         let folder_w = 116.0_f32;
@@ -312,7 +313,7 @@ impl RageApp for ScreenshotApp {
                 size: 12.0,
                 secondary: true,
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(14.0, ctx.height - 44.0, capture_w, 34.0),
                 id: "capture".into(),
                 label: if self.active_rx.is_some() {
@@ -324,13 +325,19 @@ impl RageApp for ScreenshotApp {
                         _ => "Take Screenshot".into(),
                     }
                 },
-                primary: true,
+                tint: Some(accent),
+                icon: None,
+                destructive: false,
+                loading: self.active_rx.is_some(),
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(14.0 + capture_w + 10.0, ctx.height - 44.0, folder_w, 34.0),
                 id: "open_folder".into(),
                 label: "Open Folder".into(),
-                primary: false,
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
             },
         ]
     }

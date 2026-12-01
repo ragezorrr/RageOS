@@ -1,8 +1,8 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
   <style>.ColorScheme-Text { color: #363636; }</style>
   <g class="ColorScheme-Text">
-    <rect x="1.6" y="1.9" width="12.8" height="5.3" rx="2.65" fill="none" stroke="currentColor" stroke-width="1.4"/>
-    <circle cx="4.3" cy="4.55" r="1.45" fill="none" stroke="currentColor" stroke-width="1.4"/>
-    <path fill="currentColor" fill-rule="evenodd" d="M3.8 8.8 H12.2 A2.8 2.8 0 0 1 15.0 11.6 A2.8 2.8 0 0 1 12.2 14.4 H3.8 A2.8 2.8 0 0 1 1.0 11.6 A2.8 2.8 0 0 1 3.8 8.8 Z M11.8 10.05 A1.55 1.55 0 1 0 11.8 13.15 A1.55 1.55 0 1 0 11.8 10.05 Z"/>
+    <rect x="1.5" y="1.6" width="13.0" height="5.4" rx="2.7" fill="none" stroke="currentColor" stroke-width="1.3"/>
+    <circle cx="4.2" cy="4.3" r="1.65" fill="currentColor"/>
+    <path fill="currentColor" fill-rule="evenodd" d="M4.2 9.0 H11.8 A2.7 2.7 0 0 1 14.5 11.7 A2.7 2.7 0 0 1 11.8 14.4 H4.2 A2.7 2.7 0 0 1 1.5 11.7 A2.7 2.7 0 0 1 4.2 9.0 Z M11.8 10.05 A1.65 1.65 0 1 0 11.8 13.35 A1.65 1.65 0 1 0 11.8 10.05 Z"/>
   </g>
 </svg>

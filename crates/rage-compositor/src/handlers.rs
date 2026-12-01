@@ -1090,6 +1090,9 @@ impl RageState {
         if let Some(dnd) = click.dnd_changed {
             self.push_theme_bool_dbus("SetDndEnabled", dnd);
         }
+        if let Some(show_pct) = click.show_battery_pct_changed {
+            self.push_theme_bool_dbus("SetShowBatteryPct", show_pct);
+        }
         if let Some(auto_hide) = click.dock_auto_hide_changed {
             self.push_theme_bool_dbus("SetDockAutoHide", auto_hide);
         }

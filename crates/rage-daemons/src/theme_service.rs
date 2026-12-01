@@ -175,6 +175,14 @@ impl ThemeService {
         self.update_and_emit(&ctxt, |g| g.prefs.show_battery = v).await
     }
 
+    async fn set_show_battery_pct(
+        &self,
+        v: bool,
+        #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.update_and_emit(&ctxt, |g| g.prefs.show_battery_pct = v).await
+    }
+
     async fn set_show_wifi(
         &self,
         v: bool,
@@ -229,6 +237,14 @@ impl ThemeService {
         #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
         self.update_and_emit(&ctxt, |g| g.prefs.night_color = v).await
+    }
+
+    async fn set_reduce_transparency(
+        &self,
+        v: bool,
+        #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.update_and_emit(&ctxt, |g| g.prefs.reduce_transparency = v).await
     }
 
     async fn set_natural_scroll(
@@ -333,6 +349,7 @@ pub fn serialize_theme_conf(theme: &RageTheme) -> String {
     rage_theme::serialize_theme_conf(theme)
 }
 
+#[cfg(test)]
 pub fn parse_theme_conf(raw: &str) -> RageTheme {
     rage_theme::parse_theme_conf(raw)
 }

@@ -341,6 +341,7 @@ struct FilesApp {
     scroll_accum: f32,
     last_view_size: (f32, f32),
     archive_job: Option<ArchiveJob>,
+    confirm_empty_trash: bool,
     status: String,
 }
 
@@ -374,10 +375,19 @@ impl FilesApp {
             scroll_accum: 0.0,
             last_view_size: (828.0, 520.0),
             archive_job: None,
+            confirm_empty_trash: false,
             status: String::new(),
         };
         app.reload();
         app
+    }
+
+    fn request_empty_trash(&mut self) {
+        if self.entries.is_empty() {
+            self.status = "Trash is already empty".into();
+        } else {
+            self.confirm_empty_trash = true;
+        }
     }
 
     fn selected_item(&self) -> Option<&FileItem> {
@@ -1007,13 +1017,19 @@ impl RageApp for FilesApp {
             },
         ];
 
+        let accent = self.theme.palette().accent;
         let mut bx = content_x + search_w + gap_tb;
         for (id, label, bw, primary) in toolbar_specs {
-            widgets.push(Widget::Button {
+            let destructive = id == "empty_trash" || id == "cancel_archive";
+            let tint = if primary && !destructive { Some(accent) } else { None };
+            widgets.push(Widget::GlassButton {
                 rect: Rect::new(bx, top, bw, 30.0),
                 id: id.into(),
                 label: label.into(),
-                primary,
+                tint,
+                icon: None,
+                destructive,
+                loading: false,
             });
             bx += bw + gap_tb;
         }
@@ -1131,6 +1147,19 @@ impl RageApp for FilesApp {
                 rect: Rect::new(x, y, menu_w, 0.0),
                 id: "ctx_menu".into(),
                 items,
+            });
+        }
+        if self.confirm_empty_trash {
+            let dw = 316.0_f32.min((ctx.width - 32.0).max(240.0));
+            let dh = 148.0;
+            widgets.push(Widget::ConfirmDialog {
+                rect: Rect::new((ctx.width - dw) * 0.5, (ctx.height - dh) * 0.5, dw, dh),
+                id: "confirm_empty_trash".into(),
+                title: "Empty Trash?".into(),
+                message: format!("Permanently delete {} item(s)?", self.entries.len()),
+                confirm_label: "Empty Trash".into(),
+                cancel_label: "Cancel".into(),
+                destructive: true,
             });
         }
         widgets
@@ -1437,6 +1466,7 @@ impl RageApp for FilesApp {
                     self.in_trash = place == ViewPlace::Trash;
                     self.renaming = None;
                     self.context_menu = None;
+                    self.confirm_empty_trash = false;
                     let dir = place.resolve_path();
                     if !self.in_trash {
                         self.navigate_dir(dir);
@@ -1458,12 +1488,7 @@ impl RageApp for FilesApp {
                 self.context_menu = None;
                 match label.as_str() {
                     "Restore" => self.restore_selected_trash_item(),
-                    "Empty Trash" => {
-                        if let Ok(removed) = empty_trash() {
-                            self.reload();
-                            self.status = format!("Emptied Trash ({removed} items removed)");
-                        }
-                    }
+                    "Empty Trash" => self.request_empty_trash(),
                     "Run" => {
                         if let Some(item) = self.selected_item().cloned() {
                             match launch_executable(&item.path) {
@@ -1587,9 +1612,15 @@ impl RageApp for FilesApp {
                 self.restore_selected_trash_item();
             }
             ("empty_trash", ActionValue::Trigger) if self.in_trash => {
-                if let Ok(removed) = empty_trash() {
-                    self.reload();
-                    self.status = format!("Emptied Trash ({removed} items removed)");
+                self.request_empty_trash();
+            }
+            ("confirm_empty_trash", ActionValue::Bool(confirmed)) => {
+                self.confirm_empty_trash = false;
+                if confirmed && self.in_trash {
+                    if let Ok(removed) = empty_trash() {
+                        self.reload();
+                        self.status = format!("Emptied Trash ({removed} items removed)");
+                    }
                 }
             }
             (id, ActionValue::Trigger) if id.starts_with("item_") => {

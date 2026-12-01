@@ -867,23 +867,32 @@ impl RageApp for TerminalApp {
                 items: tab_names,
                 selected: self.active_tab,
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(tab_x + tab_w + 6.0, 6.0, 28.0, 28.0),
                 id: "new_tab".into(),
                 label: "+".into(),
-                primary: false,
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(pal_x, ctx.height - 34.0, 102.0, 26.0),
                 id: "cycle_palette".into(),
                 label: TERM_PALETTES[self.palette_idx].name.into(),
-                primary: false,
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(clear_x, ctx.height - 34.0, 84.0, 26.0),
                 id: "clear".into(),
                 label: "Clear".into(),
-                primary: false,
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
             },
         ];
 

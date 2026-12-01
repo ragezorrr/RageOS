@@ -4,8 +4,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rage_theme::{Color, RageTheme};
 use rage_ui::{
-    apply_theme_snapshot, run_app, ActionValue, Canvas, FontCache, RageApp, Rect, ThemeSnapshot,
-    UiContext, UiInteraction, Widget, WidgetAction,
+    apply_theme_snapshot, run_app, ActionValue, Canvas, FontCache, IconKind, RageApp, Rect,
+    ThemeSnapshot, UiContext, UiInteraction, Widget, WidgetAction,
 };
 
 pub fn format_hms_tenths(dur: Duration) -> String {
@@ -138,13 +138,18 @@ impl RageApp for ClockApp {
 
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
         self.tick_timer();
-        let top = ctx.titlebar_height + 10.0;
+        let accent = self.theme.palette().accent;
+        let top = ctx.titlebar_height + 8.0;
         let w = (ctx.width - 28.0).max(240.0);
 
-        let mut widgets = vec![Widget::SegmentedControl {
-            rect: Rect::new(14.0, top, w, 34.0),
+        let mut widgets = vec![Widget::TabBar {
+            rect: Rect::new(14.0, top, w, 44.0),
             id: "tab".into(),
-            items: vec!["World Clock".into(), "Stopwatch".into(), "Timer".into()],
+            items: vec![
+                ("World Clock".into(), IconKind::Clock),
+                ("Stopwatch".into(), IconKind::Stopwatch),
+                ("Timer".into(), IconKind::Timer),
+            ],
             selected: self.tab,
         }];
 
@@ -152,23 +157,32 @@ impl RageApp for ClockApp {
             1 => {
                 let btn_y = ctx.height - 54.0;
                 let bw = ((w - 20.0) / 3.0).max(80.0);
-                widgets.push(Widget::Button {
+                widgets.push(Widget::GlassButton {
                     rect: Rect::new(14.0, btn_y, bw, 36.0),
                     id: "sw_toggle".into(),
                     label: if self.sw_running { "Pause" } else { "Start" }.into(),
-                    primary: true,
+                    tint: Some(accent),
+                    icon: None,
+                    destructive: false,
+                    loading: false,
                 });
-                widgets.push(Widget::Button {
+                widgets.push(Widget::GlassButton {
                     rect: Rect::new(24.0 + bw, btn_y, bw, 36.0),
                     id: "sw_lap".into(),
                     label: "Lap".into(),
-                    primary: false,
+                    tint: None,
+                    icon: None,
+                    destructive: false,
+                    loading: false,
                 });
-                widgets.push(Widget::Button {
+                widgets.push(Widget::GlassButton {
                     rect: Rect::new(34.0 + bw * 2.0, btn_y, bw, 36.0),
                     id: "sw_reset".into(),
                     label: "Reset".into(),
-                    primary: false,
+                    tint: None,
+                    icon: None,
+                    destructive: false,
+                    loading: false,
                 });
             }
             2 => {
@@ -183,26 +197,35 @@ impl RageApp for ClockApp {
                 .into_iter()
                 .enumerate()
                 {
-                    widgets.push(Widget::Button {
+                    widgets.push(Widget::GlassButton {
                         rect: Rect::new(14.0 + i as f32 * (pw + 8.0), preset_y, pw, 32.0),
                         id: id.into(),
                         label: lbl.into(),
-                        primary: false,
+                        tint: None,
+                        icon: None,
+                        destructive: false,
+                        loading: false,
                     });
                 }
                 let btn_y = ctx.height - 54.0;
                 let bw = ((w - 10.0) / 2.0).max(100.0);
-                widgets.push(Widget::Button {
+                widgets.push(Widget::GlassButton {
                     rect: Rect::new(14.0, btn_y, bw, 36.0),
                     id: "t_toggle".into(),
                     label: if self.timer_running { "Pause" } else { "Start" }.into(),
-                    primary: true,
+                    tint: Some(accent),
+                    icon: None,
+                    destructive: false,
+                    loading: false,
                 });
-                widgets.push(Widget::Button {
+                widgets.push(Widget::GlassButton {
                     rect: Rect::new(24.0 + bw, btn_y, bw, 36.0),
                     id: "t_reset".into(),
                     label: "Reset".into(),
-                    primary: false,
+                    tint: None,
+                    icon: None,
+                    destructive: false,
+                    loading: false,
                 });
             }
             _ => {}

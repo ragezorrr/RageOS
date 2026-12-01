@@ -206,6 +206,7 @@ pub fn apply_theme_snapshot(theme: &mut RageTheme, snap: &ThemeSnapshot) {
         theme.wallpaper_path = snap.wallpaper_path.clone();
     }
     theme.prefs.show_battery = snap.show_battery;
+    theme.prefs.show_battery_pct = snap.show_battery_pct;
     theme.prefs.show_wifi = snap.show_wifi;
     theme.prefs.show_search = snap.show_search;
     theme.prefs.clock_24h = snap.clock_24h;
@@ -213,6 +214,7 @@ pub fn apply_theme_snapshot(theme: &mut RageTheme, snap: &ThemeSnapshot) {
     theme.prefs.notif_banners = snap.notif_banners;
     theme.prefs.notif_lockscreen = snap.notif_lockscreen;
     theme.prefs.night_color = snap.night_color;
+    theme.prefs.reduce_transparency = snap.reduce_transparency;
     theme.prefs.natural_scroll = snap.natural_scroll;
     theme.prefs.tap_to_click = snap.tap_to_click;
     theme.prefs.pointer_speed = snap.pointer_speed.clamp(0, 100);
@@ -668,6 +670,7 @@ impl<A: RageApp + 'static> AppHost<A> {
         }
 
         if win_radius > 0.0 {
+            canvas.clip_to_window_shape(win_radius, theme.geometry.continuous_corners);
             let is_dark = matches!(theme.mode, ThemeMode::Dark);
             let outer_col = if is_dark {
                 rage_theme::Color::from_rgba8(0, 0, 0, 178)
@@ -1230,8 +1233,11 @@ fn is_text_input_id(widgets: &[Widget], target: &str) -> bool {
         match w {
             Widget::TextInput { id, .. } if id == target => return true,
             Widget::Card { children, .. }
+            | Widget::ScrollArea { children, .. }
             | Widget::Grid { children, .. }
-            | Widget::Popover { children, .. } => {
+            | Widget::Popover { children, .. }
+            | Widget::Modal { children, .. }
+            | Widget::Sheet { children, .. } => {
                 if is_text_input_id(children, target) {
                     return true;
                 }

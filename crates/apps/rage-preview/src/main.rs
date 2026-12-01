@@ -195,6 +195,7 @@ impl RageApp for PreviewApp {
             _ => "Pass an image or SVG path".into(),
         };
 
+        let accent = self.theme.palette().accent;
         vec![
             Widget::NavigationButtons {
                 rect: Rect::new(14.0, top, 56.0, 28.0),
@@ -208,29 +209,30 @@ impl RageApp for PreviewApp {
                 size: 12.5,
                 secondary: true,
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new((ctx.width - 284.0).max(170.0), top, 60.0, 28.0),
                 id: "fit".into(),
                 label: "Fit".into(),
-                primary: self.fit_mode,
+                tint: self.fit_mode.then_some(accent),
+                icon: None,
+                destructive: false,
+                loading: false,
             },
-            Widget::Button {
-                rect: Rect::new((ctx.width - 216.0).max(236.0), top, 40.0, 28.0),
-                id: "zoom_out".into(),
-                label: "-".into(),
-                primary: false,
+            Widget::Stepper {
+                rect: Rect::new((ctx.width - 216.0).max(236.0), top, 86.0, 28.0),
+                id: "zoom_step".into(),
+                value: self.zoom_pct as i32,
+                min: 25,
+                max: 400,
             },
-            Widget::Button {
-                rect: Rect::new((ctx.width - 170.0).max(280.0), top, 40.0, 28.0),
-                id: "zoom_in".into(),
-                label: "+".into(),
-                primary: false,
-            },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new((ctx.width - 122.0).max(326.0), top, 108.0, 28.0),
                 id: "rotate".into(),
                 label: "Rotate 90°".into(),
-                primary: false,
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
             },
             Widget::Label {
                 rect: Rect::new(16.0, ctx.height - 24.0, (ctx.width - 32.0).max(120.0), 18.0),
@@ -340,6 +342,14 @@ impl RageApp for PreviewApp {
             ("zoom_out", ActionValue::Trigger) => {
                 self.fit_mode = false;
                 self.zoom_pct = self.zoom_pct.saturating_sub(25).max(25);
+            }
+            ("zoom_step", ActionValue::Bool(inc)) => {
+                self.fit_mode = false;
+                if inc {
+                    self.zoom_pct = (self.zoom_pct + 25).min(400);
+                } else {
+                    self.zoom_pct = self.zoom_pct.saturating_sub(25).max(25);
+                }
             }
             ("rotate", ActionValue::Trigger) => {
                 if let Some(img) = &self.bitmap {

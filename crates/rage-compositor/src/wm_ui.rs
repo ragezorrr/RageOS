@@ -477,17 +477,38 @@ pub fn render_clipboard_buffer(
 
     canvas.draw_text_bold(fonts, "Clipboard History", 16.0, 29.0, 14.0, palette.text_primary);
 
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
+    let white = rage_theme::Color::from_rgb_hex(0xFFFFFF);
     let cr = layout.clear_btn;
     let clx = cr.x - r.x;
     let cly = cr.y - r.y;
     let clear_hov = hovered_target == Some(100);
-    canvas.fill_continuous_rect(
+    let clear_rad = cr.h * 0.5;
+    let clear_bg = if is_dark {
+        rage_theme::Color::from_rgba8(135, 135, 140, if clear_hov { 112 } else { 89 })
+    } else if clear_hov {
+        rage_theme::Color::from_rgba8(242, 242, 246, 196)
+    } else {
+        rage_theme::Color::from_rgba8(252, 252, 252, 168)
+    };
+    canvas.fill_rounded_rect(clx, cly, cr.w, cr.h, clear_rad, clear_bg);
+    canvas.stroke_rounded_rect(
         clx,
         cly,
         cr.w,
         cr.h,
-        8.0,
-        if clear_hov { palette.control_hover } else { palette.control_bg },
+        clear_rad,
+        0.75,
+        rage_theme::Color::from_rgba8(0, 0, 0, if is_dark { 51 } else { 18 }),
+    );
+    canvas.stroke_rounded_rect(
+        clx + 0.5,
+        cly + 0.5,
+        cr.w - 1.0,
+        cr.h - 1.0,
+        clear_rad - 0.5,
+        0.75,
+        white.with_alpha(if is_dark { 0.24 } else { 0.72 }),
     );
     let cw = fonts.measure_width("Clear", 12.0);
     canvas.draw_text(
@@ -496,7 +517,7 @@ pub fn render_clipboard_buffer(
         clx + (cr.w - cw) * 0.5,
         cly + 16.0,
         12.0,
-        palette.text_secondary,
+        palette.text_primary,
     );
 
     if entries.is_empty() {
@@ -602,14 +623,35 @@ pub fn render_not_responding_buffer(
         palette.text_secondary,
     );
 
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
     let wr = layout.wait_btn;
-    canvas.fill_continuous_rect(
+    let wr_rad = wr.h * 0.5;
+    let wait_hov = hovered_btn == Some(1);
+    let wait_bg = if is_dark {
+        rage_theme::Color::from_rgba8(135, 135, 140, if wait_hov { 112 } else { 89 })
+    } else if wait_hov {
+        rage_theme::Color::from_rgba8(242, 242, 246, 196)
+    } else {
+        rage_theme::Color::from_rgba8(252, 252, 252, 168)
+    };
+    canvas.fill_rounded_rect(wr.x - r.x, wr.y - r.y, wr.w, wr.h, wr_rad, wait_bg);
+    canvas.stroke_rounded_rect(
         wr.x - r.x,
         wr.y - r.y,
         wr.w,
         wr.h,
-        10.0,
-        if hovered_btn == Some(1) { palette.control_hover } else { palette.control_bg },
+        wr_rad,
+        0.75,
+        rage_theme::Color::from_rgba8(0, 0, 0, if is_dark { 51 } else { 18 }),
+    );
+    canvas.stroke_rounded_rect(
+        wr.x - r.x + 0.5,
+        wr.y - r.y + 0.5,
+        wr.w - 1.0,
+        wr.h - 1.0,
+        wr_rad - 0.5,
+        0.75,
+        white.with_alpha(if is_dark { 0.24 } else { 0.72 }),
     );
     let wlbl = fonts.measure_width_bold("Wait", 13.0);
     canvas.draw_text_bold(
@@ -622,12 +664,22 @@ pub fn render_not_responding_buffer(
     );
 
     let fr = layout.force_quit_btn;
+    let fr_rad = fr.h * 0.5;
     let red = if hovered_btn == Some(2) {
-        palette.destructive.with_alpha(0.88)
+        palette.destructive.with_alpha(0.90)
     } else {
         palette.destructive
     };
-    canvas.fill_continuous_rect(fr.x - r.x, fr.y - r.y, fr.w, fr.h, 10.0, red);
+    canvas.fill_rounded_rect(fr.x - r.x, fr.y - r.y, fr.w, fr.h, fr_rad, red);
+    canvas.stroke_rounded_rect(
+        fr.x - r.x + 0.5,
+        fr.y - r.y + 0.5,
+        fr.w - 1.0,
+        fr.h - 1.0,
+        fr_rad - 0.5,
+        0.75,
+        white.with_alpha(0.32),
+    );
     let flbl = fonts.measure_width_bold("Force Quit", 13.0);
     canvas.draw_text_bold(
         fonts,

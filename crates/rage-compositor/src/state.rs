@@ -374,6 +374,7 @@ impl RageState {
             let prev_scale = self.theme.prefs.display_scale_pct;
             self.theme.prefs = DesktopPrefs {
                 show_battery: snap.show_battery,
+                show_battery_pct: snap.show_battery_pct,
                 show_wifi: snap.show_wifi,
                 show_search: snap.show_search,
                 clock_24h: snap.clock_24h,
@@ -381,6 +382,7 @@ impl RageState {
                 notif_banners: snap.notif_banners,
                 notif_lockscreen: snap.notif_lockscreen,
                 night_color: snap.night_color,
+                reduce_transparency: snap.reduce_transparency,
                 natural_scroll: snap.natural_scroll,
                 tap_to_click: snap.tap_to_click,
                 pointer_speed: snap.pointer_speed,

@@ -335,44 +335,52 @@ impl RageApp for EditorApp {
         let next_x = find_x + find_w + 6.0;
         let show_undo = find_x > 316.0;
 
+        let accent = self.theme.palette().accent;
         let mut widgets = vec![
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(14.0, top, 62.0, 28.0),
                 id: "new".into(),
                 label: "New".into(),
-                primary: false,
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(82.0, top, 66.0, 28.0),
                 id: "save".into(),
                 label: "Save".into(),
-                primary: true,
+                tint: Some(accent),
+                icon: None,
+                destructive: false,
+                loading: false,
             },
-            Widget::Button {
-                rect: Rect::new(154.0, top, 32.0, 28.0),
-                id: "zoom_out".into(),
-                label: "-".into(),
-                primary: false,
-            },
-            Widget::Button {
-                rect: Rect::new(190.0, top, 32.0, 28.0),
-                id: "zoom_in".into(),
-                label: "+".into(),
-                primary: false,
+            Widget::Stepper {
+                rect: Rect::new(154.0, top, 68.0, 28.0),
+                id: "zoom_step".into(),
+                value: (self.font_size * 2.0).round() as i32,
+                min: 20,
+                max: 44,
             },
         ];
         if show_undo {
-            widgets.push(Widget::Button {
+            widgets.push(Widget::GlassButton {
                 rect: Rect::new(228.0, top, 42.0, 28.0),
                 id: "undo".into(),
                 label: "Undo".into(),
-                primary: false,
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
             });
-            widgets.push(Widget::Button {
+            widgets.push(Widget::GlassButton {
                 rect: Rect::new(274.0, top, 42.0, 28.0),
                 id: "redo".into(),
                 label: "Redo".into(),
-                primary: false,
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
             });
         }
         widgets.extend([
@@ -382,11 +390,14 @@ impl RageApp for EditorApp {
                 text: self.find_query.clone(),
                 placeholder: "Find (Ctrl+F)...".into(),
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(next_x, top, next_w, 28.0),
                 id: "find_next".into(),
                 label: "Next".into(),
-                primary: false,
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
             },
             Widget::Label {
                 rect: Rect::new(16.0, ctx.height - 24.0, (w - 196.0).max(80.0), 18.0),
@@ -696,6 +707,10 @@ impl RageApp for EditorApp {
             }
             ("zoom_in", ActionValue::Trigger) => self.font_size = (self.font_size + 1.5).min(22.0),
             ("zoom_out", ActionValue::Trigger) => self.font_size = (self.font_size - 1.5).max(10.0),
+            ("zoom_step", ActionValue::Bool(inc)) => {
+                let delta = if inc { 1.5 } else { -1.5 };
+                self.font_size = (self.font_size + delta).clamp(10.0, 22.0);
+            }
             _ => {}
         }
     }

@@ -18,6 +18,8 @@ pub enum IconKind {
     Screenshot,
     Player,
     Clock,
+    Stopwatch,
+    Timer,
     Disks,
     Store,
     Trash,
@@ -27,6 +29,10 @@ pub enum IconKind {
     Download,
     FileDoc,
     Wifi,
+    WifiGood,
+    WifiWeak,
+    WifiOffline,
+    Ethernet,
     Network,
     Bluetooth,
     Volume,
@@ -65,6 +71,19 @@ pub enum IconKind {
 }
 
 impl IconKind {
+    pub fn wifi_for_signal(enabled: bool, connected: bool, signal_pct: u8) -> Self {
+        if !enabled {
+            return Self::WifiOffline;
+        }
+        if !connected || signal_pct >= 66 {
+            Self::Wifi
+        } else if signal_pct >= 33 {
+            Self::WifiGood
+        } else {
+            Self::WifiWeak
+        }
+    }
+
     pub fn volume_for_level(level: f32) -> Self {
         if level <= 0.01 {
             Self::VolumeMuted
@@ -131,6 +150,8 @@ impl IconKind {
             Self::Screenshot => &["rage-screenshot", "accessories-screenshot"],
             Self::Player => &["rage-player", "multimedia-video-player"],
             Self::Clock => &["rage-clock", "preferences-system-time"],
+            Self::Stopwatch => &["stopwatch-symbolic", "preferences-system-time"],
+            Self::Timer => &["alarm-symbolic", "preferences-system-time"],
             Self::Disks => &["rage-disks", "gnome-disks"],
             Self::Store => &["rage-store", "system-software-install"],
             Self::Trash => &["user-trash", "rage-trash"],
@@ -139,6 +160,10 @@ impl IconKind {
             Self::Download => &["folder-download"],
             Self::FileDoc => &["text-x-generic", "application-octet-stream"],
             Self::Wifi => &["network-wireless-signal-excellent-symbolic", "network-wireless-symbolic"],
+            Self::WifiGood => &["network-wireless-signal-good-symbolic", "network-wireless-signal-excellent-symbolic"],
+            Self::WifiWeak => &["network-wireless-signal-weak-symbolic", "network-wireless-signal-excellent-symbolic"],
+            Self::WifiOffline => &["network-wireless-offline-symbolic", "network-wireless-signal-excellent-symbolic"],
+            Self::Ethernet => &["network-ethernet-symbolic", "network-wired-symbolic"],
             Self::Network => &["network-wired-symbolic"],
             Self::Bluetooth => &["bluetooth-active-symbolic", "bluetooth-symbolic"],
             Self::Volume => &["audio-volume-high-symbolic"],
@@ -201,7 +226,9 @@ impl IconKind {
             | Self::Preview
             | Self::Screenshot
             | Self::Disks
-            | Self::Store => &[],
+            | Self::Store
+            | Self::Stopwatch
+            | Self::Timer => &[],
             _ => self.xdg_names(),
         }
     }
@@ -560,6 +587,18 @@ pub fn draw_glyph_icon(
             canvas.draw_line(cx, cy, cx, cy - r * 0.42, 1.4, color);
             canvas.draw_line(cx, cy, cx + r * 0.32, cy + r * 0.12, 1.4, color);
         }
+        IconKind::Stopwatch => {
+            canvas.draw_line(cx - r * 0.24, cy - r * 0.72, cx + r * 0.24, cy - r * 0.72, 1.4, color);
+            canvas.draw_line(cx, cy - r * 0.72, cx, cy - r * 0.54, 1.4, color);
+            canvas.stroke_circle(cx, cy + r * 0.10, r * 0.64, 1.45, color);
+            canvas.draw_line(cx, cy + r * 0.10, cx + r * 0.28, cy - r * 0.20, 1.4, color);
+        }
+        IconKind::Timer => {
+            canvas.draw_line(cx - r * 0.54, cy - r * 0.70, cx + r * 0.54, cy - r * 0.70, 1.45, color);
+            canvas.draw_line(cx - r * 0.54, cy + r * 0.70, cx + r * 0.54, cy + r * 0.70, 1.45, color);
+            canvas.draw_line(cx - r * 0.44, cy - r * 0.68, cx + r * 0.44, cy + r * 0.68, 1.35, color);
+            canvas.draw_line(cx + r * 0.44, cy - r * 0.68, cx - r * 0.44, cy + r * 0.68, 1.35, color);
+        }
         IconKind::Calculator => {
             canvas.stroke_rounded_rect(cx - r * 0.66, cy - r * 0.78, r * 1.32, r * 1.56, 1.8, 1.4, color);
             canvas.draw_line(cx - r * 0.36, cy - r * 0.38, cx + r * 0.36, cy - r * 0.38, 1.3, color);
@@ -568,12 +607,22 @@ pub fn draw_glyph_icon(
             canvas.stroke_rounded_rect(cx - r * 0.78, cy - r * 0.62, r * 1.56, r * 1.24, 2.0, 1.4, color);
             canvas.stroke_circle(cx, cy, r * 0.32, 1.3, color);
         }
-        IconKind::Wifi => {
+        IconKind::Wifi | IconKind::WifiGood | IconKind::WifiWeak | IconKind::WifiOffline => {
             canvas.fill_circle(cx, cy + r * 0.55, 1.5, color);
             canvas.draw_line(cx - r * 0.5, cy + r * 0.1, cx, cy - r * 0.15, 1.5, color);
             canvas.draw_line(cx, cy - r * 0.15, cx + r * 0.5, cy + r * 0.1, 1.5, color);
             canvas.draw_line(cx - r * 0.85, cy - r * 0.25, cx, cy - r * 0.65, 1.5, color);
             canvas.draw_line(cx, cy - r * 0.65, cx + r * 0.85, cy - r * 0.25, 1.5, color);
+            if matches!(kind, IconKind::WifiOffline) {
+                canvas.draw_line(cx - r * 0.65, cy - r * 0.65, cx + r * 0.65, cy + r * 0.65, 1.4, color);
+            }
+        }
+        IconKind::Ethernet => {
+            canvas.draw_line(cx - r * 0.42, cy - r * 0.48, cx - r * 0.82, cy, 1.5, color);
+            canvas.draw_line(cx - r * 0.82, cy, cx - r * 0.42, cy + r * 0.48, 1.5, color);
+            canvas.draw_line(cx + r * 0.42, cy - r * 0.48, cx + r * 0.82, cy, 1.5, color);
+            canvas.draw_line(cx + r * 0.82, cy, cx + r * 0.42, cy + r * 0.48, 1.5, color);
+            canvas.draw_line(cx - r * 0.35, cy, cx + r * 0.35, cy, 1.4, color);
         }
         IconKind::Bluetooth => {
             canvas.draw_line(cx, cy - r * 0.75, cx, cy + r * 0.75, 1.5, color);

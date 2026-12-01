@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <style>.ColorScheme-Text { color: #363636; }</style>
+  <g class="ColorScheme-Text" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
+    <path d="M1.94 6.55 A8.15 8.15 0 0 1 14.06 6.55" opacity="0.28"/>
+    <path d="M4.54 8.89 A4.65 4.65 0 0 1 11.46 8.89"/>
+    <circle cx="8.0" cy="12.0" r="1.5" fill="currentColor" stroke="none"/>
+  </g>
+</svg>

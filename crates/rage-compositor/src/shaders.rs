@@ -89,6 +89,12 @@ uniform float u_radius;
 uniform float u_border_width;
 
 float superellipse_box_sdf(vec2 p, vec2 half_size, float r) {
+    float min_half = min(half_size.x, half_size.y);
+    if (r >= min_half - 0.5) {
+        float cr = clamp(r, 0.0, min_half);
+        vec2 edge = abs(p) - half_size + vec2(cr);
+        return length(max(edge, 0.0)) + min(max(edge.x, edge.y), 0.0) - cr;
+    }
     vec2 rx = clamp(vec2(r * 1.5), vec2(0.0), half_size);
     vec2 edge = abs(p) - half_size;
     vec2 d = edge + rx;
@@ -174,8 +180,15 @@ uniform vec4 u_border_color;
 uniform float u_radius;
 uniform float u_border_width;
 uniform vec4 u_glass_params; // (bevel_px, displacement_px, saturation, rim_strength)
+uniform vec4 u_lens_params;  // (dome_zoom, bend_scale, dispersion_scale, rim_lift)
 
 float superellipse_box_sdf(vec2 p, vec2 half_size, float r) {
+    float min_half = min(half_size.x, half_size.y);
+    if (r >= min_half - 0.5) {
+        float cr = clamp(r, 0.0, min_half);
+        vec2 edge = abs(p) - half_size + vec2(cr);
+        return length(max(edge, 0.0)) + min(max(edge.x, edge.y), 0.0) - cr;
+    }
     vec2 rx = clamp(vec2(r * 1.5), vec2(0.0), half_size);
     vec2 edge = abs(p) - half_size;
     vec2 d = edge + rx;
@@ -187,13 +200,6 @@ float superellipse_box_sdf(vec2 p, vec2 half_size, float r) {
     float l = pow(max(dot(q2, q), 1e-6), 1.0 / 3.0);
     float grad = max(length(q2 / rx), 1e-5);
     return (l - 1.0) * l * l / grad;
-}
-
-float glass_height(float sd, float band, float depth_px) {
-    float t = clamp(-sd / max(band, 1.0), 0.0, 1.0);
-    float u = 1.0 - t;
-    float u25 = u * u * sqrt(max(u, 0.0));
-    return pow(max(1.0 - u25, 0.0), 0.4) * depth_px;
 }
 
 vec2 sdf_normal(vec2 p, vec2 half_size, float r) {
@@ -231,67 +237,71 @@ void main() {
     float bevel = u_glass_params.x;
     float disp_px = u_glass_params.y;
     float sat = u_glass_params.z;
-    float rim_strength = u_glass_params.w;
+    float rim_strength = clamp(u_glass_params.w + u_lens_params.w * 0.22, 0.0, 1.35);
+    float dome_zoom = max(u_lens_params.x, 0.5);
+    float bend_scale = u_lens_params.y;
+    float disp_scale = max(u_lens_params.z, 0.0);
 
     vec3 blurred;
     vec2 nrm = vec2(0.0, -1.0);
-    vec3 n3 = vec3(0.0, 0.0, 1.0);
     float band = clamp(bevel > 0.5 ? bevel : u_radius, 1.0, min(half_size.x, half_size.y));
-    if (bevel > 0.5 && dist < 1.0) {
+    if ((bevel > 0.5 || abs(dome_zoom - 1.0) > 0.002) && dist < 1.0) {
         nrm = sdf_normal(rel, half_size, u_radius);
-        vec2 lens_p = dist > 0.0 ? (rel - nrm * (dist + 0.5)) : rel;
-        float sd_in = min(dist, 0.0);
-        float slope = glass_height(superellipse_box_sdf(lens_p + nrm, half_size, u_radius), band, 16.0)
-                    - glass_height(sd_in, band, 16.0);
-        float limit = 16.0 / max(band * 0.7, 1.0);
-        n3 = normalize(vec3(-nrm * clamp(slope, -limit, limit), 1.0));
-        vec3 ray = refract(vec3(0.0, 0.0, -1.0), n3, 1.0 / 1.7);
-        vec2 bend = length(ray) > 0.0001 ? (ray.xy / max(-ray.z, 0.45)) * disp_px : vec2(0.0);
-        float reach = min(half_size.x, half_size.y) * 0.70;
-        if (length(bend) > reach) {
-            bend = normalize(bend) * reach;
+        vec2 duv = vec2(0.0);
+        float pull = 0.0;
+        if (bevel > 0.5) {
+            // Circular-arc optical bevel profile: smooth curvature concentrated along outer lip
+            float x_bev = clamp(depth / max(band, 1.0), 0.0, 1.0);
+            pull = disp_px * bend_scale * (1.0 - sqrt(max(0.0, (2.0 - x_bev) * x_bev)));
+            float reach = min(half_size.x, half_size.y) * 0.65;
+            pull = min(pull, reach);
+            duv = -nrm * (pull / out_size);
         }
-        vec2 duv = bend / out_size;
-        float lip = clamp(1.0 + dist / band, 0.0, 1.0);
-        vec2 rgss_step = vec2(mix(0.75, 2.0, lip)) / out_size;
-        vec2 base_uv = clamp(v_coords + duv, vec2(0.002), vec2(0.998));
-        vec2 chr = duv * 0.04;
-        vec3 mid = sample_rgss(base_uv, rgss_step);
-        float r_ch = sample_rgss(base_uv + chr, rgss_step).r;
-        float b_ch = sample_rgss(base_uv - chr, rgss_step).b;
-        blurred = vec3(r_ch, mid.g, b_ch);
+        float dome_t = smoothstep(0.0, max(band * 0.45, 5.0), depth);
+        vec2 zoom_duv = rel * ((1.0 / dome_zoom) - 1.0) * dome_t / out_size;
+        vec2 base_uv = clamp(v_coords + duv + zoom_duv, vec2(0.002), vec2(0.998));
+        vec2 spread = (duv + zoom_duv * 0.20) * (0.045 * disp_scale);
+        float spread_px = length(spread * out_size);
+        if (spread_px < 0.25) {
+            vec2 step_uv = vec2(0.45) / out_size;
+            blurred = sample_rgss(base_uv, step_uv);
+        } else {
+            // 7-tap spectral dispersion sampling along refracted ray
+            vec2 soft_step = vec2(clamp(spread_px * 0.35, 0.55, 1.75)) / out_size;
+            vec3 a = sample_rgss(base_uv + spread, soft_step);
+            vec3 b = sample_rgss(base_uv + spread * 0.6667, soft_step);
+            vec3 c = sample_rgss(base_uv + spread * 0.3333, soft_step);
+            vec3 d = sample_rgss(base_uv, soft_step);
+            vec3 e = sample_rgss(base_uv - spread * 0.3333, soft_step);
+            vec3 f = sample_rgss(base_uv - spread * 0.6667, soft_step);
+            vec3 g = sample_rgss(base_uv - spread, soft_step);
+            blurred = vec3(
+                (a.r + b.r * 0.6667 + c.r * 0.3333) * 0.5,
+                (b.g * 0.3333 + c.g * 0.6667 + d.g + e.g * 0.6667 + f.g * 0.3333) / 3.0,
+                (e.b * 0.3333 + f.b * 0.6667 + g.b) * 0.5
+            );
+        }
     } else {
         blurred = texture2D(tex, clamp(v_coords, vec2(0.002), vec2(0.998))).rgb;
     }
 
+    float opt_gain = 1.0 + 0.055 * clamp(u_lens_params.w, 0.0, 1.5);
+    blurred = min(blurred * opt_gain, vec3(1.0));
     float luma = dot(blurred, vec3(0.2126, 0.7152, 0.0722));
-    blurred = max(mix(vec3(luma), blurred, sat), vec3(0.0));
+    blurred = clamp(mix(vec3(luma), blurred, sat), vec3(0.0), vec3(1.0));
 
     vec3 frosted = mix(blurred, u_bg_color.rgb, u_bg_color.a);
 
     if (rim_strength > 0.01 && dist < 1.0) {
-        float ao = 1.0 - smoothstep(0.0, 4.0, depth);
-        frosted *= 1.0 - ao * 0.04 * rim_strength;
-
-        vec3 light_dir = normalize(vec3(-0.55, -0.835, 0.38));
-        vec3 refl = reflect(-light_dir, n3);
-        float spec = pow(max(refl.z, 0.0), 42.0) * 0.06 * rim_strength;
-        float sheen = pow(max(dot(n3, light_dir), 0.0), 1.65) * 0.025 * rim_strength;
-        vec3 lit_s = vec3(spec + sheen);
-        frosted = frosted + lit_s - frosted * lit_s;
-
-        // Crisp optical top/bottom rim hairline + subtle dark edge shade (no fuzzy white halo)
-        float lit = abs(nrm.y) * mix(1.0, 0.35, 0.5 + 0.5 * nrm.y);
-        float lit_w = 0.85;
-        float shade_w = 0.60;
-        float hairline = clamp(min(depth + 0.5, shade_w + lit_w) - max(depth - 0.5, shade_w), 0.0, 1.0);
-        float glow = exp(-max(depth - shade_w - lit_w, 0.0) / 1.7) * clamp(depth + 0.5 - shade_w, 0.0, 1.0);
-        float headroom = 1.0 - smoothstep(0.88, 1.0, dot(frosted, vec3(0.2126, 0.7152, 0.0722)));
-        frosted += rim_strength * lit * headroom * 0.075 * glow;
-        frosted = 1.0 - (1.0 - frosted) * (1.0 - rim_strength * lit * 0.43 * hairline);
-        float shade = (0.3 + 0.7 * nrm.x * nrm.x) * (1.0 - smoothstep(shade_w - 0.4, shade_w + 0.4, depth));
-        frosted = mix(frosted, frosted * (1.0 - 0.10 * rim_strength) - 0.04 * rim_strength, shade);
-        frosted = clamp(frosted, 0.0, 1.0);
+        // Dual-direction optical rim: upper-left key + 60% lower-right fill echo (hairline + soft crystal glow)
+        float key = clamp(dot(nrm, vec2(-0.7071, -0.7071)), 0.0, 1.0);
+        float fill = clamp(dot(nrm, vec2(0.7071, 0.7071)), 0.0, 1.0);
+        float dir = 0.30 + 0.70 * max(key, 0.60 * fill);
+        float line = clamp(1.0 + dist / 1.55, 0.0, 1.0);
+        float glow = clamp(1.0 + dist / max(band * 0.90, 8.0), 0.0, 1.0);
+        float headroom = 1.0 - smoothstep(0.92, 1.0, dot(frosted, vec3(0.2126, 0.7152, 0.0722)));
+        float lit = clamp(rim_strength * 0.36 * dir * headroom * max(line * line, 0.42 * glow * glow), 0.0, 0.85);
+        frosted = frosted * (1.0 - lit) + vec3(lit);
     }
 
     vec3 final_rgb = u_border_width > 0.05 && u_border_color.a > 0.01
@@ -315,6 +325,12 @@ uniform float u_opacity;
 uniform float u_contact;
 
 float superellipse_box_sdf(vec2 p, vec2 half_size, float r) {
+    float min_half = min(half_size.x, half_size.y);
+    if (r >= min_half - 0.5) {
+        float cr = clamp(r, 0.0, min_half);
+        vec2 edge = abs(p) - half_size + vec2(cr);
+        return length(max(edge, 0.0)) + min(max(edge.x, edge.y), 0.0) - cr;
+    }
     vec2 rx = clamp(vec2(r * 1.5), vec2(0.0), half_size);
     vec2 edge = abs(p) - half_size;
     vec2 d = edge + rx;
@@ -422,6 +438,7 @@ impl ShellShaders {
                 UniformName::new("u_radius", UniformType::_1f),
                 UniformName::new("u_border_width", UniformType::_1f),
                 UniformName::new("u_glass_params", UniformType::_4f),
+                UniformName::new("u_lens_params", UniformType::_4f),
             ],
         )?;
         let night_color = renderer.compile_custom_pixel_shader(
@@ -571,7 +588,7 @@ impl BlurPipeline {
                 Some(&shaders.kawase_blur),
                 &[
                     Uniform::new("u_texel_size", half_texel),
-                    Uniform::new("u_offset", 0.42_f32),
+                    Uniform::new("u_offset", 0.22_f32),
                 ],
             );
             let _ = frame.finish();
@@ -744,6 +761,7 @@ pub struct BlurredGlassElement {
     pub radius: f32,
     pub border_width: f32,
     pub glass_params: [f32; 4],
+    pub lens_params: [f32; 4],
 }
 
 impl Element for BlurredGlassElement {
@@ -825,6 +843,7 @@ impl RenderElement<GlesRenderer> for BlurredGlassElement {
                 Uniform::new("u_radius", self.radius),
                 Uniform::new("u_border_width", self.border_width),
                 Uniform::new("u_glass_params", self.glass_params),
+                Uniform::new("u_lens_params", self.lens_params),
             ],
         )
     }

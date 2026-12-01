@@ -231,6 +231,7 @@ struct SettingsApp {
     auto_theme: bool,
     reduce_transparency: bool,
     show_batt_bar: bool,
+    show_batt_pct: bool,
     show_wifi_bar: bool,
     show_search_bar: bool,
     clock_24h: bool,
@@ -398,6 +399,7 @@ impl Default for SettingsApp {
             auto_theme: false,
             reduce_transparency: false,
             show_batt_bar: true,
+            show_batt_pct: false,
             show_wifi_bar: true,
             show_search_bar: true,
             clock_24h: true,
@@ -1054,6 +1056,7 @@ impl SettingsApp {
                 });
             }
             SubPage::SoftwareUpdate => {
+                let accent = self.theme.palette().accent;
                 let mut hdr_children = vec![
                     Widget::Label {
                         rect: Rect::new(x + 16.0, card_y + 16.0, w - 210.0, 22.0),
@@ -1068,19 +1071,29 @@ impl SettingsApp {
                         secondary: true,
                     },
                 ];
-                if !self.update_installing {
-                    hdr_children.push(Widget::Button {
+                if self.update_installing {
+                    hdr_children.push(Widget::Spinner {
+                        rect: Rect::new(x + w - 42.0, card_y + 27.0, 24.0, 24.0),
+                    });
+                } else {
+                    hdr_children.push(Widget::GlassButton {
                         rect: Rect::new(x + w - 116.0, card_y + 20.0, 100.0, 30.0),
                         id: "upd_check".into(),
                         label: "Check Now".into(),
-                        primary: self.pending_updates.is_empty(),
+                        tint: self.pending_updates.is_empty().then_some(accent),
+                        icon: None,
+                        destructive: false,
+                        loading: self.updates_checking,
                     });
                     if !self.pending_updates.is_empty() {
-                        hdr_children.push(Widget::Button {
+                        hdr_children.push(Widget::GlassButton {
                             rect: Rect::new(x + w - 224.0, card_y + 20.0, 100.0, 30.0),
                             id: "upd_install".into(),
                             label: "Update All".into(),
-                            primary: true,
+                            tint: Some(accent),
+                            icon: None,
+                            destructive: false,
+                            loading: false,
                         });
                     }
                 }
@@ -1106,11 +1119,14 @@ impl SettingsApp {
                                 size: 11.5,
                                 secondary: true,
                             },
-                            Widget::Button {
+                            Widget::GlassButton {
                                 rect: Rect::new(x + w - 126.0, next_y + 16.0, 110.0, 30.0),
                                 id: "upd_reboot".into(),
                                 label: "Restart Now".into(),
-                                primary: true,
+                                tint: Some(accent),
+                                icon: None,
+                                destructive: false,
+                                loading: false,
                             },
                         ],
                     });
@@ -1248,10 +1264,17 @@ impl SettingsApp {
                     rect: Rect::new(x, card_y, w, 144.0),
                     children: vec![
                         Widget::Label {
-                            rect: Rect::new(x + 16.0, card_y + 16.0, w - 32.0, 20.0),
+                            rect: Rect::new(x + 16.0, card_y + 16.0, w - 112.0, 20.0),
                             text: format!("Interface Font Size ({pt} pt)"),
                             size: 13.5,
                             secondary: false,
+                        },
+                        Widget::Stepper {
+                            rect: Rect::new(x + w - 84.0, card_y + 12.0, 68.0, 26.0),
+                            id: "font_size_step".into(),
+                            value: pt as i32,
+                            min: 11,
+                            max: 16,
                         },
                         Widget::Slider {
                             rect: Rect::new(x + 16.0, card_y + 44.0, w - 32.0, 24.0),
@@ -1302,11 +1325,12 @@ impl SettingsApp {
                             size: 13.5,
                             secondary: false,
                         },
-                        Widget::SegmentedControl {
-                            rect: Rect::new(x + 16.0, card_y + 48.0, w - 32.0, 32.0),
+                        Widget::RadioGroup {
+                            rect: Rect::new(x + 16.0, card_y + 46.0, w - 32.0, 30.0),
                             id: "cursor_size".into(),
-                            items: vec!["24 px".into(), "32 px".into(), "48 px".into()],
+                            options: vec!["24 px".into(), "32 px".into(), "48 px".into()],
                             selected: self.cursor_size_idx,
+                            horizontal: true,
                         },
                     ],
                 });
@@ -1356,11 +1380,14 @@ impl SettingsApp {
                             size: 12.5,
                             secondary: true,
                         },
-                        Widget::Button {
+                        Widget::GlassButton {
                             rect: Rect::new(x + w - 96.0, card_y + 52.0, 80.0, 28.0),
                             id: "wifi_scan".into(),
                             label: "Refresh".into(),
-                            primary: false,
+                            tint: None,
+                            icon: None,
+                            destructive: false,
+                            loading: false,
                         },
                     ],
                 });
@@ -1409,11 +1436,14 @@ impl SettingsApp {
                             size: 13.0,
                             secondary: false,
                         });
-                        rows.push(Widget::Button {
+                        rows.push(Widget::GlassButton {
                             rect: Rect::new(x + w - 106.0, ry, 90.0, 28.0),
                             id: format!("wifi_conn_{idx}"),
                             label: if *active { "Connected".into() } else { "Connect".into() },
-                            primary: *active,
+                            tint: active.then_some(self.theme.palette().accent),
+                            icon: None,
+                            destructive: false,
+                            loading: false,
                         });
                     }
                     let h2 = 52.0 + self.wifi_networks.len() as f32 * 40.0;
@@ -1461,11 +1491,14 @@ impl SettingsApp {
                         size: 13.0,
                         secondary: true,
                     },
-                    Widget::Button {
+                    Widget::GlassButton {
                         rect: Rect::new(x + w - 96.0, c2_y + 10.0, 80.0, 28.0),
                         id: "bt_scan".into(),
                         label: "Refresh".into(),
-                        primary: false,
+                        tint: None,
+                        icon: None,
+                        destructive: false,
+                        loading: false,
                     },
                 ];
                 if self.bt_devices.is_empty() || !self.bt_on {
@@ -1492,11 +1525,14 @@ impl SettingsApp {
                             size: 13.0,
                             secondary: false,
                         });
-                        rows.push(Widget::Button {
+                        rows.push(Widget::GlassButton {
                             rect: Rect::new(x + w - 110.0, ry, 94.0, 28.0),
                             id: format!("bt_dev_{idx}"),
                             label: if *connected { "Disconnect".into() } else { "Connect".into() },
-                            primary: *connected,
+                            tint: connected.then_some(self.theme.palette().accent),
+                            icon: None,
+                            destructive: false,
+                            loading: false,
                         });
                     }
                     let h2 = 58.0 + self.bt_devices.len() as f32 * 40.0;
@@ -1515,11 +1551,14 @@ impl SettingsApp {
                         size: 13.5,
                         secondary: false,
                     },
-                    Widget::Button {
+                    Widget::GlassButton {
                         rect: Rect::new(x + w - 96.0, card_y + 10.0, 80.0, 28.0),
                         id: "net_refresh".into(),
                         label: "Refresh".into(),
-                        primary: false,
+                        tint: None,
+                        icon: None,
+                        destructive: false,
+                        loading: false,
                     },
                 ];
                 if self.net_interfaces.is_empty() {
@@ -1805,7 +1844,7 @@ impl SettingsApp {
             8 => {
                 // Menu Bar
                 out.push(Widget::Card {
-                    rect: Rect::new(x, card_y, w, 178.0),
+                    rect: Rect::new(x, card_y, w, 218.0),
                     children: vec![
                         Widget::Label {
                             rect: Rect::new(x + 16.0, card_y + 16.0, 220.0, 20.0),
@@ -1820,34 +1859,45 @@ impl SettingsApp {
                         },
                         Widget::Label {
                             rect: Rect::new(x + 16.0, card_y + 56.0, 220.0, 20.0),
-                            text: "Show Wi-Fi Icon".into(),
+                            text: "Show Battery Percentage".into(),
                             size: 13.5,
                             secondary: false,
                         },
                         Widget::Toggle {
                             rect: Rect::new(x + w - 58.0, card_y + 54.0, 42.0, 24.0),
-                            id: "mb_wifi".into(),
-                            checked: self.show_wifi_bar,
+                            id: "mb_batt_pct".into(),
+                            checked: self.show_batt_pct,
                         },
                         Widget::Label {
                             rect: Rect::new(x + 16.0, card_y + 96.0, 220.0, 20.0),
-                            text: "Show Search Button".into(),
+                            text: "Show Wi-Fi Icon".into(),
                             size: 13.5,
                             secondary: false,
                         },
                         Widget::Toggle {
                             rect: Rect::new(x + w - 58.0, card_y + 94.0, 42.0, 24.0),
-                            id: "mb_search".into(),
-                            checked: self.show_search_bar,
+                            id: "mb_wifi".into(),
+                            checked: self.show_wifi_bar,
                         },
                         Widget::Label {
                             rect: Rect::new(x + 16.0, card_y + 136.0, 220.0, 20.0),
-                            text: "24-Hour Clock Format".into(),
+                            text: "Show Search Button".into(),
                             size: 13.5,
                             secondary: false,
                         },
                         Widget::Toggle {
                             rect: Rect::new(x + w - 58.0, card_y + 134.0, 42.0, 24.0),
+                            id: "mb_search".into(),
+                            checked: self.show_search_bar,
+                        },
+                        Widget::Label {
+                            rect: Rect::new(x + 16.0, card_y + 176.0, 220.0, 20.0),
+                            text: "24-Hour Clock Format".into(),
+                            size: 13.5,
+                            secondary: false,
+                        },
+                        Widget::Toggle {
+                            rect: Rect::new(x + w - 58.0, card_y + 174.0, 42.0, 24.0),
                             id: "clock_24h".into(),
                             checked: self.clock_24h,
                         },
@@ -2240,6 +2290,10 @@ impl RageApp for SettingsApp {
         true
     }
 
+    fn custom_animating(&self) -> bool {
+        self.updates_checking || self.update_installing
+    }
+
     fn has_pending_background(&self) -> bool {
         self.bg_pending > 0
     }
@@ -2282,7 +2336,7 @@ impl RageApp for SettingsApp {
                 can_forward: self.history_pos + 1 < self.history.len(),
             },
             Widget::TextInput {
-                rect: Rect::new(10.0, ctx.titlebar_height + 6.0, sidebar_w - 20.0, 28.0),
+                rect: Rect::new(12.0, ctx.titlebar_height + 4.0, sidebar_w - 24.0, 32.0),
                 id: "sidebar_search".into(),
                 text: self.sidebar_search.clone(),
                 placeholder: "Search".into(),
@@ -2381,6 +2435,25 @@ impl RageApp for SettingsApp {
                     palette.text_primary,
                 );
             }
+        }
+        let sb_bg = if is_dark {
+            Color::from_rgb_hex(0x18181A)
+        } else {
+            Color::from_rgb_hex(0xEDEEF3)
+        };
+        if self.sidebar_scroll > 1.0 {
+            canvas.fill_rounded_gradient(0.0, 78.0, sidebar_w, 18.0, 0.0, sb_bg, sb_bg.with_alpha(0.0));
+        }
+        if self.max_sidebar_scroll > 0.5 && self.sidebar_scroll < self.max_sidebar_scroll - 0.5 {
+            canvas.fill_rounded_gradient(
+                0.0,
+                (height - 24.0).max(78.0),
+                sidebar_w,
+                18.0,
+                0.0,
+                sb_bg.with_alpha(0.0),
+                sb_bg,
+            );
         }
         canvas.restore_clip(sb_clip);
 
@@ -2493,6 +2566,31 @@ impl RageApp for SettingsApp {
                 }
                 canvas.stroke_circle(ax, ay, 28.0, 1.2, palette.shell_border);
             }
+        }
+        let tb_h = self.theme.geometry.titlebar_height;
+        let pane_w = (width - sidebar_w - 1.0).max(0.0);
+        if self.content_scroll > 1.0 {
+            canvas.fill_rounded_gradient(
+                sidebar_w + 1.0,
+                tb_h,
+                pane_w,
+                20.0,
+                0.0,
+                palette.window_bg,
+                palette.window_bg.with_alpha(0.0),
+            );
+            canvas.fill_rounded_rect(sidebar_w + 1.0, tb_h, pane_w, 1.0, 0.0, palette.separator);
+        }
+        if self.max_content_scroll > 0.5 && self.content_scroll < self.max_content_scroll - 0.5 {
+            canvas.fill_rounded_gradient(
+                sidebar_w + 1.0,
+                (height - 20.0).max(tb_h),
+                pane_w,
+                20.0,
+                0.0,
+                palette.window_bg.with_alpha(0.0),
+                palette.window_bg,
+            );
         }
         canvas.restore_clip(content_clip);
     }
@@ -2636,10 +2734,17 @@ impl RageApp for SettingsApp {
                 self.theme.mode = if is_night { ThemeMode::Dark } else { ThemeMode::Light };
                 push_theme_bool("SetDarkMode", is_night);
             }
-            ("reduce_trans", ActionValue::Bool(v)) => self.reduce_transparency = v,
+            ("reduce_trans", ActionValue::Bool(v)) => {
+                self.reduce_transparency = v;
+                push_theme_bool("SetReduceTransparency", v);
+            }
             ("mb_batt", ActionValue::Bool(v)) => {
                 self.show_batt_bar = v;
                 push_theme_bool("SetShowBattery", v);
+            }
+            ("mb_batt_pct", ActionValue::Bool(v)) => {
+                self.show_batt_pct = v;
+                push_theme_bool("SetShowBatteryPct", v);
             }
             ("mb_wifi", ActionValue::Bool(v)) => {
                 self.show_wifi_bar = v;
@@ -2668,6 +2773,11 @@ impl RageApp for SettingsApp {
             }
             ("temp_unit", ActionValue::Index(i)) => self.temp_celsius = i == 0,
             ("font_size", ActionValue::Float(v)) => self.font_size_slider = v,
+            ("font_size_step", ActionValue::Bool(inc)) => {
+                let cur = (11.0 + self.font_size_slider * 5.0).round() as i32;
+                let next = (cur + if inc { 1 } else { -1 }).clamp(11, 16);
+                self.font_size_slider = ((next - 11) as f32 / 5.0).clamp(0.0, 1.0);
+            }
             ("cursor_size", ActionValue::Index(i)) => self.cursor_size_idx = i,
             ("upd_check", ActionValue::Trigger) => {
                 self.trigger_remote_update_check(true);
@@ -2953,6 +3063,7 @@ impl RageApp for SettingsApp {
             self.dock_icon_size = snap.dock_icon_size as f32;
         }
         self.show_batt_bar = snap.show_battery;
+        self.show_batt_pct = snap.show_battery_pct;
         self.show_wifi_bar = snap.show_wifi;
         self.show_search_bar = snap.show_search;
         self.clock_24h = snap.clock_24h;
@@ -2960,6 +3071,7 @@ impl RageApp for SettingsApp {
         self.notif_banners = snap.notif_banners;
         self.notif_lockscreen = snap.notif_lockscreen;
         self.night_color = snap.night_color;
+        self.reduce_transparency = snap.reduce_transparency;
         self.natural_scroll = snap.natural_scroll;
         self.tap_to_click = snap.tap_to_click;
         self.pointer_speed = (snap.pointer_speed as f32 / 100.0).clamp(0.0, 1.0);
@@ -3001,6 +3113,7 @@ mod tests {
             auto_theme: false,
             reduce_transparency: false,
             show_batt_bar: true,
+            show_batt_pct: false,
             show_wifi_bar: true,
             show_search_bar: true,
             clock_24h: true,

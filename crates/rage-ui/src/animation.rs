@@ -11,6 +11,8 @@ pub enum Easing {
     InOutQuad,
     OutQuad,
     InQuad,
+    Spring,
+    SpringSnappy,
 }
 
 impl Easing {
@@ -36,6 +38,24 @@ impl Easing {
             }
             Self::OutQuad => 1.0 - (1.0 - t).powi(2),
             Self::InQuad => t * t,
+            Self::Spring => {
+                if t <= 0.0 {
+                    0.0
+                } else if t >= 1.0 {
+                    1.0
+                } else {
+                    1.0 - (-6.2 * t).exp() * (t * 7.8).cos()
+                }
+            }
+            Self::SpringSnappy => {
+                if t <= 0.0 {
+                    0.0
+                } else if t >= 1.0 {
+                    1.0
+                } else {
+                    1.0 - (-7.5 * t).exp() * (t * 9.2).cos()
+                }
+            }
         }
     }
 }
@@ -142,5 +162,15 @@ mod tests {
         assert!(mid > 0.5 && mid < 1.0);
         assert!(!val.is_active(t0 + Duration::from_millis(210)));
         assert_eq!(val.current(t0 + Duration::from_millis(250)), 1.0);
+    }
+
+    #[test]
+    fn spring_curve_overshoots_gently_and_settles_at_one() {
+        assert_eq!(Easing::Spring.evaluate(0.0), 0.0);
+        assert_eq!(Easing::Spring.evaluate(1.0), 1.0);
+        let peak = (1..40)
+            .map(|i| Easing::Spring.evaluate(i as f32 / 40.0))
+            .fold(0.0_f32, f32::max);
+        assert!(peak > 1.01 && peak < 1.15, "unexpected spring peak {peak}");
     }
 }

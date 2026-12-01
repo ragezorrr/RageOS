@@ -1,10 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24">
   <defs>
     <filter id="ds" x="-35%" y="-35%" width="170%" height="170%">
-      <feGaussianBlur in="SourceAlpha" stdDeviation="0.85"/>
-      <feOffset dx="0.3" dy="0.9" result="blur"/>
+      <feGaussianBlur in="SourceAlpha" stdDeviation="0.95"/>
+      <feOffset dx="0.25" dy="1.0" result="blur"/>
       <feComponentTransfer>
-        <feFuncA type="linear" slope="0.35"/>
+        <feFuncA type="linear" slope="0.36"/>
       </feComponentTransfer>
       <feMerge>
         <feMergeNode/>
@@ -14,8 +14,8 @@
   </defs>
   <g filter="url(#ds)">
     <path d="M7.8 9.2 C7.8 8.2 8.6 7.5 9.5 7.5 C10.0 7.5 10.4 7.7 10.7 8.1 C11.0 7.5 11.6 7.2 12.2 7.2 C12.9 7.2 13.4 7.6 13.7 8.1 C14.0 7.7 14.5 7.5 15.1 7.5 C15.9 7.5 16.6 8.0 16.8 8.8 C17.1 8.5 17.5 8.3 18.0 8.3 C18.9 8.3 19.6 9.0 19.6 10.0 L19.6 14.3 C19.6 17.3 17.5 19.5 14.5 19.5 L11.3 19.5 C9.3 19.5 7.6 18.4 6.7 16.6 L5.2 13.7 C4.7 12.8 5.0 11.8 5.8 11.3 C6.5 10.9 7.3 11.1 7.8 11.7 Z"
-          fill="#FFFFFF" stroke="#000000" stroke-width="1.1" stroke-linejoin="round"/>
-    <path d="M10.7 8.6 L10.7 12.4 M13.7 8.4 L13.7 12.4 M16.6 9.0 L16.6 12.6"
+          fill="#FFFFFF" stroke="#000000" stroke-width="1.2" stroke-linejoin="round" stroke-linecap="round"/>
+    <path d="M10.7 8.8 L10.7 11.8 M13.7 8.6 L13.7 11.8 M16.6 9.2 L16.6 12.0"
           fill="none" stroke="#000000" stroke-width="0.95" stroke-linecap="round"/>
   </g>
 </svg>

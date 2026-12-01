@@ -16,9 +16,10 @@ use rage_sys::{
     system_info::{
         current_clock_label, current_clock_label_fmt, current_date_and_time, current_username,
         is_live_session, list_backlights, list_local_users, read_battery_info,
-        set_backlight_ratio, verify_user_password, BacklightDevice, BatteryInfo,
+        read_network_bar_status, set_backlight_ratio, verify_user_password, BacklightDevice,
+        BatteryInfo, NetworkBarStatus,
     },
-    trash::empty_trash,
+    trash::{empty_trash, list_trash},
 };
 use rage_theme::{DockStyle, RageTheme, ThemeMode};
 use rage_ui::{
@@ -200,6 +201,9 @@ pub enum PopupAction {
         menu_path: String,
         item_id: i32,
     },
+    ActivateTrayOverflow(usize),
+    ToggleBatteryPct,
+    ToggleDnd,
     ToggleWifi,
     ConnectWifi(String),
     SetPowerProfile(String),
@@ -234,6 +238,8 @@ pub enum PowerAction {
 pub struct PopupMenuItem {
     pub label: String,
     pub action: PopupAction,
+    pub icon: Option<IconKind>,
+    pub disabled: bool,
     pub is_separator: bool,
     pub is_header: bool,
     pub destructive: bool,
@@ -244,6 +250,25 @@ impl PopupMenuItem {
         Self {
             label: label.into(),
             action,
+            icon: None,
+            disabled: false,
+            is_separator: false,
+            is_header: false,
+            destructive: false,
+        }
+    }
+
+    pub fn with_icon(mut self, icon: IconKind) -> Self {
+        self.icon = Some(icon);
+        self
+    }
+
+    pub fn disabled(label: impl Into<String>) -> Self {
+        Self {
+            label: label.into(),
+            action: PopupAction::Noop,
+            icon: None,
+            disabled: true,
             is_separator: false,
             is_header: false,
             destructive: false,
@@ -254,6 +279,8 @@ impl PopupMenuItem {
         Self {
             label: label.into(),
             action,
+            icon: None,
+            disabled: false,
             is_separator: false,
             is_header: false,
             destructive: true,
@@ -264,6 +291,8 @@ impl PopupMenuItem {
         Self {
             label: label.into(),
             action: PopupAction::Noop,
+            icon: None,
+            disabled: false,
             is_separator: false,
             is_header: true,
             destructive: false,
@@ -274,6 +303,8 @@ impl PopupMenuItem {
         Self {
             label: String::new(),
             action: PopupAction::Noop,
+            icon: None,
+            disabled: false,
             is_separator: true,
             is_header: false,
             destructive: false,
@@ -325,7 +356,7 @@ impl PopupMenu {
             }
             let row = Rect::new(5.0, y, self.rect.w - 10.0, 26.0);
             if row.contains(lx, ly) {
-                return if item.is_header { None } else { Some(idx) };
+                return if item.is_header || item.disabled { None } else { Some(idx) };
             }
             y += 26.0;
         }
@@ -388,15 +419,21 @@ pub struct ShellModel {
     pub top_light_fg: bool,
     pub top_gradient: bool,
     pub wifi_enabled: bool,
+    pub wifi_connected: bool,
+    pub ethernet_connected: bool,
+    pub wifi_signal_pct: u8,
     pub bluetooth_enabled: bool,
     pub dnd_enabled: bool,
     pub show_battery: bool,
+    pub show_battery_pct: bool,
     pub show_wifi: bool,
     pub show_search: bool,
+    pub tray_overflow_expanded: bool,
     pub clock_24h: bool,
     pub notif_banners: bool,
     pub notif_lockscreen: bool,
     pub night_color: bool,
+    pub reduce_transparency: bool,
     pub camera_enabled: bool,
     pub mic_enabled: bool,
     pub brightness: f32,
@@ -412,6 +449,11 @@ pub struct ShellModel {
 impl Default for ShellModel {
     fn default() -> Self {
         let batt = read_battery_info();
+        let net = if cfg!(test) {
+            NetworkBarStatus::default()
+        } else {
+            read_network_bar_status()
+        };
         Self {
             clock_text: current_clock_label(),
             focused_app_name: "RageOS".into(),
@@ -427,15 +469,21 @@ impl Default for ShellModel {
             top_light_fg: true,
             top_gradient: true,
             wifi_enabled: true,
+            wifi_connected: net.wifi_connected,
+            ethernet_connected: net.ethernet_connected,
+            wifi_signal_pct: net.wifi_signal_pct,
             bluetooth_enabled: true,
             dnd_enabled: false,
             show_battery: true,
+            show_battery_pct: false,
             show_wifi: true,
             show_search: true,
+            tray_overflow_expanded: false,
             clock_24h: true,
             notif_banners: true,
             notif_lockscreen: true,
             night_color: false,
+            reduce_transparency: false,
             camera_enabled: true,
             mic_enabled: true,
             brightness: 0.80,
@@ -566,6 +614,7 @@ pub struct ShellClickResult {
     pub logout: bool,
     pub lock_changed: Option<bool>,
     pub dnd_changed: Option<bool>,
+    pub show_battery_pct_changed: Option<bool>,
     pub dock_auto_hide_changed: Option<bool>,
     pub dock_magnify_changed: Option<bool>,
     pub tray_click: Option<TrayClickAction>,
@@ -700,6 +749,7 @@ pub struct ShellState {
     popup_menu_id: Id,
     launcher_id: Id,
     lock_id: Id,
+    lock_pill_id: Id,
     polkit_id: Id,
     nc_id: Id,
     osd_id: Id,
@@ -777,6 +827,7 @@ pub struct ShellState {
     last_launcher_hover: Option<usize>,
     last_lock_hover: u8,
     last_popup_hover: Option<usize>,
+    last_topbar_hover: Option<u16>,
     last_overlay_hovered: bool,
     launchpad_item_count: usize,
     launchpad_folder_len: usize,
@@ -808,6 +859,7 @@ pub struct ShellState {
     apps_scan_in_flight: bool,
     last_focused_raw_title: String,
     power_rx: mpsc::Receiver<BatteryInfo>,
+    net_rx: mpsc::Receiver<NetworkBarStatus>,
     wifi_scan_tx: mpsc::Sender<(Option<bool>, Vec<(bool, String, u8)>)>,
     wifi_scan_rx: mpsc::Receiver<(Option<bool>, Vec<(bool, String, u8)>)>,
     wifi_scan_in_flight: bool,
@@ -864,6 +916,25 @@ fn spawn_power_watcher(initial: BatteryInfo) -> mpsc::Receiver<BatteryInfo> {
                 if tx.send(cur).is_err() {
                     break;
                 }
+            }
+        }
+    });
+    rx
+}
+
+fn spawn_network_watcher(initial: NetworkBarStatus) -> mpsc::Receiver<NetworkBarStatus> {
+    let (tx, rx) = mpsc::channel();
+    if cfg!(test) {
+        return rx;
+    }
+    let mut last_sent = initial;
+    std::thread::spawn(move || loop {
+        std::thread::sleep(Duration::from_secs(2));
+        let cur = read_network_bar_status();
+        if cur != last_sent {
+            last_sent = cur;
+            if tx.send(cur).is_err() {
+                break;
             }
         }
     });
@@ -1003,6 +1074,12 @@ impl ShellState {
             status: model.battery_status_text.clone(),
         };
         let power_rx = spawn_power_watcher(init_batt);
+        let init_net = NetworkBarStatus {
+            wifi_connected: model.wifi_connected,
+            ethernet_connected: model.ethernet_connected,
+            wifi_signal_pct: model.wifi_signal_pct,
+        };
+        let net_rx = spawn_network_watcher(init_net);
         let (wifi_scan_tx, wifi_scan_rx) = mpsc::channel();
         let (power_profile_tx, power_profile_rx) = mpsc::channel();
         if !cfg!(test) {
@@ -1069,6 +1146,7 @@ impl ShellState {
             popup_menu_id: Id::new(),
             launcher_id: Id::new(),
             lock_id: Id::new(),
+            lock_pill_id: Id::new(),
             polkit_id: Id::new(),
             nc_id: Id::new(),
             osd_id: Id::new(),
@@ -1146,6 +1224,7 @@ impl ShellState {
             last_launcher_hover: None,
             last_lock_hover: 0,
             last_popup_hover: None,
+            last_topbar_hover: None,
             last_overlay_hovered: false,
             launchpad_item_count: 0,
             launchpad_folder_len: 0,
@@ -1177,6 +1256,7 @@ impl ShellState {
             apps_scan_in_flight: false,
             last_focused_raw_title: String::new(),
             power_rx,
+            net_rx,
             wifi_scan_tx,
             wifi_scan_rx,
             wifi_scan_in_flight: false,
@@ -1593,24 +1673,36 @@ impl ShellState {
             profile_item("performance", "Performance"),
             PopupMenuItem::separator(),
             PopupMenuItem::item(
+                if self.model.show_battery_pct {
+                    "✓ Show Percentage"
+                } else {
+                    "   Show Percentage"
+                },
+                PopupAction::ToggleBatteryPct,
+            ),
+            PopupMenuItem::item(
                 "Battery Settings...",
                 PopupAction::LaunchExec("rage-settings --tab battery".into()),
-            ),
+            )
+            .with_icon(IconKind::Settings),
         ]
     }
 
     fn build_wifi_popup_items(&self) -> Vec<PopupMenuItem> {
-        let mut items = vec![
-            PopupMenuItem::item(
-                if self.model.wifi_enabled {
-                    "Turn Wi-Fi Off"
-                } else {
-                    "Turn Wi-Fi On"
-                },
-                PopupAction::ToggleWifi,
-            ),
-            PopupMenuItem::separator(),
-        ];
+        let mut items = Vec::new();
+        if self.model.ethernet_connected {
+            items.push(PopupMenuItem::header("● Ethernet: Connected"));
+            items.push(PopupMenuItem::separator());
+        }
+        items.push(PopupMenuItem::item(
+            if self.model.wifi_enabled {
+                "Turn Wi-Fi Off"
+            } else {
+                "Turn Wi-Fi On"
+            },
+            PopupAction::ToggleWifi,
+        ));
+        items.push(PopupMenuItem::separator());
         if !self.model.wifi_enabled {
             items.push(PopupMenuItem::header("Wi-Fi is Turned Off"));
         } else if self.model.wifi_networks.is_empty() {
@@ -1625,10 +1717,13 @@ impl ShellState {
             }
         }
         items.push(PopupMenuItem::separator());
-        items.push(PopupMenuItem::item(
-            "Wi-Fi Settings...",
-            PopupAction::LaunchExec("rage-settings --tab wifi".into()),
-        ));
+        items.push(
+            PopupMenuItem::item(
+                "Wi-Fi Settings...",
+                PopupAction::LaunchExec("rage-settings --tab wifi".into()),
+            )
+            .with_icon(IconKind::Settings),
+        );
         items
     }
 
@@ -1849,11 +1944,47 @@ impl ShellState {
                 }
             }
         }
+        while let Ok(net) = self.net_rx.try_recv() {
+            let prev_kind = IconKind::wifi_for_signal(
+                self.model.wifi_enabled,
+                self.model.wifi_connected,
+                self.model.wifi_signal_pct,
+            );
+            let next_kind = IconKind::wifi_for_signal(
+                self.model.wifi_enabled,
+                net.wifi_connected,
+                net.wifi_signal_pct,
+            );
+            if self.model.wifi_connected != net.wifi_connected
+                || self.model.ethernet_connected != net.ethernet_connected
+                || prev_kind != next_kind
+            {
+                self.topbar_dirty = true;
+                status_changed = true;
+            }
+            self.model.wifi_connected = net.wifi_connected;
+            self.model.ethernet_connected = net.ethernet_connected;
+            self.model.wifi_signal_pct = net.wifi_signal_pct;
+        }
         while let Ok((en_opt, nets)) = self.wifi_scan_rx.try_recv() {
             self.wifi_scan_in_flight = false;
             if let Some(en) = en_opt {
                 if self.model.wifi_enabled != en {
                     self.model.wifi_enabled = en;
+                    self.topbar_dirty = true;
+                    status_changed = true;
+                }
+            }
+            if let Some((_, _, sig)) = nets.iter().find(|n| n.0) {
+                let prev_kind = IconKind::wifi_for_signal(
+                    self.model.wifi_enabled,
+                    self.model.wifi_connected,
+                    self.model.wifi_signal_pct,
+                );
+                let next_kind = IconKind::wifi_for_signal(self.model.wifi_enabled, true, *sig);
+                self.model.wifi_connected = true;
+                self.model.wifi_signal_pct = *sig;
+                if prev_kind != next_kind {
                     self.topbar_dirty = true;
                     status_changed = true;
                 }
@@ -1882,6 +2013,7 @@ impl ShellState {
         while let Ok(prof) = self.power_profile_rx.try_recv() {
             if self.model.power_profile != prof {
                 self.model.power_profile = prof;
+                self.topbar_dirty = true;
                 status_changed = true;
                 if let Some(menu) = &self.open_menu {
                     if menu.tag == "battery" {
@@ -2267,6 +2399,9 @@ impl ShellState {
 
     pub fn set_tray_items(&mut self, items: Vec<TrayItem>) {
         if self.model.tray_items != items {
+            if items.len() <= 4 {
+                self.model.tray_overflow_expanded = false;
+            }
             self.model.tray_items = items;
             self.topbar_dirty = true;
         }
@@ -2596,10 +2731,12 @@ impl ShellState {
                 if let Some(tb) = &self.topbar_regions {
                     if tb.user_btn.contains(px, py)
                         || tb.app_btn.contains(px, py)
+                        || tb.overflow_btn.contains(px, py)
                         || tb.kbd_btn.contains(px, py)
                         || tb.tray_cluster.contains(px, py)
                         || tb.batt_icon.contains(px, py)
                         || tb.wifi_icon.contains(px, py)
+                        || tb.dnd_icon.contains(px, py)
                         || tb.search_icon.contains(px, py)
                         || tb.cc_icon.contains(px, py)
                         || tb.clock_btn.contains(px, py)
@@ -3026,7 +3163,7 @@ impl ShellState {
         if let Some(sh) = &mut self.polkit_shadow_elem {
             sh.resize(expand_rect(self.layout.polkit_dialog, 22, 6), None);
             sh.update_uniforms(vec![
-                Uniform::new("u_radius", 16.0_f32),
+                Uniform::new("u_radius", 22.0_f32),
                 Uniform::new("u_spread", 22.0_f32),
                 Uniform::new("u_opacity", 0.36_f32),
                 Uniform::new("u_contact", 0.75_f32),
@@ -3111,6 +3248,8 @@ impl ShellState {
             )]);
         }
         self.ui_dirty = true;
+        self.toasts_dirty = true;
+        self.osd_dirty = true;
         self.backdrop_dirty = true;
         self.blur_commit.increment();
     }
@@ -3357,6 +3496,37 @@ impl ShellState {
         .hover_code(px, py, &self.auth_model)
     }
 
+    fn topbar_right_hover_code(&self, px: f32, py: f32) -> Option<u16> {
+        let top_h = self.layout.topbar.size.h as f32;
+        if py < 0.0 || py > top_h {
+            return None;
+        }
+        let tb = self.topbar_regions.as_ref()?;
+        if tb.clock_btn.contains(px, py) {
+            Some(1)
+        } else if tb.cc_icon.contains(px, py) {
+            Some(2)
+        } else if self.model.show_search && tb.search_icon.contains(px, py) {
+            Some(3)
+        } else if self.model.dnd_enabled && tb.dnd_icon.contains(px, py) {
+            Some(4)
+        } else if (self.model.show_wifi || self.model.ethernet_connected)
+            && tb.wifi_icon.contains(px, py)
+        {
+            Some(5)
+        } else if self.model.show_battery && tb.batt_icon.contains(px, py) {
+            Some(6)
+        } else if tb.kbd_btn.contains(px, py) {
+            Some(7)
+        } else if tb.overflow_btn.w > 0.0 && tb.overflow_btn.contains(px, py) {
+            Some(8)
+        } else if let Some((idx, _)) = tb.tray_items.iter().find(|(_, r)| r.contains(px, py)) {
+            Some(100 + *idx as u16)
+        } else {
+            None
+        }
+    }
+
     pub fn handle_pointer_motion(&mut self, px: f32, py: f32, theme: &RageTheme, panels_hidden: bool) -> bool {
         if self.overlay == ActiveOverlay::LockScreen {
             self.ui.pointer_x = px;
@@ -3422,9 +3592,15 @@ impl ShellState {
             self.dock_leave_at = Some(Instant::now());
         }
 
-        if !panels_hidden && (was_in_top != now_in_top) {
+        let now_topbar_hover = if !panels_hidden && now_in_top {
+            self.topbar_right_hover_code(px, py)
+        } else {
+            None
+        };
+        if !panels_hidden && (was_in_top != now_in_top || now_topbar_hover != self.last_topbar_hover) {
             self.topbar_dirty = true;
         }
+        self.last_topbar_hover = now_topbar_hover;
         if !panels_hidden && self.overlay == ActiveOverlay::None && (was_in_dock || now_in_dock) {
             self.dock_dirty = true;
         }
@@ -3633,6 +3809,9 @@ impl ShellState {
             self.dock_dirty = true;
         }
         if self.ui.pressed_id.is_some() || self.ui.active_slider_id.is_some() {
+            if self.ui.active_slider_id.is_some() && self.overlay == ActiveOverlay::ControlCenter {
+                self.overlay_dirty = true;
+            }
             self.ui.pressed_id = None;
             self.ui.active_slider_id = None;
             self.ui_dirty = true;
@@ -4085,10 +4264,13 @@ impl ShellState {
                 if is_right_click {
                     self.overlay = ActiveOverlay::None;
                     let items = vec![
-                        PopupMenuItem::item("Open Calendar", PopupAction::LaunchExec("rage-calendar".into())),
-                        PopupMenuItem::item("Open Clock & Timers", PopupAction::LaunchExec("rage-clock".into())),
+                        PopupMenuItem::item("Open Calendar", PopupAction::LaunchExec("rage-calendar".into()))
+                            .with_icon(IconKind::Calendar),
+                        PopupMenuItem::item("Open Clock & Timers", PopupAction::LaunchExec("rage-clock".into()))
+                            .with_icon(IconKind::Clock),
                         PopupMenuItem::separator(),
-                        PopupMenuItem::item("Date & Time Settings...", PopupAction::LaunchExec("rage-settings".into())),
+                        PopupMenuItem::item("Date & Time Settings...", PopupAction::LaunchExec("rage-settings".into()))
+                            .with_icon(IconKind::Settings),
                     ];
                     self.open_menu = Some(PopupMenu::new(
                         "clock",
@@ -4101,6 +4283,53 @@ impl ShellState {
                 } else {
                     self.toggle_overlay(ActiveOverlay::NotificationCenter);
                 }
+            } else if reg.overflow_btn.w > 0.0 && reg.overflow_btn.contains(px, py) {
+                self.overlay = ActiveOverlay::None;
+                let was_open = dismissed_menu_tag.as_deref() == Some("tray_overflow");
+                if !self.model.tray_overflow_expanded {
+                    let mut test_model = self.model.clone();
+                    test_model.tray_overflow_expanded = true;
+                    let next_reg = TopBarRegions::compute(&self.layout, &mut self.fonts, &test_model);
+                    if next_reg.tray_items.len() > reg.tray_items.len()
+                        && next_reg.hidden_tray_indices.is_empty()
+                    {
+                        self.model.tray_overflow_expanded = true;
+                        self.open_menu = None;
+                    } else if !was_open && !reg.hidden_tray_indices.is_empty() {
+                        let items = reg
+                            .hidden_tray_indices
+                            .iter()
+                            .filter_map(|&idx| {
+                                let item = self.model.tray_items.get(idx)?;
+                                let title = if !item.title.is_empty() {
+                                    item.title.clone()
+                                } else {
+                                    item.id.clone()
+                                };
+                                Some(PopupMenuItem::item(title, PopupAction::ActivateTrayOverflow(idx)))
+                            })
+                            .collect::<Vec<_>>();
+                        let w = 210.0;
+                        let anchor_x = reg.overflow_btn.x;
+                        self.open_menu = Some(PopupMenu::new(
+                            "tray_overflow",
+                            anchor_x,
+                            top_y,
+                            w,
+                            self.output_size,
+                            items,
+                        ));
+                    }
+                } else {
+                    self.model.tray_overflow_expanded = false;
+                    self.open_menu = None;
+                }
+                self.topbar_dirty = true;
+                self.popup_dirty = true;
+                return ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                };
             } else if let Some((idx, r)) = reg
                 .tray_items
                 .iter()
@@ -4137,14 +4366,18 @@ impl ShellState {
                 if is_right_click {
                     self.overlay = ActiveOverlay::None;
                     let items = vec![
-                        PopupMenuItem::item("System Settings...", PopupAction::LaunchExec("rage-settings".into())),
-                        PopupMenuItem::item("Toggle Dark Appearance", PopupAction::ToggleDarkMode),
+                        PopupMenuItem::item("System Settings...", PopupAction::LaunchExec("rage-settings".into()))
+                            .with_icon(IconKind::Settings),
+                        PopupMenuItem::item("Toggle Dark Appearance", PopupAction::ToggleDarkMode)
+                            .with_icon(IconKind::DarkMode),
                         PopupMenuItem::item(
                             if self.dock_auto_hide { "Show Dock Always" } else { "Auto-Hide Dock" },
                             PopupAction::ToggleDockAutoHide,
-                        ),
+                        )
+                        .with_icon(IconKind::Dock),
                         PopupMenuItem::separator(),
-                        PopupMenuItem::item("Take Screenshot", PopupAction::LaunchExec("rage-screenshot".into())),
+                        PopupMenuItem::item("Take Screenshot", PopupAction::LaunchExec("rage-screenshot".into()))
+                            .with_icon(IconKind::Screenshot),
                     ];
                     self.open_menu = Some(PopupMenu::new("tray_ctx", px - 180.0, top_y, 200.0, self.output_size, items));
                 } else if self.model.show_battery && reg.batt_icon.contains(px, py) {
@@ -4168,7 +4401,9 @@ impl ShellState {
                         consumed: true,
                         ..Default::default()
                     };
-                } else if self.model.show_wifi && reg.wifi_icon.contains(px, py) {
+                } else if (self.model.show_wifi || self.model.ethernet_connected)
+                    && reg.wifi_icon.contains(px, py)
+                {
                     self.overlay = ActiveOverlay::None;
                     let was_open = dismissed_menu_tag.as_deref() == Some("wifi");
                     if !was_open {
@@ -4183,6 +4418,36 @@ impl ShellState {
                             self.build_wifi_popup_items(),
                         ));
                         self.trigger_wifi_scan_async();
+                    }
+                    self.topbar_dirty = true;
+                    self.popup_dirty = true;
+                    return ShellClickResult {
+                        consumed: true,
+                        ..Default::default()
+                    };
+                } else if self.model.dnd_enabled && reg.dnd_icon.contains(px, py) {
+                    self.overlay = ActiveOverlay::None;
+                    let was_open = dismissed_menu_tag.as_deref() == Some("dnd");
+                    if !was_open {
+                        let w = 216.0;
+                        let anchor_x = reg.dnd_icon.x + reg.dnd_icon.w - w;
+                        let items = vec![
+                            PopupMenuItem::header("Focus: Do Not Disturb"),
+                            PopupMenuItem::separator(),
+                            PopupMenuItem::item("Turn Off Do Not Disturb", PopupAction::ToggleDnd),
+                            PopupMenuItem::item(
+                                "Notification Settings...",
+                                PopupAction::LaunchExec("rage-settings --tab notifications".into()),
+                            ),
+                        ];
+                        self.open_menu = Some(PopupMenu::new(
+                            "dnd",
+                            anchor_x,
+                            top_y,
+                            w,
+                            self.output_size,
+                            items,
+                        ));
                     }
                     self.topbar_dirty = true;
                     self.popup_dirty = true;
@@ -4269,16 +4534,30 @@ impl ShellState {
                             }
                         }
                         DockAction::OpenTrash => {
-                            items.push(PopupMenuItem::item("Open Trash", PopupAction::LaunchExec("rage-files --trash".into())));
-                            items.push(PopupMenuItem::destructive("Empty Trash", PopupAction::EmptyTrash));
+                            items.push(
+                                PopupMenuItem::item("Open Trash", PopupAction::LaunchExec("rage-files --trash".into()))
+                                    .with_icon(IconKind::Trash),
+                            );
+                            let trash_empty = list_trash().map(|v| v.is_empty()).unwrap_or(true);
+                            if trash_empty {
+                                items.push(PopupMenuItem::disabled("Empty Trash").with_icon(IconKind::Clear));
+                            } else {
+                                items.push(
+                                    PopupMenuItem::destructive("Empty Trash", PopupAction::EmptyTrash)
+                                        .with_icon(IconKind::Clear),
+                                );
+                            }
                         }
                         DockAction::Divider => {}
                     }
                     items.push(PopupMenuItem::separator());
-                    items.push(PopupMenuItem::item(
-                        if self.dock_auto_hide { "Turn Hiding Off" } else { "Turn Hiding On" },
-                        PopupAction::ToggleDockAutoHide,
-                    ));
+                    items.push(
+                        PopupMenuItem::item(
+                            if self.dock_auto_hide { "Turn Hiding Off" } else { "Turn Hiding On" },
+                            PopupAction::ToggleDockAutoHide,
+                        )
+                        .with_icon(IconKind::Dock),
+                    );
                     items.push(PopupMenuItem::item(
                         if self.dock_magnify { "Turn Magnification Off" } else { "Turn Magnification On" },
                         PopupAction::ToggleDockMagnify,
@@ -4757,6 +5036,52 @@ impl ShellState {
                 tray_menu_event: Some((bus_name, menu_path, item_id)),
                 ..Default::default()
             },
+            PopupAction::ActivateTrayOverflow(idx) => {
+                if let Some(item) = self.model.tray_items.get(idx).cloned() {
+                    let anchor_x = self
+                        .topbar_regions
+                        .as_ref()
+                        .map(|tb| tb.overflow_btn.x + tb.overflow_btn.w * 0.5)
+                        .unwrap_or(self.output_size.w as f32 * 0.7);
+                    ShellClickResult {
+                        consumed: true,
+                        tray_click: Some(TrayClickAction {
+                            item,
+                            x: anchor_x.round() as i32,
+                            y: self.layout.topbar.size.h + 4,
+                            anchor_x,
+                            is_right_click: false,
+                        }),
+                        ..Default::default()
+                    }
+                } else {
+                    ShellClickResult {
+                        consumed: true,
+                        ..Default::default()
+                    }
+                }
+            }
+            PopupAction::ToggleBatteryPct => {
+                self.model.show_battery_pct = !self.model.show_battery_pct;
+                theme.prefs.show_battery_pct = self.model.show_battery_pct;
+                self.topbar_dirty = true;
+                ShellClickResult {
+                    consumed: true,
+                    show_battery_pct_changed: Some(self.model.show_battery_pct),
+                    ..Default::default()
+                }
+            }
+            PopupAction::ToggleDnd => {
+                self.model.dnd_enabled = !self.model.dnd_enabled;
+                theme.prefs.dnd_enabled = self.model.dnd_enabled;
+                self.topbar_dirty = true;
+                self.ui_dirty = true;
+                ShellClickResult {
+                    consumed: true,
+                    dnd_changed: Some(self.model.dnd_enabled),
+                    ..Default::default()
+                }
+            }
             PopupAction::ToggleWifi => {
                 self.model.wifi_enabled = !self.model.wifi_enabled;
                 let en = self.model.wifi_enabled;
@@ -5209,14 +5534,14 @@ impl ShellState {
                     el.update_uniforms(vec![
                         Uniform::new("u_bg_color", palette.elevated_bg.to_array()),
                         Uniform::new("u_border_color", palette.shell_border.to_array()),
-                        Uniform::new("u_radius", 12.0_f32),
+                        Uniform::new("u_radius", 16.0_f32),
                         Uniform::new("u_border_width", theme.geometry.border_width),
                     ]);
                 }
                 if let Some(sh) = &mut self.popup_shadow_elem {
                     sh.resize(expand_rect(rect_i, 16, 4), None);
                     sh.update_uniforms(vec![
-                        Uniform::new("u_radius", 12.0_f32),
+                        Uniform::new("u_radius", 16.0_f32),
                         Uniform::new("u_spread", 16.0_f32),
                         Uniform::new("u_opacity", 0.30_f32),
                         Uniform::new("u_contact", 0.70_f32),
@@ -5225,6 +5550,12 @@ impl ShellState {
                 render_popup_menu_buffer(menu, theme, &mut self.fonts, self.ui.pointer_x, self.ui.pointer_y)
             });
             self.popup_dirty = false;
+        }
+
+        let has_glass_pill = self.blur_tex.is_some() && !self.model.reduce_transparency;
+        if self.overlay == ActiveOverlay::LockScreen && self.auth_model.backdrop_glass_pill != has_glass_pill {
+            self.auth_model.backdrop_glass_pill = has_glass_pill;
+            self.overlay_dirty = true;
         }
 
         if self.overlay_dirty {
@@ -5343,6 +5674,7 @@ impl ShellState {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn make_frosted_panel(
         &self,
         id: Id,
@@ -5352,9 +5684,19 @@ impl ShellState {
         radius: f32,
         border_width: f32,
         glass_params: [f32; 4],
+        lens_params: [f32; 4],
         tier: BackdropTier,
         fallback: Option<&PixelShaderElement>,
     ) -> Option<ShellRenderElement> {
+        let (eff_bg, eff_glass, eff_lens) = if self.model.reduce_transparency {
+            (
+                [bg_color[0], bg_color[1], bg_color[2], bg_color[3].max(0.86)],
+                [0.0, 0.0, 1.05, (glass_params[3] * 0.45).min(0.45)],
+                [1.0, 0.0, 0.0, 0.0],
+            )
+        } else {
+            (bg_color, glass_params, lens_params)
+        };
         if let (Some(backdrops), Some(shaders)) = (&self.blur_tex, &self.shaders) {
             let tex = match tier {
                 BackdropTier::Crisp => &backdrops.crisp,
@@ -5368,11 +5710,12 @@ impl ShellState {
                 output_size: self.output_size,
                 tex: tex.clone(),
                 program: shaders.frosted_panel.clone(),
-                bg_color,
+                bg_color: eff_bg,
                 border_color,
                 radius,
                 border_width,
-                glass_params,
+                glass_params: eff_glass,
+                lens_params: eff_lens,
             }));
         }
         fallback.cloned().map(ShellRenderElement::Glass)
@@ -5390,28 +5733,35 @@ impl ShellState {
         let is_dark = matches!(theme.mode, ThemeMode::Dark);
         let no_border = [0.0_f32, 0.0, 0.0, 0.0];
 
-        // Calibrated RageOS Liquid Glass tints and optics per surface
+        // Calibrated crystal glass tints and dome optics per surface
         let dock_tint = if matches!(theme.shell.dock_style, DockStyle::Floating) {
-            if is_dark { [0.13, 0.15, 0.18, 0.25] } else { [0.54, 0.60, 0.66, 0.19] }
+            if is_dark { [0.16, 0.17, 0.19, 0.20] } else { [0.99, 0.99, 1.0, 0.13] }
         } else if is_dark {
             [0.15, 0.16, 0.18, 0.44]
         } else {
-            [0.76, 0.79, 0.84, 0.34]
+            [0.86, 0.88, 0.92, 0.28]
         };
         let dock_optics = if matches!(theme.shell.dock_style, DockStyle::Floating) {
-            [16.0_f32, 36.0, 1.38, 1.0]
+            [18.0_f32, 26.0, 1.65, 1.10]
         } else {
             [4.0_f32, 6.0, 1.25, 0.5]
         };
-        let cc_tint = if is_dark { [0.15, 0.16, 0.19, 0.54] } else { [0.97, 0.98, 1.0, 0.50] };
-        let cc_optics = [14.0_f32, 22.0, 1.24, 0.95];
-        let popup_tint = if is_dark { [0.16, 0.17, 0.20, 0.60] } else { [0.97, 0.98, 1.0, 0.58] };
-        let popup_optics = [12.0_f32, 18.0, 1.22, 0.95];
-        let osd_tint = if is_dark { [0.12, 0.13, 0.16, 0.64] } else { [0.93, 0.94, 0.97, 0.58] };
-        let toast_tint = if is_dark { [0.16, 0.17, 0.20, 0.58] } else { [0.98, 0.98, 1.0, 0.56] };
-        let panel_optics = [14.0_f32, 20.0, 1.25, 0.95];
-        let topbar_tint = if is_dark { [0.14, 0.16, 0.19, 0.32] } else { [0.74, 0.78, 0.82, 0.22] };
+        let dock_lens = if matches!(theme.shell.dock_style, DockStyle::Floating) {
+            [1.06_f32 + 0.05 * self.dock_mag_ramp, 1.12, 1.20, 0.40 + 0.40 * self.dock_mag_ramp]
+        } else {
+            [1.0_f32, 1.0, 1.0, 0.0]
+        };
+        let cc_tint = if is_dark { [0.15, 0.16, 0.19, 0.52] } else { [0.98, 0.98, 1.0, 0.46] };
+        let cc_optics = [16.0_f32, 22.0, 1.50, 1.0];
+        let popup_tint = if is_dark { [0.16, 0.17, 0.19, 0.58] } else { [0.98, 0.98, 1.0, 0.54] };
+        let popup_optics = [14.0_f32, 18.0, 1.45, 0.98];
+        let osd_tint = if is_dark { [0.13, 0.14, 0.17, 0.58] } else { [0.95, 0.96, 0.98, 0.50] };
+        let toast_tint = if is_dark { [0.16, 0.17, 0.20, 0.54] } else { [0.98, 0.98, 1.0, 0.52] };
+        let panel_optics = [16.0_f32, 20.0, 1.45, 0.98];
+        let panel_lens = [1.04_f32, 1.08, 1.18, 0.22];
+        let topbar_tint = if is_dark { [0.14, 0.16, 0.19, 0.30] } else { [0.80, 0.84, 0.88, 0.18] };
         let flat_blur_optics = [0.0_f32, 0.0, 1.15, 0.0];
+        let flat_lens = [1.0_f32, 1.0, 1.0, 0.0];
 
         let mut out = Vec::with_capacity(20);
 
@@ -5429,6 +5779,31 @@ impl ShellState {
                     out.push(ShellRenderElement::Ui(elem));
                 }
             }
+            if !self.auth_model.selecting_user && !self.model.reduce_transparency {
+                let ow = self.output_size.w.max(1) as f32;
+                let oh = self.output_size.h.max(1) as f32;
+                let reg = rage_ui::AuthHitRegions::compute(ow, oh, &self.auth_model);
+                let shake = self.auth_model.shake_offset_x(Instant::now());
+                let pr = reg.password_pill;
+                let pill_area = Rectangle::new(
+                    ((pr.x + shake).round() as i32, pr.y.round() as i32).into(),
+                    (pr.w.round() as i32, pr.h.round() as i32).into(),
+                );
+                if let Some(el) = self.make_frosted_panel(
+                    self.lock_pill_id.clone(),
+                    pill_area,
+                    [0.44, 0.45, 0.48, 0.22],
+                    [0.0, 0.0, 0.0, 0.22],
+                    pr.h * 0.5,
+                    0.75,
+                    [14.0, 22.0, 1.85, 0.85],
+                    [1.03, 1.06, 1.15, 0.42],
+                    BackdropTier::Medium,
+                    None,
+                ) {
+                    out.push(el);
+                }
+            }
             if let Some(el) = self.make_frosted_panel(
                 self.lock_id.clone(),
                 self.layout.fullscreen,
@@ -5437,6 +5812,7 @@ impl ShellState {
                 0.0,
                 0.0,
                 [0.0, 0.0, 1.10, 0.0],
+                flat_lens,
                 BackdropTier::Deep,
                 self.lock_elem.as_ref(),
             ) {
@@ -5483,9 +5859,10 @@ impl ShellState {
                 menu_rect_i,
                 popup_tint,
                 no_border,
-                12.0,
+                16.0,
                 0.0,
                 popup_optics,
+                panel_lens,
                 BackdropTier::Medium,
                 self.popup_elem.as_ref(),
             ) {
@@ -5496,7 +5873,7 @@ impl ShellState {
             }
         }
 
-        // Floating OSD Capsule (foreground over Liquid Glass + Drop Shadow)
+        // Floating OSD Capsule (foreground over translucent glass + drop shadow)
         if let Some((rect, buf)) = &self.osd_buf {
             let osd_rect_i = Rectangle::new(
                 (rect.x.round() as i32, rect.y.round() as i32).into(),
@@ -5521,6 +5898,7 @@ impl ShellState {
                 16.0,
                 0.0,
                 panel_optics,
+                panel_lens,
                 BackdropTier::Medium,
                 None,
             ) {
@@ -5540,7 +5918,7 @@ impl ShellState {
             }
         }
 
-        // Floating Notification Toasts (foreground over Liquid Glass + Drop Shadow)
+        // Floating Notification Toasts (foreground over translucent glass + drop shadow)
         if self.overlay != ActiveOverlay::ControlCenter
             && self.overlay != ActiveOverlay::NotificationCenter
             && (self.overlay != ActiveOverlay::LockScreen || self.model.notif_lockscreen)
@@ -5575,6 +5953,7 @@ impl ShellState {
                     14.0,
                     0.0,
                     panel_optics,
+                    panel_lens,
                     BackdropTier::Medium,
                     None,
                 ) {
@@ -5632,6 +6011,7 @@ impl ShellState {
                 0.0,
                 0.5,
                 flat_blur_optics,
+                flat_lens,
                 BackdropTier::Crisp,
                 self.topbar_elem.as_ref(),
             ) {
@@ -5639,7 +6019,7 @@ impl ShellState {
             }
         }
 
-        // Dock UI (with headroom/overhang + dynamic expanding Liquid Glass pill + Drop Shadow)
+        // Dock UI (with headroom/overhang + dynamic expanding frosted glass pill + Drop Shadow)
         if !matches!(self.overlay, ActiveOverlay::Launcher | ActiveOverlay::Overview)
             && self.dock_hide_offset < (self.layout.dock.size.h as f32 + 18.0)
         {
@@ -5694,6 +6074,7 @@ impl ShellState {
                 dock_corner_r,
                 0.0,
                 dock_optics,
+                dock_lens,
                 BackdropTier::Crisp,
                 self.dock_elem.as_ref(),
             ) {
@@ -5707,7 +6088,7 @@ impl ShellState {
             }
         }
 
-        // Overlay (Control Center or Launchpad + Folder Glass) UI + Liquid Glass + Drop Shadow
+        // Overlay (Control Center or Launchpad + Folder Glass) UI + Frosted Backdrop + Drop Shadow
         if self.overlay != ActiveOverlay::ScreenshotSelect {
             if let Some((rect, buf)) = &self.overlay_ui_buf {
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
@@ -5739,6 +6120,7 @@ impl ShellState {
                         14.0,
                         1.5,
                         [8.0, 14.0, 1.15, 0.7],
+                        flat_lens,
                         BackdropTier::Crisp,
                         None,
                     ) {
@@ -5766,6 +6148,7 @@ impl ShellState {
                     theme.geometry.overlay_radius,
                     0.0,
                     cc_optics,
+                    panel_lens,
                     BackdropTier::Medium,
                     None,
                 ) {
@@ -5793,6 +6176,7 @@ impl ShellState {
                     0.0,
                     0.0,
                     flat_blur_optics,
+                    flat_lens,
                     BackdropTier::Deep,
                     self.launcher_elem.as_ref(),
                 ) {
@@ -5817,6 +6201,7 @@ impl ShellState {
                     16.0,
                     0.0,
                     cc_optics,
+                    panel_lens,
                     BackdropTier::Medium,
                     None,
                 ) {
@@ -5849,9 +6234,10 @@ impl ShellState {
                     area,
                     popup_tint,
                     no_border,
-                    16.0,
+                    20.0,
                     0.0,
                     panel_optics,
+                    panel_lens,
                     BackdropTier::Medium,
                     None,
                 ) {
@@ -5862,7 +6248,7 @@ impl ShellState {
                         &mut self.not_resp_shadow_elem,
                         &prog,
                         expand_rect(area, 20, 6),
-                        16.0,
+                        20.0,
                         20.0,
                         0.42,
                         0.65,
@@ -5879,6 +6265,7 @@ impl ShellState {
                     16.0_f32,
                     0.0,
                     cc_optics,
+                    panel_lens,
                     BackdropTier::Medium,
                     self.control_center_elem.as_ref(),
                 ) {
@@ -5894,9 +6281,10 @@ impl ShellState {
                     self.layout.polkit_dialog,
                     popup_tint,
                     no_border,
-                    16.0_f32,
+                    22.0_f32,
                     0.0,
                     panel_optics,
+                    panel_lens,
                     BackdropTier::Medium,
                     self.polkit_elem.as_ref(),
                 ) {
@@ -5915,6 +6303,7 @@ impl ShellState {
                     16.0_f32,
                     0.0,
                     cc_optics,
+                    panel_lens,
                     BackdropTier::Medium,
                     self.nc_elem.as_ref(),
                 ) {
@@ -5946,6 +6335,7 @@ impl ShellState {
                             20.0,
                             0.0,
                             [16.0, 28.0, 1.32, 1.0],
+                            [1.06_f32, 1.15, 1.30, 0.12],
                             BackdropTier::Medium,
                             None,
                         ) {
@@ -5973,6 +6363,7 @@ impl ShellState {
                     0.0,
                     0.0,
                     flat_blur_optics,
+                    flat_lens,
                     BackdropTier::Deep,
                     self.launcher_elem.as_ref(),
                 ) {
@@ -6830,6 +7221,129 @@ mod tests {
         assert!(shell.backdrop_promotion_needed());
         assert!(shell.needs_redraw());
     }
+
+    #[test]
+    fn right_topbar_battery_pct_ethernet_dnd_and_overflow_behave_cleanly() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+
+        let reg_compact = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
+        assert!(!shell.model.show_battery_pct);
+        assert_eq!(reg_compact.dnd_icon.w, 0.0);
+
+        // Enabling DND exposes Focus icon; toggling Battery % widens pill hitbox without moving left menus
+        shell.model.dnd_enabled = true;
+        shell.model.show_battery_pct = true;
+        shell.model.battery_pct = 42;
+        let reg_pct = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
+        assert!(reg_pct.batt_icon.w > reg_compact.batt_icon.w + 15.0);
+        assert!(reg_pct.dnd_icon.w > 0.0);
+        assert_eq!(reg_pct.menus, reg_compact.menus);
+        assert_eq!(reg_pct.app_btn, reg_compact.app_btn);
+        assert_eq!(reg_pct.user_btn, reg_compact.user_btn);
+
+        // Wired Ethernet keeps network slot visible even when Wi-Fi indicator toggle is disabled
+        shell.model.show_wifi = false;
+        shell.model.ethernet_connected = true;
+        let reg_eth = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
+        assert!(reg_eth.wifi_icon.w > 0.0);
+
+        // Overflow chevron collapses tray items beyond 4 and expands cleanly on click
+        let tray: Vec<TrayItem> = (0..6)
+            .map(|i| TrayItem {
+                service: format!("org.test.Tray{i}"),
+                bus_name: format!(":1.{i}"),
+                object_path: "/StatusNotifierItem".into(),
+                id: format!("app-{i}"),
+                title: format!("App {i}"),
+                icon_pixmap: None,
+                menu_path: None,
+                item_is_menu: false,
+            })
+            .collect();
+        shell.set_tray_items(tray);
+        let reg_ov = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
+        assert_eq!(reg_ov.tray_items.len(), 4);
+        assert_eq!(reg_ov.hidden_tray_indices, vec![4, 5]);
+        assert!(reg_ov.overflow_btn.w > 0.0);
+
+        let click_ov = shell.handle_pointer_press(
+            reg_ov.overflow_btn.x + reg_ov.overflow_btn.w * 0.5,
+            reg_ov.overflow_btn.y + 8.0,
+            false,
+            &mut theme,
+        );
+        assert!(click_ov.consumed);
+        assert!(shell.model.tray_overflow_expanded);
+
+        // ToggleBatteryPct popup action syncs model and theme preference
+        let pct_res = shell.execute_popup_action(PopupAction::ToggleBatteryPct, &mut theme);
+        assert!(pct_res.consumed);
+        assert_eq!(pct_res.show_battery_pct_changed, Some(false));
+        assert!(!shell.model.show_battery_pct);
+        assert!(!theme.prefs.show_battery_pct);
+
+        // Exercise TopBar rasterizer with capsule fill states, charging bolt, %, Ethernet, DND, and hover
+        shell.model.show_battery_pct = true;
+        shell.model.battery_charging = true;
+        let (_buf_chg, _) = render_topbar_buffer(
+            &shell.layout,
+            &theme,
+            &mut shell.fonts,
+            &shell.model,
+            ActiveOverlay::ControlCenter,
+            None,
+            None,
+            reg_pct.batt_icon.x + 6.0,
+            12.0,
+        );
+        shell.model.battery_charging = false;
+        shell.model.battery_pct = 15;
+        let (_buf_low, _) = render_topbar_buffer(
+            &shell.layout,
+            &theme,
+            &mut shell.fonts,
+            &shell.model,
+            ActiveOverlay::None,
+            None,
+            None,
+            0.0,
+            0.0,
+        );
+    }
+
+    #[test]
+    fn wireless_signal_tiers_and_proc_parser_behave_accurately() {
+        let sample = "Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link  level  noise |  nwid\n wlan0: 0000   56.  -54.  -256        0\n";
+        let pct = rage_sys::system_info::parse_proc_net_wireless(sample);
+        assert_eq!(pct, 80);
+        assert_eq!(IconKind::wifi_for_signal(true, true, 80), IconKind::Wifi);
+        assert_eq!(IconKind::wifi_for_signal(true, true, 50), IconKind::WifiGood);
+        assert_eq!(IconKind::wifi_for_signal(true, true, 20), IconKind::WifiWeak);
+        assert_eq!(IconKind::wifi_for_signal(false, false, 0), IconKind::WifiOffline);
+    }
+
+    #[test]
+    fn popup_menu_disabled_items_and_reduce_transparency_sync_cleanly() {
+        let mut theme = RageTheme::default();
+        theme.prefs.reduce_transparency = true;
+        let mut shell = ShellState::new(&theme);
+        assert!(shell.model.reduce_transparency);
+
+        let items = vec![
+            PopupMenuItem::header("Actions"),
+            PopupMenuItem::item("Open", PopupAction::ToggleLauncher).with_icon(IconKind::Launcher),
+            PopupMenuItem::disabled("Unavailable").with_icon(IconKind::Clear),
+            PopupMenuItem::separator(),
+            PopupMenuItem::destructive("Delete", PopupAction::EmptyTrash),
+        ];
+        let menu = PopupMenu::new("ctx_test", 100.0, 100.0, 200.0, shell.output_size, items);
+        // Header (row 0) and disabled item (row 2) must not dispatch click targets
+        assert_eq!(menu.item_index_at(140.0, 106.0 + 10.0), None);
+        assert_eq!(menu.item_index_at(140.0, 106.0 + 26.0 + 10.0), Some(1));
+        assert_eq!(menu.item_index_at(140.0, 106.0 + 52.0 + 10.0), None);
+        let _buf = render_popup_menu_buffer(&menu, &theme, &mut shell.fonts, 140.0, 106.0 + 36.0);
+    }
 }
 
 /// Parses FreeDesktop `[key, label, ...]` action pairs, filtering blank labels.
@@ -6949,6 +7463,7 @@ fn humanize_app_id(raw: &str) -> String {
 fn apply_theme_prefs_to_model(model: &mut ShellModel, theme: &RageTheme) {
     let clock_changed = model.clock_24h != theme.prefs.clock_24h;
     model.show_battery = theme.prefs.show_battery;
+    model.show_battery_pct = theme.prefs.show_battery_pct;
     model.show_wifi = theme.prefs.show_wifi;
     model.show_search = theme.prefs.show_search;
     model.clock_24h = theme.prefs.clock_24h;
@@ -6956,6 +7471,7 @@ fn apply_theme_prefs_to_model(model: &mut ShellModel, theme: &RageTheme) {
     model.notif_banners = theme.prefs.notif_banners;
     model.notif_lockscreen = theme.prefs.notif_lockscreen;
     model.night_color = theme.prefs.night_color;
+    model.reduce_transparency = theme.prefs.reduce_transparency;
     if clock_changed {
         model.clock_text = current_clock_label_fmt(model.clock_24h);
     }

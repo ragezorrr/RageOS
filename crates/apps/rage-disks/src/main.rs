@@ -74,11 +74,14 @@ impl RageApp for DisksApp {
                 size: 13.0,
                 secondary: true,
             },
-            Widget::Button {
+            Widget::GlassButton {
                 rect: Rect::new(ctx.width - 104.0, top, 90.0, 28.0),
                 id: "refresh".into(),
                 label: "Refresh".into(),
-                primary: true,
+                tint: Some(self.theme.palette().accent),
+                icon: None,
+                destructive: false,
+                loading: false,
             },
         ]
     }

@@ -368,6 +368,68 @@ impl<'a> Canvas<'a> {
         self.pixels[idx + 3] = to_u8(out_a);
     }
 
+    /// Masks pixels outside the rounded window boundary across the 4 corner regions
+    /// without altering interior or already anti-aliased edge pixels.
+    pub fn clip_to_window_shape(&mut self, radius: f32, continuous: bool) {
+        if radius <= 0.0 || self.width <= 0 || self.height <= 0 {
+            return;
+        }
+        let w = self.width as f32;
+        let h = self.height as f32;
+        let half_w = w * 0.5;
+        let half_h = h * 0.5;
+        let cx = half_w;
+        let cy = half_h;
+        let ext = (if continuous { radius * 1.5 } else { radius })
+            .clamp(0.0, half_w.min(half_h))
+            .ceil() as i32
+            + 2;
+
+        let y_top_end = ext.min(self.height);
+        let y_bot_start = (self.height - ext).max(y_top_end);
+        let x_left_end = ext.min(self.width);
+        let x_right_start = (self.width - ext).max(x_left_end);
+
+        for (y0, y1) in [(0, y_top_end), (y_bot_start, self.height)] {
+            for py in y0..y1 {
+                for (x0, x1) in [(0, x_left_end), (x_right_start, self.width)] {
+                    for px in x0..x1 {
+                        let d = superellipse_box_sdf(
+                            px as f32 + 0.5 - cx,
+                            py as f32 + 0.5 - cy,
+                            half_w,
+                            half_h,
+                            radius,
+                            continuous,
+                        );
+                        let idx = ((py * self.width + px) * 4) as usize;
+                        if idx + 4 > self.pixels.len() {
+                            continue;
+                        }
+                        if d >= 0.75 {
+                            self.pixels[idx] = 0;
+                            self.pixels[idx + 1] = 0;
+                            self.pixels[idx + 2] = 0;
+                            self.pixels[idx + 3] = 0;
+                        } else if d > -0.25 {
+                            let cov = (0.75 - d).clamp(0.0, 1.0);
+                            let cur_a = self.pixels[idx + 3] as f32 / 255.0;
+                            if cur_a > cov && cur_a > 0.001 {
+                                let ratio = cov / cur_a;
+                                self.pixels[idx] = to_u8((self.pixels[idx] as f32 / 255.0) * ratio);
+                                self.pixels[idx + 1] =
+                                    to_u8((self.pixels[idx + 1] as f32 / 255.0) * ratio);
+                                self.pixels[idx + 2] =
+                                    to_u8((self.pixels[idx + 2] as f32 / 255.0) * ratio);
+                                self.pixels[idx + 3] = to_u8(cov);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Draws an anti-aliased circular rounded rectangle.
     pub fn fill_rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: Color) {
         self.fill_rect_shaped(x, y, w, h, radius, false, color);
@@ -978,9 +1040,9 @@ impl<'a> Canvas<'a> {
 
                 if d > -0.8 {
                     let rim_alpha = if dark_mode {
-                        0.45 * (1.0 - (v - 0.5).abs() * 0.5)
+                        0.26 * (1.0 - (v - 0.5).abs() * 0.5)
                     } else {
-                        0.10 + 0.20 * (1.0 - (v * 2.0 - 1.0).abs())
+                        0.05 + 0.09 * (1.0 - (v * 2.0 - 1.0).abs())
                     };
                     let outer = (0.75 - d).clamp(0.0, 1.0);
                     let inner = (0.75 - (d + 0.65)).clamp(0.0, 1.0);
@@ -1434,6 +1496,69 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draws a soft external drop shadow around a capsule/rounded-pill without darkening its transparent interior.
+    pub fn draw_outer_pill_shadow(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        spread: i32,
+        offset_y: f32,
+        peak_alpha: f32,
+        clear_interior: bool,
+    ) {
+        if spread <= 0 || w <= 0.0 || h <= 0.0 || peak_alpha <= 0.001 {
+            return;
+        }
+        let s_f = spread as f32;
+        let cx = x + w * 0.5;
+        let cy = y + h * 0.5;
+        let sh_cy = cy + offset_y;
+        let half_w = w * 0.5;
+        let half_h = h * 0.5;
+
+        let min_x = ((x - s_f).floor() as i32 - 1).max(self.clip.0);
+        let min_y = ((y + offset_y.min(0.0) - s_f).floor() as i32 - 1).max(self.clip.1);
+        let max_x = ((x + w + s_f).ceil() as i32 + 1).min(self.clip.2 - 1);
+        let max_y = ((y + offset_y.max(0.0) + h + s_f).ceil() as i32 + 1).min(self.clip.3 - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        let black = Color::from_rgba8(0, 0, 0, 255);
+        let cont = radius < half_w.min(half_h) - 0.5;
+        for py in min_y..=max_y {
+            let p_y = py as f32 + 0.5;
+            for px in min_x..=max_x {
+                let p_x = px as f32 + 0.5;
+                let d_self = superellipse_box_sdf(p_x - cx, p_y - cy, half_w, half_h, radius, cont);
+                if clear_interior {
+                    if d_self <= -0.5 {
+                        continue;
+                    }
+                } else if d_self <= -1.5 {
+                    continue;
+                }
+                let d_sh = superellipse_box_sdf(p_x - cx, p_y - sh_cy, half_w, half_h, radius, cont);
+                if d_sh >= s_f {
+                    continue;
+                }
+                let t = (1.0 - d_sh.max(0.0) / s_f).clamp(0.0, 1.0);
+                let mask = if clear_interior {
+                    (d_self + 0.5).clamp(0.0, 1.0)
+                } else {
+                    1.0
+                };
+                let alpha = peak_alpha * (t * t) * mask;
+                if alpha > 0.002 {
+                    self.blend_pixel(px, py, black, alpha);
+                }
+            }
+        }
+    }
+
     /// Draws UTF-8 text baseline-aligned near `(x, baseline_y)` in Regular weight.
     pub fn draw_text(
         &mut self,
@@ -1753,6 +1878,35 @@ mod tests {
                 "byte mismatch at {idx}: opt={a} ref={b}"
             );
         }
+    }
+
+    #[test]
+    fn clip_to_window_shape_clears_outer_corners_and_preserves_interior() {
+        let (w, h) = (120, 80);
+        let mut buf = vec![255u8; (w * h * 4) as usize];
+        {
+            let mut canvas = Canvas::new(w, h, &mut buf);
+            canvas.clip_to_window_shape(16.0, true);
+        }
+        let px_at = |x: i32, y: i32| -> [u8; 4] {
+            let idx = ((y * w + x) * 4) as usize;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+        assert_eq!(px_at(0, 0), [0, 0, 0, 0]);
+        assert_eq!(px_at(w - 1, 0), [0, 0, 0, 0]);
+        assert_eq!(px_at(0, h - 1), [0, 0, 0, 0]);
+        assert_eq!(px_at(w - 1, h - 1), [0, 0, 0, 0]);
+        assert_eq!(px_at(60, 40)[3], 255);
+
+        let mut shaped = vec![0u8; (w * h * 4) as usize];
+        let before;
+        {
+            let mut canvas = Canvas::new(w, h, &mut shaped);
+            canvas.fill_continuous_rect(0.0, 0.0, w as f32, h as f32, 16.0, Color::from_rgb_hex(0xFFFFFF));
+            before = canvas.pixels.to_vec();
+            canvas.clip_to_window_shape(16.0, true);
+        }
+        assert_eq!(shaped, before);
     }
 
     #[test]

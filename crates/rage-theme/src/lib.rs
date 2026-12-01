@@ -299,6 +299,7 @@ impl Default for ShellMetrics {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopPrefs {
     pub show_battery: bool,
+    pub show_battery_pct: bool,
     pub show_wifi: bool,
     pub show_search: bool,
     pub clock_24h: bool,
@@ -306,6 +307,7 @@ pub struct DesktopPrefs {
     pub notif_banners: bool,
     pub notif_lockscreen: bool,
     pub night_color: bool,
+    pub reduce_transparency: bool,
     pub natural_scroll: bool,
     pub tap_to_click: bool,
     pub pointer_speed: u8,
@@ -316,6 +318,7 @@ impl Default for DesktopPrefs {
     fn default() -> Self {
         Self {
             show_battery: true,
+            show_battery_pct: false,
             show_wifi: true,
             show_search: true,
             clock_24h: true,
@@ -323,6 +326,7 @@ impl Default for DesktopPrefs {
             notif_banners: true,
             notif_lockscreen: true,
             night_color: false,
+            reduce_transparency: false,
             natural_scroll: true,
             tap_to_click: true,
             pointer_speed: 50,
@@ -382,7 +386,7 @@ pub fn theme_config_path() -> Option<std::path::PathBuf> {
 /// Serializes `RageTheme` into the canonical key=value `theme.conf` format.
 pub fn serialize_theme_conf(theme: &RageTheme) -> String {
     format!(
-        "dark_mode={}\naccent={}\ndock_floating={}\ndock_auto_hide={}\ndock_magnify={}\ndock_icon_size={}\nbuttons_left={}\ncolored_window_controls={}\nwallpaper={}\nshow_battery={}\nshow_wifi={}\nshow_search={}\nclock_24h={}\ndnd_enabled={}\nnotif_banners={}\nnotif_lockscreen={}\nnight_color={}\nnatural_scroll={}\ntap_to_click={}\npointer_speed={}\ndisplay_scale_pct={}\n",
+        "dark_mode={}\naccent={}\ndock_floating={}\ndock_auto_hide={}\ndock_magnify={}\ndock_icon_size={}\nbuttons_left={}\ncolored_window_controls={}\nwallpaper={}\nshow_battery={}\nshow_battery_pct={}\nshow_wifi={}\nshow_search={}\nclock_24h={}\ndnd_enabled={}\nnotif_banners={}\nnotif_lockscreen={}\nnight_color={}\nreduce_transparency={}\nnatural_scroll={}\ntap_to_click={}\npointer_speed={}\ndisplay_scale_pct={}\n",
         matches!(theme.mode, ThemeMode::Dark),
         theme.accent as u8,
         matches!(theme.shell.dock_style, DockStyle::Floating),
@@ -393,6 +397,7 @@ pub fn serialize_theme_conf(theme: &RageTheme) -> String {
         theme.geometry.colored_window_controls,
         theme.wallpaper_path,
         theme.prefs.show_battery,
+        theme.prefs.show_battery_pct,
         theme.prefs.show_wifi,
         theme.prefs.show_search,
         theme.prefs.clock_24h,
@@ -400,6 +405,7 @@ pub fn serialize_theme_conf(theme: &RageTheme) -> String {
         theme.prefs.notif_banners,
         theme.prefs.notif_lockscreen,
         theme.prefs.night_color,
+        theme.prefs.reduce_transparency,
         theme.prefs.natural_scroll,
         theme.prefs.tap_to_click,
         theme.prefs.pointer_speed,
@@ -454,6 +460,7 @@ pub fn parse_theme_conf(raw: &str) -> RageTheme {
             "colored_window_controls" => theme.geometry.colored_window_controls = val == "true",
             "wallpaper" if !val.is_empty() => theme.wallpaper_path = val.to_string(),
             "show_battery" => theme.prefs.show_battery = val == "true",
+            "show_battery_pct" => theme.prefs.show_battery_pct = val == "true",
             "show_wifi" => theme.prefs.show_wifi = val == "true",
             "show_search" => theme.prefs.show_search = val == "true",
             "clock_24h" => theme.prefs.clock_24h = val == "true",
@@ -461,6 +468,7 @@ pub fn parse_theme_conf(raw: &str) -> RageTheme {
             "notif_banners" => theme.prefs.notif_banners = val == "true",
             "notif_lockscreen" => theme.prefs.notif_lockscreen = val == "true",
             "night_color" => theme.prefs.night_color = val == "true",
+            "reduce_transparency" => theme.prefs.reduce_transparency = val == "true",
             "natural_scroll" => theme.prefs.natural_scroll = val == "true",
             "tap_to_click" => theme.prefs.tap_to_click = val == "true",
             "pointer_speed" => {

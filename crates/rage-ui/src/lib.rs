@@ -25,4 +25,7 @@ pub use media::{
 };
 pub use rage_proto::ThemeSnapshot;
 pub use smithay_client_toolkit::seat::keyboard::Keysym;
-pub use widgets::{ActionValue, Rect, UiInteraction, Widget, WidgetAction, WindowOp};
+pub use widgets::{
+    draw_glass_pill_lens, draw_radial_spinner, ActionValue, Rect, UiInteraction, Widget,
+    WidgetAction, WindowOp,
+};

@@ -7,9 +7,9 @@ use std::time::Instant;
 use rage_sys::desktop_apps::DesktopEntry;
 use rage_theme::{Color, RageTheme, ThemeMode};
 use rage_ui::{
-    draw_desktop_app_icon, draw_desktop_app_icon_cached, draw_glyph_icon, draw_squircle_icon,
-    draw_squircle_icon_cached, render_auth_screen, AuthModel, Canvas, FontCache, IconKind,
-    PremulImage, Rect, UiInteraction,
+    draw_desktop_app_icon, draw_desktop_app_icon_cached, draw_glass_pill_lens, draw_glyph_icon,
+    draw_squircle_icon, draw_squircle_icon_cached, render_auth_screen, AuthModel, Canvas,
+    FontCache, IconKind, PremulImage, Rect, UiInteraction,
 };
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
@@ -33,10 +33,13 @@ pub struct TopBarRegions {
     pub app_btn: Rect,
     pub menus: Vec<(String, Rect)>,
     pub tray_items: Vec<(usize, Rect)>,
+    pub hidden_tray_indices: Vec<usize>,
+    pub overflow_btn: Rect,
     pub kbd_btn: Rect,
     pub tray_cluster: Rect,
     pub batt_icon: Rect,
     pub wifi_icon: Rect,
+    pub dnd_icon: Rect,
     pub search_icon: Rect,
     pub cc_icon: Rect,
     pub clock_btn: Rect,
@@ -65,55 +68,103 @@ impl TopBarRegions {
         }
 
         let clock_w = fonts.measure_width_tabular(&model.clock_text, 13.0, false);
-        let clock_btn = Rect::new((w - clock_w - 20.0).max(mx + 12.0), pill_y, clock_w + 12.0, pill_h);
+        let clock_btn = Rect::new((w - clock_w - 22.0).max(mx + 12.0), pill_y, clock_w + 16.0, pill_h);
 
         let cc_icon = Rect::new(clock_btn.x - 32.0, pill_y, 30.0, pill_h);
         let mut cursor_x = cc_icon.x;
         let search_icon = if model.show_search {
-            cursor_x -= 32.0;
-            Rect::new(cursor_x, pill_y, 30.0, pill_h)
+            cursor_x -= 30.0;
+            Rect::new(cursor_x, pill_y, 28.0, pill_h)
         } else {
             Rect::new(cursor_x, pill_y, 0.0, 0.0)
         };
-        let wifi_icon = if model.show_wifi {
-            cursor_x -= 32.0;
-            Rect::new(cursor_x, pill_y, 30.0, pill_h)
+        let dnd_icon = if model.dnd_enabled {
+            cursor_x -= 28.0;
+            Rect::new(cursor_x, pill_y, 26.0, pill_h)
+        } else {
+            Rect::new(cursor_x, pill_y, 0.0, 0.0)
+        };
+        let wifi_icon = if model.show_wifi || model.ethernet_connected {
+            cursor_x -= 30.0;
+            Rect::new(cursor_x, pill_y, 28.0, pill_h)
         } else {
             Rect::new(cursor_x, pill_y, 0.0, 0.0)
         };
         let batt_icon = if model.show_battery {
-            cursor_x -= 34.0;
-            Rect::new(cursor_x, pill_y, 32.0, pill_h)
+            let pct_w = if model.show_battery_pct {
+                let pct_str = format!("{}%", model.battery_pct.min(100));
+                fonts.measure_width_tabular(&pct_str, 11.5, false) + 5.0
+            } else {
+                0.0
+            };
+            let bw = (pct_w + 33.0).ceil();
+            cursor_x -= bw + 2.0;
+            Rect::new(cursor_x, pill_y, bw, pill_h)
         } else {
             Rect::new(cursor_x, pill_y, 0.0, 0.0)
         };
         let tray_x = cursor_x;
-        let tray_cluster = Rect::new(tray_x, pill_y, clock_btn.x - tray_x - 2.0, pill_h);
+        let tray_cluster = Rect::new(tray_x, pill_y, (clock_btn.x - tray_x - 2.0).max(0.0), pill_h);
 
         let kbd_tw = fonts.measure_width_bold(&model.keyboard_layout, 11.5);
         let kbd_w = (kbd_tw + 14.0).max(28.0);
-        let kbd_btn = Rect::new(tray_cluster.x - kbd_w - 6.0, pill_y, kbd_w, pill_h);
+        let kbd_btn = Rect::new((tray_cluster.x - kbd_w - 6.0).max(mx + 8.0), pill_y, kbd_w, pill_h);
 
         let mut tray_items = Vec::new();
+        let mut hidden_tray_indices = Vec::new();
+        let total_tray = model.tray_items.len();
+        let inline_cap = if model.tray_overflow_expanded || total_tray <= 4 {
+            total_tray.min(10)
+        } else {
+            4
+        };
         let mut tx = kbd_btn.x - 4.0;
-        for idx in 0..model.tray_items.len().min(8) {
-            let badge_w = 28.0;
-            tx -= badge_w + 2.0;
-            if tx <= mx + 10.0 {
+        let badge_w = 26.0;
+        for idx in 0..total_tray {
+            if tray_items.len() >= inline_cap {
+                hidden_tray_indices.extend(idx..total_tray);
                 break;
             }
+            let next_tx = tx - (badge_w + 2.0);
+            let min_left = if idx + 1 < total_tray || model.tray_overflow_expanded {
+                mx + 38.0
+            } else {
+                mx + 12.0
+            };
+            if next_tx <= min_left {
+                hidden_tray_indices.extend(idx..total_tray);
+                break;
+            }
+            tx = next_tx;
             tray_items.push((idx, Rect::new(tx, pill_y, badge_w, pill_h)));
         }
+
+        let overflow_btn = if !hidden_tray_indices.is_empty()
+            || (model.tray_overflow_expanded && total_tray > 4)
+        {
+            let ov_w = 22.0;
+            let ov_x = (tx - ov_w - 2.0).max(mx + 8.0);
+            if ov_x + ov_w <= kbd_btn.x {
+                Rect::new(ov_x, pill_y, ov_w, pill_h)
+            } else {
+                Rect::new(cursor_x, pill_y, 0.0, 0.0)
+            }
+        } else {
+            Rect::new(cursor_x, pill_y, 0.0, 0.0)
+        };
 
         Self {
             user_btn,
             app_btn,
             menus,
             tray_items,
+            hidden_tray_indices,
+            overflow_btn,
             kbd_btn,
             tray_cluster,
             batt_icon,
             wifi_icon,
+            dnd_icon,
             search_icon,
             cc_icon,
             clock_btn,
@@ -154,8 +205,150 @@ pub fn render_topbar_scrim(width: i32, top_light_fg: bool) -> MemoryRenderBuffer
     MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
 }
 
+/// Draws double chevrons (`»` when collapsed / overflowing, `«` when expanded) inside `r`.
+fn draw_topbar_overflow_chevrons(
+    canvas: &mut Canvas<'_>,
+    r: Rect,
+    cy: f32,
+    expanded: bool,
+    fg: Color,
+    shadow: Option<Color>,
+) {
+    let cx = (r.x + r.w * 0.5).round();
+    let dy = 3.2_f32;
+    let dx = 2.4_f32;
+    let offsets = [-2.2_f32, 2.2_f32];
+    let dir = if expanded { -1.0_f32 } else { 1.0_f32 };
+    let draw_pair = |c: &mut Canvas<'_>, y_off: f32, col: Color| {
+        let y0 = cy + y_off;
+        for ox in offsets {
+            let tip_x = cx + ox + dir * dx * 0.5;
+            let tail_x = cx + ox - dir * dx * 0.5;
+            c.draw_line(tail_x, y0 - dy, tip_x, y0, 1.4, col);
+            c.draw_line(tip_x, y0, tail_x, y0 + dy, 1.4, col);
+        }
+    };
+    if let Some(sh) = shadow {
+        draw_pair(canvas, 1.0, sh);
+    }
+    draw_pair(canvas, 0.0, fg);
+}
+
+/// Draws the pill-shaped battery capsule with dynamic fill %, state color, charging bolt, and optional `%`.
+fn draw_topbar_battery_capsule(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    r: Rect,
+    cy: f32,
+    baseline: f32,
+    model: &ShellModel,
+    fg: Color,
+    shadow: Option<Color>,
+) {
+    let pct = model.battery_pct.min(100);
+    let bw = 21.0_f32;
+    let bh = 11.4_f32;
+    let cap_y = (cy - bh * 0.5).round();
+    let cap_x = if model.show_battery_pct {
+        let pct_str = format!("{pct}%");
+        let pct_w = fonts.measure_width_tabular(&pct_str, 11.5, false);
+        let tx = r.x + 6.0;
+        if let Some(sh) = shadow {
+            canvas.draw_text_tabular(fonts, &pct_str, tx, baseline + 1.0, 11.5, sh, false);
+        }
+        canvas.draw_text_tabular(fonts, &pct_str, tx, baseline, 11.5, fg, false);
+        (tx + pct_w + 4.5).round()
+    } else {
+        (r.x + (r.w - (bw + 2.3)) * 0.5).round()
+    };
+
+    let low_discharging = !model.battery_charging && pct <= 20;
+    let power_saver = model.power_profile.eq_ignore_ascii_case("power-saver");
+    let rad = 3.5_f32;
+    let track_col = if low_discharging {
+        Color::from_rgba8(255, 59, 48, 92)
+    } else {
+        fg.with_alpha(fg.a * 0.36)
+    };
+    let tip_col = fg.with_alpha(fg.a * 0.48);
+
+    canvas.fill_rounded_rect(cap_x + bw + 0.9, cy - 2.1, 1.5, 4.2, 0.75, tip_col);
+
+    let fill_w = if pct == 0 {
+        0.0
+    } else if pct >= 99 {
+        bw
+    } else {
+        (bw * (pct as f32 / 100.0)).clamp(3.2, bw)
+    };
+    let fill_col = if low_discharging {
+        Color::from_rgb_hex(0xFF3B30)
+    } else if power_saver {
+        if model.top_light_fg {
+            Color::from_rgb_hex(0xFFD60A)
+        } else {
+            Color::from_rgb_hex(0xD99B00)
+        }
+    } else if model.battery_charging {
+        if model.top_light_fg {
+            Color::from_rgb_hex(0x30D158)
+        } else {
+            Color::from_rgb_hex(0x248A3D)
+        }
+    } else {
+        fg
+    };
+
+    if fill_w >= bw {
+        canvas.fill_continuous_rect(cap_x, cap_y, bw, bh, rad, fill_col);
+    } else {
+        if fill_w > 0.0 {
+            canvas.fill_rect_clipped_rounded(
+                cap_x,
+                cap_y,
+                fill_w,
+                bh,
+                cap_x,
+                cap_y,
+                bw,
+                bh,
+                rad,
+                true,
+                fill_col,
+            );
+        }
+        if bw - fill_w > 0.0 {
+            canvas.fill_rect_clipped_rounded(
+                cap_x + fill_w,
+                cap_y,
+                bw - fill_w,
+                bh,
+                cap_x,
+                cap_y,
+                bw,
+                bh,
+                rad,
+                true,
+                track_col,
+            );
+        }
+    }
+
+    if model.battery_charging {
+        let bx = cap_x + bw * 0.5;
+        let by = cap_y + bh * 0.5;
+        let halo = Color::from_rgba8(0, 0, 0, 145);
+        let bolt = Color::from_rgb_hex(0xFFFFFF);
+        canvas.fill_triangle((bx + 1.0, by - 4.6), (bx - 2.8, by + 0.7), (bx + 0.4, by + 0.7), halo);
+        canvas.fill_triangle((bx - 1.0, by + 4.6), (bx + 2.8, by - 0.7), (bx - 0.4, by - 0.7), halo);
+        canvas.fill_triangle((bx + 0.7, by - 3.9), (bx - 2.2, by + 0.35), (bx + 0.3, by + 0.35), bolt);
+        canvas.fill_triangle((bx - 0.7, by + 3.9), (bx + 2.2, by - 0.35), (bx - 0.3, by - 0.35), bolt);
+    }
+}
+
 /// Rasterizes the 32px TopBar with adaptive foreground contrast, user avatar, Global Menu,
-/// status icons + battery %, and right-aligned tabular clock.
+/// right-side status capsules (overflow chevron, layout, pill battery, Wi-Fi/Ethernet, Focus,
+/// Search, Control Center), and right-aligned tabular clock.
 pub fn render_topbar_buffer(
     layout: &ShellLayout,
     theme: &RageTheme,
@@ -164,8 +357,8 @@ pub fn render_topbar_buffer(
     overlay: ActiveOverlay,
     open_menu: Option<&PopupMenu>,
     user_avatar: Option<&PremulImage>,
-    _pointer_x: f32,
-    _pointer_y: f32,
+    pointer_x: f32,
+    pointer_y: f32,
 ) -> (MemoryRenderBuffer, TopBarRegions) {
     let w = layout.topbar.size.w.max(1);
     let h = layout.topbar.size.h.max(1);
@@ -238,15 +431,43 @@ pub fn render_topbar_buffer(
         canvas.draw_text(fonts, label, r.x + 9.0, baseline, 13.0, fg);
     }
 
-    // 3b. StatusNotifier Tray Items + Keyboard Layout Pill
+    let bar_hovered = pointer_y >= 0.0 && pointer_y <= h as f32;
+    let draw_right_pill = |c: &mut Canvas<'_>, r: Rect, active: bool| {
+        if r.w <= 0.0 {
+            return;
+        }
+        let rad = (r.h * 0.45).max(8.0);
+        if active {
+            c.fill_continuous_rect(r.x, r.y, r.w, r.h, rad, pill_fill);
+        } else if bar_hovered && r.contains(pointer_x, pointer_y) {
+            c.fill_continuous_rect(
+                r.x,
+                r.y,
+                r.w,
+                r.h,
+                rad,
+                pill_fill.with_alpha(pill_fill.a * 0.55),
+            );
+        }
+    };
+
+    // 3b. Overflow Chevron + StatusNotifier Tray Items + Keyboard Layout Pill
+    if reg.overflow_btn.w > 0.0 {
+        let ov_active = menu_tag == Some("tray_overflow")
+            || (model.tray_overflow_expanded && reg.hidden_tray_indices.is_empty());
+        draw_right_pill(&mut canvas, reg.overflow_btn, ov_active);
+        let expanded_dir = model.tray_overflow_expanded && reg.hidden_tray_indices.is_empty();
+        draw_topbar_overflow_chevrons(&mut canvas, reg.overflow_btn, cy, expanded_dir, fg, shadow);
+    }
+
     for (idx, r) in &reg.tray_items {
         let Some(item) = model.tray_items.get(*idx) else {
             continue;
         };
         let tag = format!("tray:{}", item.service);
-        draw_pill(&mut canvas, *r, menu_tag == Some(tag.as_str()));
+        draw_right_pill(&mut canvas, *r, menu_tag == Some(tag.as_str()));
         if let Some(img) = &item.icon_pixmap {
-            let icon_px = 18.0_f32;
+            let icon_px = 17.0_f32;
             let ix = (r.x + (r.w - icon_px) * 0.5).round();
             let iy = (r.y + (r.h - icon_px) * 0.5).round();
             canvas.blit_premul_bgra(ix, iy, icon_px, icon_px, img, 1.0);
@@ -273,7 +494,7 @@ pub fn render_topbar_buffer(
                 None
             };
             if let Some(kind) = glyph {
-                draw_glyph_icon(&mut canvas, (r.x + r.w * 0.5).round(), cy.round(), 17.0, kind, fg);
+                draw_glyph_icon(&mut canvas, (r.x + r.w * 0.5).round(), cy.round(), 16.5, kind, fg);
             } else {
                 let init = label
                     .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
@@ -295,37 +516,18 @@ pub fn render_topbar_buffer(
         }
     }
 
-    draw_pill(&mut canvas, reg.kbd_btn, false);
+    draw_right_pill(&mut canvas, reg.kbd_btn, false);
     let kbd_tw = fonts.measure_width_bold(&model.keyboard_layout, 11.5);
     let kbd_tx = reg.kbd_btn.x + (reg.kbd_btn.w - kbd_tw) * 0.5;
     if let Some(sh) = shadow {
-        canvas.draw_text_bold(fonts, &model.keyboard_layout, kbd_tx, baseline + 0.5, 11.5, sh);
+        canvas.draw_text_bold(fonts, &model.keyboard_layout, kbd_tx, baseline + 1.0, 11.5, sh);
     }
-    canvas.draw_text_bold(fonts, &model.keyboard_layout, kbd_tx, baseline - 0.5, 11.5, fg);
+    canvas.draw_text_bold(fonts, &model.keyboard_layout, kbd_tx, baseline, 11.5, fg);
 
-    // 4. Status Icons (Battery, Wi-Fi, Search, Control Center)
+    // 4. Right Status Cluster (Battery Capsule, Wi-Fi/Ethernet, Focus/DND, Search, Control Center)
     let cc_open = overlay == ActiveOverlay::ControlCenter;
     let search_open = overlay == ActiveOverlay::Launcher;
-    if cc_open {
-        canvas.fill_continuous_rect(
-            reg.cc_icon.x - 2.0,
-            reg.cc_icon.y,
-            reg.cc_icon.w + 4.0,
-            reg.cc_icon.h,
-            8.0,
-            pill_fill,
-        );
-    }
-    if search_open {
-        canvas.fill_continuous_rect(
-            reg.search_icon.x - 2.0,
-            reg.search_icon.y,
-            reg.search_icon.w + 4.0,
-            reg.search_icon.h,
-            8.0,
-            pill_fill,
-        );
-    }
+    let notif_open = overlay == ActiveOverlay::NotificationCenter;
 
     let draw_icon = |c: &mut Canvas<'_>, r: Rect, kind: IconKind, size: f32, enabled: bool| {
         let col = if enabled { fg } else { dim_fg };
@@ -333,30 +535,37 @@ pub fn render_topbar_buffer(
         draw_glyph_icon(c, icx, cy.round(), size, kind, col);
     };
 
-    let batt_kind = if model.battery_charging {
-        IconKind::BatteryCharging
-    } else {
-        IconKind::Battery
-    };
     if model.show_battery {
-        draw_pill(&mut canvas, reg.batt_icon, menu_tag == Some("battery"));
-        draw_icon(&mut canvas, reg.batt_icon, batt_kind, 21.0, true);
+        draw_right_pill(&mut canvas, reg.batt_icon, menu_tag == Some("battery"));
+        draw_topbar_battery_capsule(&mut canvas, fonts, reg.batt_icon, cy, baseline, model, fg, shadow);
     }
-    if model.show_wifi {
-        draw_pill(&mut canvas, reg.wifi_icon, menu_tag == Some("wifi"));
-        draw_icon(&mut canvas, reg.wifi_icon, IconKind::Wifi, 19.0, model.wifi_enabled);
+    if model.show_wifi || model.ethernet_connected {
+        draw_right_pill(&mut canvas, reg.wifi_icon, menu_tag == Some("wifi"));
+        let net_kind = if model.ethernet_connected {
+            IconKind::Ethernet
+        } else {
+            IconKind::wifi_for_signal(model.wifi_enabled, model.wifi_connected, model.wifi_signal_pct)
+        };
+        let net_enabled = model.ethernet_connected || model.wifi_enabled;
+        draw_icon(&mut canvas, reg.wifi_icon, net_kind, 17.5, net_enabled);
+    }
+    if model.dnd_enabled {
+        draw_right_pill(&mut canvas, reg.dnd_icon, false);
+        draw_icon(&mut canvas, reg.dnd_icon, IconKind::DarkMode, 15.5, true);
     }
     if model.show_search {
-        draw_icon(&mut canvas, reg.search_icon, IconKind::Search, 18.5, true);
+        draw_right_pill(&mut canvas, reg.search_icon, search_open);
+        draw_icon(&mut canvas, reg.search_icon, IconKind::Search, 16.5, true);
     }
-    draw_icon(&mut canvas, reg.cc_icon, IconKind::ControlCenter, 18.5, true);
+    draw_right_pill(&mut canvas, reg.cc_icon, cc_open);
+    draw_icon(&mut canvas, reg.cc_icon, IconKind::ControlCenter, 17.5, true);
 
     // 5. Tabular Clock on far right ("Thu Nov 26  11:32")
-    draw_pill(&mut canvas, reg.clock_btn, menu_tag == Some("clock"));
+    draw_right_pill(&mut canvas, reg.clock_btn, notif_open || menu_tag == Some("clock"));
     if let Some(sh) = shadow {
-        canvas.draw_text_tabular(fonts, &model.clock_text, reg.clock_btn.x + 7.0, baseline + 1.0, 13.0, sh, false);
+        canvas.draw_text_tabular(fonts, &model.clock_text, reg.clock_btn.x + 8.0, baseline + 1.0, 13.0, sh, false);
     }
-    canvas.draw_text_tabular(fonts, &model.clock_text, reg.clock_btn.x + 7.0, baseline, 13.0, fg, false);
+    canvas.draw_text_tabular(fonts, &model.clock_text, reg.clock_btn.x + 8.0, baseline, 13.0, fg, false);
     if model.notif_unread_count > 0 {
         let pal = theme.palette();
         let dot_col = if model.dnd_enabled {
@@ -365,9 +574,9 @@ pub fn render_topbar_buffer(
             pal.accent
         };
         canvas.fill_circle(
-            reg.clock_btn.x + reg.clock_btn.w - 3.5,
+            reg.clock_btn.x + reg.clock_btn.w - 4.0,
             reg.clock_btn.y + 6.5,
-            2.5,
+            2.4,
             dot_col,
         );
     }
@@ -613,6 +822,7 @@ pub fn render_dock_buffer(
             let tw = fonts.measure_width(label, 12.5);
             let pill_w = (tw + 22.0).max(40.0);
             let pill_h = 26.0;
+            let rad = pill_h * 0.5;
             let px = (cx - pill_w * 0.5).clamp(6.0, (w as f32 - pill_w - 6.0).max(6.0));
             let py = (hovered_iy - pill_h - 10.0).clamp(2.0, (h as f32 - pill_h - 8.0).max(2.0));
             let is_dark = matches!(theme.mode, ThemeMode::Dark);
@@ -621,10 +831,27 @@ pub fn render_dock_buffer(
             } else {
                 Color::from_rgba8(245, 247, 250, 235)
             };
-            canvas.fill_continuous_rect(px, py + 1.5, pill_w, pill_h, 9.0, Color::from_rgba8(0, 0, 0, 38));
-            canvas.fill_continuous_rect(px, py, pill_w, pill_h, 9.0, bg);
-            canvas.stroke_continuous_rect(px, py, pill_w, pill_h, 9.0, 0.75, palette.shell_border);
-            let ax = cx.clamp(px + 10.0, px + pill_w - 10.0);
+            canvas.draw_outer_pill_shadow(px, py, pill_w, pill_h, rad, 5, 2.0, 0.14, true);
+            canvas.fill_rounded_rect(px, py, pill_w, pill_h, rad, bg);
+            canvas.stroke_rounded_rect(
+                px,
+                py,
+                pill_w,
+                pill_h,
+                rad,
+                0.75,
+                Color::from_rgba8(0, 0, 0, if is_dark { 50 } else { 18 }),
+            );
+            canvas.stroke_rounded_rect(
+                px + 0.5,
+                py + 0.5,
+                pill_w - 1.0,
+                pill_h - 1.0,
+                rad - 0.5,
+                0.75,
+                Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.18 } else { 0.65 }),
+            );
+            let ax = cx.clamp(px + rad, px + pill_w - rad);
             canvas.fill_triangle(
                 (ax - 6.0, py + pill_h - 0.5),
                 (ax + 6.0, py + pill_h - 0.5),
@@ -700,7 +927,7 @@ impl ControlCenterRegions {
         let power = Rect::new(-100.0, -100.0, 0.0, 0.0);
 
         let sub_back = Rect::new(12.0, 12.0, 64.0, 28.0);
-        let sub_primary_toggle = Rect::new(w - 58.0, 58.0, 42.0, 24.0);
+        let sub_primary_toggle = Rect::new(w - 78.0, 57.0, 62.0, 26.0);
         let sub_open_settings = Rect::new(14.0, 290.0, w - 28.0, 34.0);
 
         Self {
@@ -749,6 +976,10 @@ fn draw_cc_tile(
     };
     canvas.fill_continuous_rect(rect.x, rect.y + 1.0, rect.w, rect.h, 12.0, Color::from_rgba8(0, 0, 0, if is_dark { 45 } else { 18 }));
     canvas.fill_continuous_rect(rect.x, rect.y, rect.w, rect.h, 12.0, tile_bg);
+    let edge_col = Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 14 });
+    let rim_col = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.14 } else { 0.52 });
+    canvas.stroke_continuous_rect(rect.x, rect.y, rect.w, rect.h, 12.0, 0.75, edge_col);
+    canvas.stroke_continuous_rect(rect.x + 0.5, rect.y + 0.5, rect.w - 1.0, rect.h - 1.0, 11.5, 0.75, rim_col);
 
     let badge_cx = rect.x + 24.0;
     let badge_cy = rect.y + rect.h * 0.5;
@@ -760,6 +991,13 @@ fn draw_cc_tile(
         Color::from_rgba8(0, 0, 0, 22)
     };
     canvas.fill_circle(badge_cx, badge_cy, 14.0, badge_bg);
+    canvas.stroke_circle(
+        badge_cx,
+        badge_cy,
+        13.7,
+        0.75,
+        Color::from_rgb_hex(0xFFFFFF).with_alpha(if active { 0.30 } else if is_dark { 0.14 } else { 0.35 }),
+    );
 
     let icon_fg = if active || is_dark {
         Color::from_rgb_hex(0xFFFFFF)
@@ -790,33 +1028,55 @@ fn draw_level_slider(
     label: &str,
     icon: IconKind,
     value: f32,
+    dragging: bool,
 ) {
     let palette = theme.palette();
     let is_dark = matches!(theme.mode, ThemeMode::Dark);
     let v = value.clamp(0.0, 1.0);
 
-    // Enclosing card around slider label + 22px sunken track (reference clean style)
+    // Enclosing translucent card around slider label + 22px pill track
     let card_bg = if is_dark {
         Color::from_rgba8(255, 255, 255, 22)
     } else {
         Color::from_rgba8(255, 255, 255, 108)
     };
-    canvas.fill_continuous_rect(rect.x - 12.0, rect.y - 22.0, rect.w + 24.0, 50.0, 12.0, card_bg);
+    canvas.fill_continuous_rect(rect.x - 12.0, rect.y - 22.0, rect.w + 24.0, 50.0, 14.0, card_bg);
+    canvas.stroke_continuous_rect(
+        rect.x - 12.0,
+        rect.y - 22.0,
+        rect.w + 24.0,
+        50.0,
+        14.0,
+        0.75,
+        Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 14 }),
+    );
+    canvas.stroke_continuous_rect(
+        rect.x - 11.5,
+        rect.y - 21.5,
+        rect.w + 23.0,
+        49.0,
+        13.5,
+        0.75,
+        Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.14 } else { 0.52 }),
+    );
 
     canvas.draw_text_bold(fonts, label, rect.x, rect.y - 7.0, 11.5, palette.text_primary);
 
     let r = rect.h * 0.5;
-    let track_bg = Color::from_rgba8(0, 0, 0, if is_dark { 76 } else { 22 });
+    let track_bg = Color::from_rgba8(0, 0, 0, if is_dark { 82 } else { 26 });
     canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, track_bg);
 
     let fill_w = (rect.w * v).max(rect.h);
     let fill_col = Color::from_rgb_hex(0xFFFFFF);
     canvas.fill_rounded_rect(rect.x, rect.y, fill_w, rect.h, r, fill_col);
-    canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, 0.75, Color::from_rgba8(0, 0, 0, 22));
+    canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, r, 0.75, Color::from_rgba8(0, 0, 0, if is_dark { 64 } else { 24 }));
 
-    let knob_cx = (rect.x + fill_w - r).max(rect.x + r);
-    canvas.fill_circle(knob_cx, rect.y + r, r - 1.5, Color::from_rgb_hex(0xFFFFFF));
-    canvas.stroke_circle(knob_cx, rect.y + r, r - 1.5, 0.75, Color::from_rgba8(0, 0, 0, 20));
+    let knob_w = (rect.h * 1.45).clamp(24.0, 34.0);
+    let knob_h = (rect.h - 2.0).max(14.0);
+    let knob_x = (rect.x + fill_w - knob_w + 1.0).clamp(rect.x + 1.0, rect.x + rect.w - knob_w - 1.0);
+    let thumb_r = Rect::new(knob_x, rect.y + (rect.h - knob_h) * 0.5, knob_w, knob_h);
+    draw_glass_pill_lens(canvas, thumb_r, if dragging { 1.0 } else { 0.0 }, is_dark);
+
     draw_glyph_icon(canvas, rect.x + r, rect.y + r, 13.0, icon, Color::from_rgb_hex(0x323238));
 }
 
@@ -912,9 +1172,17 @@ pub fn render_popup_menu_buffer(
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     let mut canvas = Canvas::new(w, h, &mut pixels);
     let palette = theme.palette();
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
+    let hover_wash = if is_dark {
+        Color::from_rgba8(235, 235, 245, 34)
+    } else {
+        Color::from_rgba8(60, 60, 67, 24)
+    };
+    let hover_rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.12 } else { 0.32 });
 
     let lx = pointer_x - menu.rect.x;
     let ly = pointer_y - menu.rect.y;
+    let has_icons = menu.items.iter().any(|i| i.icon.is_some());
     let mut y = 6.0;
     for item in &menu.items {
         if item.is_separator {
@@ -923,26 +1191,36 @@ pub fn render_popup_menu_buffer(
             continue;
         }
         let row_r = Rect::new(5.0, y, w as f32 - 10.0, 26.0);
-        let max_lbl_w = (row_r.w - 20.0).max(40.0);
+        let text_off = if has_icons { 30.0 } else { 11.0 };
+        let max_lbl_w = (row_r.w - text_off - 10.0).max(40.0);
         if item.is_header {
-            let lbl = fonts.elide_text(&item.label, max_lbl_w, 12.0, true);
-            canvas.draw_text_bold(fonts, &lbl, row_r.x + 10.0, row_r.y + 17.5, 12.0, palette.text_secondary);
+            let lbl = fonts.elide_text(&item.label, (row_r.w - 20.0).max(40.0), 12.0, true);
+            canvas.draw_text_bold(fonts, &lbl, row_r.x + 11.0, row_r.y + 17.5, 12.0, palette.text_secondary);
             y += 26.0;
             continue;
         }
-        let hov = row_r.contains(lx, ly);
+        let hov = !item.disabled && row_r.contains(lx, ly);
         if hov {
-            canvas.fill_continuous_rect(row_r.x, row_r.y, row_r.w, row_r.h, 8.0, palette.accent);
+            let bg = if item.destructive {
+                palette.destructive.with_alpha(if is_dark { 0.22 } else { 0.14 })
+            } else {
+                hover_wash
+            };
+            canvas.fill_rounded_rect(row_r.x, row_r.y, row_r.w, row_r.h, row_r.h * 0.5, bg);
+            canvas.stroke_rounded_rect(row_r.x, row_r.y, row_r.w, row_r.h, row_r.h * 0.5, 0.75, hover_rim);
         }
-        let fg = if hov {
-            Color::from_rgb_hex(0xFFFFFF)
+        let fg = if item.disabled {
+            palette.text_secondary.with_alpha(0.45)
         } else if item.destructive {
             palette.destructive
         } else {
             palette.text_primary
         };
+        if let Some(ic) = item.icon {
+            draw_glyph_icon(&mut canvas, row_r.x + 16.0, row_r.y + row_r.h * 0.5, 13.5, ic, fg);
+        }
         let lbl = fonts.elide_text(&item.label, max_lbl_w, 13.0, false);
-        canvas.draw_text(fonts, &lbl, row_r.x + 10.0, row_r.y + 17.5, 13.0, fg);
+        canvas.draw_text(fonts, &lbl, row_r.x + text_off, row_r.y + 17.5, 13.0, fg);
         y += 26.0;
     }
 
@@ -966,7 +1244,7 @@ impl PolkitDialogRegions {
         let cancel_w = 92.0;
         let auth_btn = Rect::new(w - pad - auth_w, by, auth_w, btn_h);
         let cancel_btn = Rect::new(auth_btn.x - 10.0 - cancel_w, by, cancel_w, btn_h);
-        let password_box = Rect::new(pad, h - pad - btn_h - 52.0, (w - pad * 2.0).max(120.0), 34.0);
+        let password_box = Rect::new(pad, h - pad - btn_h - 54.0, (w - pad * 2.0).max(120.0), 36.0);
         Self {
             password_box,
             cancel_btn,
@@ -1122,23 +1400,33 @@ pub fn render_overlay_buffer(
                     ControlCenterSubpanel::Sound => "Sound",
                     ControlCenterSubpanel::Main => "",
                 };
-                canvas.fill_continuous_rect(
+                let br = reg.sub_back.h * 0.5;
+                let back_hov = reg.sub_back.contains(lx, ly);
+                let back_bg = if is_dark {
+                    Color::from_rgba8(255, 255, 255, if back_hov { 46 } else { 26 })
+                } else {
+                    Color::from_rgba8(255, 255, 255, if back_hov { 196 } else { 142 })
+                };
+                canvas.fill_rounded_rect(reg.sub_back.x, reg.sub_back.y, reg.sub_back.w, reg.sub_back.h, br, back_bg);
+                canvas.stroke_rounded_rect(
                     reg.sub_back.x,
                     reg.sub_back.y,
                     reg.sub_back.w,
                     reg.sub_back.h,
-                    9.0,
-                    if reg.sub_back.contains(lx, ly) {
-                        palette.accent
-                    } else {
-                        palette.separator
-                    },
+                    br,
+                    0.75,
+                    Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 16 }),
                 );
-                let back_fg = if reg.sub_back.contains(lx, ly) {
-                    Color::from_rgb_hex(0xFFFFFF)
-                } else {
-                    palette.text_primary
-                };
+                canvas.stroke_rounded_rect(
+                    reg.sub_back.x + 0.5,
+                    reg.sub_back.y + 0.5,
+                    reg.sub_back.w - 1.0,
+                    reg.sub_back.h - 1.0,
+                    br - 0.5,
+                    0.75,
+                    Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.18 } else { 0.62 }),
+                );
+                let back_fg = palette.text_primary;
                 draw_glyph_icon(&mut canvas, reg.sub_back.x + 15.0, reg.sub_back.y + 14.0, 12.0, IconKind::ArrowLeft, back_fg);
                 canvas.draw_text_bold(fonts, "Back", reg.sub_back.x + 24.0, reg.sub_back.y + 18.5, 12.0, back_fg);
                 canvas.draw_text_bold(fonts, title, 140.0, 31.0, 14.5, palette.text_primary);
@@ -1150,6 +1438,24 @@ pub fn render_overlay_buffer(
                     Color::from_rgba8(255, 255, 255, 112)
                 };
                 canvas.fill_continuous_rect(12.0, card_y, w as f32 - 24.0, 224.0, 12.0, card_bg);
+                canvas.stroke_continuous_rect(
+                    12.0,
+                    card_y,
+                    w as f32 - 24.0,
+                    224.0,
+                    12.0,
+                    0.75,
+                    Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 14 }),
+                );
+                canvas.stroke_continuous_rect(
+                    12.5,
+                    card_y + 0.5,
+                    w as f32 - 25.0,
+                    223.0,
+                    11.5,
+                    0.75,
+                    Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.14 } else { 0.52 }),
+                );
                 let (toggle_lbl, enabled, hint) = match subpanel {
                     ControlCenterSubpanel::Wifi => (
                         "Wi-Fi Radio",
@@ -1171,10 +1477,15 @@ pub fn render_overlay_buffer(
                 canvas.draw_text(fonts, hint, 24.0, card_y + 48.0, 11.5, palette.text_secondary);
 
                 let tr = reg.sub_primary_toggle;
-                let off_track = if matches!(theme.mode, ThemeMode::Dark) {
-                    Color::from_rgba8(255, 255, 255, 48)
+                let off_track = if is_dark {
+                    Color::from_rgba8(235, 235, 245, 76)
                 } else {
-                    Color::from_rgba8(120, 125, 138, 92)
+                    Color::from_rgba8(120, 120, 128, 72)
+                };
+                let on_col = if is_dark {
+                    Color::from_rgb_hex(0x30D158)
+                } else {
+                    Color::from_rgb_hex(0x34C759)
                 };
                 canvas.fill_rounded_rect(
                     tr.x,
@@ -1182,23 +1493,45 @@ pub fn render_overlay_buffer(
                     tr.w,
                     tr.h,
                     tr.h * 0.5,
-                    if enabled { palette.accent } else { off_track },
+                    if enabled { on_col } else { off_track },
                 );
-                let kr = (tr.h - 4.0) * 0.5;
-                let kx = if enabled { tr.x + tr.w - 2.0 - kr } else { tr.x + 2.0 + kr };
-                canvas.fill_circle(kx, tr.y + tr.h * 0.5, kr, Color::from_rgb_hex(0xFFFFFF));
+                let th = (tr.h - 4.0).max(10.0);
+                let tw = (tr.w * 0.597).round().clamp(th, tr.w - 4.0);
+                let tx = if enabled { tr.x + tr.w - 2.0 - tw } else { tr.x + 2.0 };
+                draw_glass_pill_lens(&mut canvas, Rect::new(tx, tr.y + 2.0, tw, th), 0.0, is_dark);
 
-                canvas.fill_continuous_rect(
+                let sr = reg.sub_open_settings.h * 0.5;
+                let s_hov = reg.sub_open_settings.contains(lx, ly);
+                let s_bg = if is_dark {
+                    Color::from_rgba8(255, 255, 255, if s_hov { 46 } else { 24 })
+                } else {
+                    Color::from_rgba8(255, 255, 255, if s_hov { 190 } else { 132 })
+                };
+                canvas.fill_rounded_rect(
                     reg.sub_open_settings.x,
                     reg.sub_open_settings.y,
                     reg.sub_open_settings.w,
                     reg.sub_open_settings.h,
-                    10.0,
-                    if reg.sub_open_settings.contains(lx, ly) {
-                        palette.accent
-                    } else {
-                        card_bg
-                    },
+                    sr,
+                    s_bg,
+                );
+                canvas.stroke_rounded_rect(
+                    reg.sub_open_settings.x,
+                    reg.sub_open_settings.y,
+                    reg.sub_open_settings.w,
+                    reg.sub_open_settings.h,
+                    sr,
+                    0.75,
+                    Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 16 }),
+                );
+                canvas.stroke_rounded_rect(
+                    reg.sub_open_settings.x + 0.5,
+                    reg.sub_open_settings.y + 0.5,
+                    reg.sub_open_settings.w - 1.0,
+                    reg.sub_open_settings.h - 1.0,
+                    sr - 0.5,
+                    0.75,
+                    Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.16 } else { 0.58 }),
                 );
                 let s_lbl = format!("Open {title} Settings...");
                 let sw = fonts.measure_width(&s_lbl, 12.5);
@@ -1208,11 +1541,7 @@ pub fn render_overlay_buffer(
                     reg.sub_open_settings.x + (reg.sub_open_settings.w - sw) * 0.5,
                     reg.sub_open_settings.y + 21.5,
                     12.5,
-                    if reg.sub_open_settings.contains(lx, ly) {
-                        Color::from_rgb_hex(0xFFFFFF)
-                    } else {
-                        palette.text_primary
-                    },
+                    palette.text_primary,
                 );
             } else {
                 let wifi_rect = Rect::new(
@@ -1309,6 +1638,24 @@ pub fn render_overlay_buffer(
                     Color::from_rgba8(255, 255, 255, 112)
                 };
                 canvas.fill_continuous_rect(10.0, media_y, w as f32 - 20.0, 60.0, 12.0, media_bg);
+                canvas.stroke_continuous_rect(
+                    10.0,
+                    media_y,
+                    w as f32 - 20.0,
+                    60.0,
+                    12.0,
+                    0.75,
+                    Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 14 }),
+                );
+                canvas.stroke_continuous_rect(
+                    10.5,
+                    media_y + 0.5,
+                    w as f32 - 21.0,
+                    59.0,
+                    11.5,
+                    0.75,
+                    Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.14 } else { 0.52 }),
+                );
                 canvas.fill_continuous_gradient(
                     22.0,
                     media_y + 12.0,
@@ -1336,17 +1683,23 @@ pub fn render_overlay_buffer(
                     (reg.media_next, IconKind::ArrowRight, false),
                 ] {
                     let hov = r.contains(lx, ly);
-                    canvas.fill_circle(
+                    let active_play = is_play && model.media_playing;
+                    let btn_bg = if active_play {
+                        palette.accent
+                    } else if is_dark {
+                        Color::from_rgba8(255, 255, 255, if hov { 48 } else { 28 })
+                    } else {
+                        Color::from_rgba8(255, 255, 255, if hov { 208 } else { 148 })
+                    };
+                    canvas.fill_circle(r.x + 14.0, r.y + 14.0, 14.0, btn_bg);
+                    canvas.stroke_circle(
                         r.x + 14.0,
                         r.y + 14.0,
-                        14.0,
-                        if hov || (is_play && model.media_playing) {
-                            palette.accent
-                        } else {
-                            palette.separator
-                        },
+                        13.7,
+                        0.75,
+                        Color::from_rgb_hex(0xFFFFFF).with_alpha(if active_play { 0.30 } else if is_dark { 0.16 } else { 0.56 }),
                     );
-                    let fg = if hov || (is_play && model.media_playing) {
+                    let fg = if active_play {
                         Color::from_rgb_hex(0xFFFFFF)
                     } else {
                         palette.text_primary
@@ -1354,7 +1707,7 @@ pub fn render_overlay_buffer(
                     draw_glyph_icon(&mut canvas, r.x + 14.0, r.y + 14.0, 14.0, ic, fg);
                 }
 
-                // Sliders (Display + Sound) at bottom per reference
+                // Sliders (Display + Sound) with glass lens thumb when dragging
                 draw_level_slider(
                     &mut canvas,
                     fonts,
@@ -1363,6 +1716,7 @@ pub fn render_overlay_buffer(
                     "Display",
                     IconKind::Brightness,
                     model.brightness,
+                    ui.active_slider_id.as_deref() == Some("cc_brightness"),
                 );
                 draw_level_slider(
                     &mut canvas,
@@ -1372,6 +1726,7 @@ pub fn render_overlay_buffer(
                     "Sound",
                     IconKind::volume_for_level(model.volume),
                     model.volume,
+                    ui.active_slider_id.as_deref() == Some("cc_volume"),
                 );
             }
 
@@ -1394,11 +1749,31 @@ pub fn render_overlay_buffer(
             let m = LaunchpadMetrics::compute(w as f32, h as f32);
             let white = Color::from_rgb_hex(0xFFFFFF);
 
-            // Search Pill (reference white @ 0.18 / 0.28 focused)
+            // Search Pill (circular capsule with inner depth gradient and specular rim)
             let sr = m.search_rect;
+            let s_rad = sr.h * 0.5;
             let fill_a = if model.launcher_query.is_empty() { 0.18 } else { 0.28 };
-            canvas.fill_continuous_rect(sr.x, sr.y, sr.w, sr.h, sr.h * 0.5, white.with_alpha(fill_a));
-            canvas.stroke_continuous_rect(sr.x, sr.y, sr.w, sr.h, sr.h * 0.5, 1.0, white.with_alpha(0.30));
+            canvas.draw_outer_pill_shadow(sr.x, sr.y, sr.w, sr.h, s_rad, 6, 3.0, 0.14, true);
+            canvas.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, s_rad, white.with_alpha(fill_a));
+            canvas.fill_rounded_gradient(
+                sr.x,
+                sr.y,
+                sr.w,
+                sr.h,
+                s_rad,
+                Color::from_rgba8(0, 0, 0, 26),
+                white.with_alpha(0.08),
+            );
+            canvas.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, s_rad, 0.75, Color::from_rgba8(0, 0, 0, 42));
+            canvas.stroke_rounded_rect(
+                sr.x + 0.5,
+                sr.y + 0.5,
+                sr.w - 1.0,
+                sr.h - 1.0,
+                s_rad - 0.5,
+                0.85,
+                white.with_alpha(0.45),
+            );
             draw_glyph_icon(&mut canvas, sr.x + 18.0, sr.y + sr.h * 0.5, 15.0, IconKind::Search, white.with_alpha(0.85));
             let (disp, dcol) = if model.launcher_query.is_empty() {
                 ("Search", white.with_alpha(0.68))
@@ -1567,23 +1942,33 @@ pub fn render_overlay_buffer(
                 reg.password_box.h,
             );
             let field_bg = if is_dark {
-                Color::from_rgba8(20, 21, 25, 215)
+                Color::from_rgba8(110, 110, 110, 89)
             } else {
-                Color::from_rgba8(255, 255, 255, 225)
+                Color::from_rgba8(244, 244, 246, 238)
             };
             let rim_col = if prompt.error.is_some() {
                 palette.destructive
             } else {
                 palette.accent
             };
-            canvas.fill_continuous_rect(pb.x, pb.y, pb.w, pb.h, 8.0, field_bg);
-            canvas.stroke_continuous_rect(pb.x, pb.y, pb.w, pb.h, 8.0, 1.4, rim_col);
+            let pb_r = pb.h * 0.5;
+            canvas.fill_rounded_rect(pb.x, pb.y, pb.w, pb.h, pb_r, field_bg);
+            canvas.fill_rounded_gradient(
+                pb.x,
+                pb.y,
+                pb.w,
+                pb.h,
+                pb_r,
+                Color::from_rgba8(0, 0, 0, if is_dark { 18 } else { 8 }),
+                Color::from_rgba8(255, 255, 255, if is_dark { 12 } else { 28 }),
+            );
+            canvas.stroke_rounded_rect(pb.x, pb.y, pb.w, pb.h, pb_r, 1.3, rim_col);
             if prompt.password.is_empty() {
                 canvas.draw_text(
                     fonts,
                     "Enter administrator password...",
-                    pb.x + 12.0,
-                    pb.y + 21.5,
+                    pb.x + 14.0,
+                    pb.y + pb.h * 0.5 + 12.5 * 0.36,
                     12.5,
                     palette.placeholder_text,
                 );
@@ -1605,20 +1990,34 @@ pub fn render_overlay_buffer(
                 canvas.draw_text(fonts, &err_txt, 20.0, reg.password_box.y - 6.0, 11.5, palette.destructive);
             }
 
-            // Cancel & Authenticate buttons
+            // Cancel & Authenticate glass capsules
             let cancel_hov = reg.cancel_btn.contains(lx, ly);
-            let cancel_bg = if cancel_hov {
-                palette.separator
+            let cancel_bg = if is_dark {
+                Color::from_rgba8(135, 135, 140, if cancel_hov { 110 } else { 89 })
+            } else if cancel_hov {
+                Color::from_rgba8(242, 242, 246, 196)
             } else {
-                palette.alt_surface_bg
+                Color::from_rgba8(252, 252, 252, 168)
             };
-            canvas.fill_continuous_rect(
+            let cancel_r = reg.cancel_btn.h * 0.5;
+            canvas.fill_rounded_rect(reg.cancel_btn.x, reg.cancel_btn.y, reg.cancel_btn.w, reg.cancel_btn.h, cancel_r, cancel_bg);
+            canvas.stroke_rounded_rect(
                 reg.cancel_btn.x,
                 reg.cancel_btn.y,
                 reg.cancel_btn.w,
                 reg.cancel_btn.h,
-                8.0,
-                cancel_bg,
+                cancel_r,
+                0.75,
+                Color::from_rgba8(0, 0, 0, if is_dark { 51 } else { 18 }),
+            );
+            canvas.stroke_rounded_rect(
+                reg.cancel_btn.x + 0.5,
+                reg.cancel_btn.y + 0.5,
+                reg.cancel_btn.w - 1.0,
+                reg.cancel_btn.h - 1.0,
+                cancel_r - 0.5,
+                0.75,
+                Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.24 } else { 0.72 }),
             );
             let cw = fonts.measure_width("Cancel", 12.5);
             canvas.draw_text(
@@ -1638,13 +2037,16 @@ pub fn render_overlay_buffer(
             } else {
                 palette.accent
             };
-            canvas.fill_continuous_rect(
-                reg.auth_btn.x,
-                reg.auth_btn.y,
-                reg.auth_btn.w,
-                reg.auth_btn.h,
-                8.0,
-                auth_bg,
+            let auth_r = reg.auth_btn.h * 0.5;
+            canvas.fill_rounded_rect(reg.auth_btn.x, reg.auth_btn.y, reg.auth_btn.w, reg.auth_btn.h, auth_r, auth_bg);
+            canvas.stroke_rounded_rect(
+                reg.auth_btn.x + 0.5,
+                reg.auth_btn.y + 0.5,
+                reg.auth_btn.w - 1.0,
+                reg.auth_btn.h - 1.0,
+                auth_r - 0.5,
+                0.75,
+                Color::from_rgb_hex(0xFFFFFF).with_alpha(0.32),
             );
             let auth_lbl = if prompt.submitting { "Verifying..." } else { "Authenticate" };
             let aw = fonts.measure_width_bold(auth_lbl, 12.5);
@@ -1669,6 +2071,7 @@ pub fn render_overlay_buffer(
             let mut pixels = vec![0u8; (w * h * 4) as usize];
             let mut canvas = Canvas::new(w, h, &mut pixels);
             let palette = theme.palette();
+            let is_dark = matches!(theme.mode, ThemeMode::Dark);
             let reg = NotificationCenterRegions::compute(layout, model.dnd_enabled, notif_history);
             let lx = ui.pointer_x - r.loc.x as f32;
             let ly = ui.pointer_y - r.loc.y as f32;
@@ -1676,14 +2079,46 @@ pub fn render_overlay_buffer(
             canvas.draw_text_bold(fonts, "Notifications", 14.0, 29.0, 14.0, palette.text_primary);
 
             let draw_pill = |canvas: &mut Canvas, fonts: &mut FontCache, rect: Rect, label: &str, active: bool| {
+                let hov = rect.contains(lx, ly);
                 let bg = if active {
                     palette.accent
-                } else if rect.contains(lx, ly) {
-                    palette.separator
+                } else if is_dark {
+                    Color::from_rgba8(255, 255, 255, if hov { 48 } else { 28 })
                 } else {
-                    palette.alt_surface_bg
+                    Color::from_rgba8(255, 255, 255, if hov { 200 } else { 148 })
                 };
-                canvas.fill_continuous_rect(rect.x, rect.y, rect.w, rect.h, 8.0, bg);
+                let pr = rect.h * 0.5;
+                canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, pr, bg);
+                if active {
+                    canvas.stroke_rounded_rect(
+                        rect.x + 0.5,
+                        rect.y + 0.5,
+                        rect.w - 1.0,
+                        rect.h - 1.0,
+                        pr - 0.5,
+                        0.75,
+                        Color::from_rgb_hex(0xFFFFFF).with_alpha(0.32),
+                    );
+                } else {
+                    canvas.stroke_rounded_rect(
+                        rect.x,
+                        rect.y,
+                        rect.w,
+                        rect.h,
+                        pr,
+                        0.75,
+                        Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 16 }),
+                    );
+                    canvas.stroke_rounded_rect(
+                        rect.x + 0.5,
+                        rect.y + 0.5,
+                        rect.w - 1.0,
+                        rect.h - 1.0,
+                        pr - 0.5,
+                        0.75,
+                        Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.16 } else { 0.62 }),
+                    );
+                }
                 let fg = if active { Color::from_rgb_hex(0xFFFFFF) } else { palette.text_primary };
                 let tw = fonts.measure_width(label, 11.0);
                 canvas.draw_text(fonts, label, rect.x + (rect.w - tw) * 0.5, rect.y + 15.5, 11.0, fg);
@@ -1692,8 +2127,18 @@ pub fn render_overlay_buffer(
             draw_pill(&mut canvas, fonts, reg.clock_btn, "Clock", false);
             draw_pill(&mut canvas, fonts, reg.clear_btn, "Clear", !notif_history.is_empty());
 
+            let card_bg = if is_dark {
+                Color::from_rgba8(255, 255, 255, 22)
+            } else {
+                Color::from_rgba8(255, 255, 255, 112)
+            };
+            let card_edge = Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 14 });
+            let card_rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.14 } else { 0.52 });
+
             if model.dnd_enabled {
-                canvas.fill_continuous_rect(12.0, 44.0, wf - 24.0, 26.0, 8.0, palette.alt_surface_bg);
+                canvas.fill_continuous_rect(12.0, 44.0, wf - 24.0, 26.0, 8.0, card_bg);
+                canvas.stroke_continuous_rect(12.0, 44.0, wf - 24.0, 26.0, 8.0, 0.75, card_edge);
+                canvas.stroke_continuous_rect(12.5, 44.5, wf - 25.0, 25.0, 7.5, 0.75, card_rim);
                 canvas.draw_text(
                     fonts,
                     "Do Not Disturb active — banners silenced",
@@ -1718,7 +2163,17 @@ pub fn render_overlay_buffer(
                 canvas.draw_text(fonts, empty, (wf - ew) * 0.5, hf * 0.5 + 18.0, 13.0, palette.text_secondary);
             } else {
                 for (item, (card, close_btn, action_btn)) in notif_history.iter().zip(reg.items.iter()) {
-                    canvas.fill_continuous_rect(card.x, card.y, card.w, card.h, 12.0, palette.alt_surface_bg);
+                    canvas.fill_continuous_rect(card.x, card.y, card.w, card.h, 12.0, card_bg);
+                    canvas.stroke_continuous_rect(card.x, card.y, card.w, card.h, 12.0, 0.75, card_edge);
+                    canvas.stroke_continuous_rect(
+                        card.x + 0.5,
+                        card.y + 0.5,
+                        card.w - 1.0,
+                        card.h - 1.0,
+                        11.5,
+                        0.75,
+                        card_rim,
+                    );
                     draw_toast_card_contents(
                         &mut canvas,
                         fonts,
@@ -1855,8 +2310,9 @@ pub fn render_overlay_buffer(
                 } else {
                     (r.y + 8.0).min(hf - pill_h - 10.0)
                 };
-                canvas.fill_continuous_rect(px, py, pill_w, pill_h, 8.0, Color::from_rgba8(18, 20, 28, 224));
-                canvas.stroke_continuous_rect(px, py, pill_w, pill_h, 8.0, 1.0, white.with_alpha(0.22));
+                let pill_r = pill_h * 0.5;
+                canvas.fill_rounded_rect(px, py, pill_w, pill_h, pill_r, Color::from_rgba8(20, 22, 30, 214));
+                canvas.stroke_rounded_rect(px, py, pill_w, pill_h, pill_r, 0.75, white.with_alpha(0.30));
                 canvas.draw_text_bold(fonts, &dim_text, px + 9.0, py + 16.0, 12.0, white);
             } else {
                 canvas.fill_rounded_rect(0.0, 0.0, wf, hf, 0.0, Color::from_rgba8(8, 10, 18, 108));
@@ -1867,30 +2323,33 @@ pub fn render_overlay_buffer(
                 && active_rect.is_some_and(|r| r.y < 82.0);
             if !dragging_near_bar {
                 let tb = ScreenshotToolbarRegions::compute(wf);
-                canvas.fill_continuous_rect(
-                    tb.bar.x,
-                    tb.bar.y + 3.0,
-                    tb.bar.w,
-                    tb.bar.h,
-                    14.0,
-                    Color::from_rgba8(0, 0, 0, 84),
-                );
-                canvas.fill_continuous_rect(
+                let br = tb.bar.h * 0.5;
+                canvas.draw_outer_pill_shadow(tb.bar.x, tb.bar.y, tb.bar.w, tb.bar.h, br, 8, 3.0, 0.24, true);
+                canvas.fill_rounded_rect(
                     tb.bar.x,
                     tb.bar.y,
                     tb.bar.w,
                     tb.bar.h,
-                    14.0,
-                    Color::from_rgba8(24, 27, 36, 234),
+                    br,
+                    Color::from_rgba8(24, 27, 36, 216),
                 );
-                canvas.stroke_continuous_rect(
+                canvas.stroke_rounded_rect(
                     tb.bar.x,
                     tb.bar.y,
                     tb.bar.w,
                     tb.bar.h,
-                    14.0,
-                    1.0,
-                    white.with_alpha(0.18),
+                    br,
+                    0.75,
+                    Color::from_rgba8(0, 0, 0, 72),
+                );
+                canvas.stroke_rounded_rect(
+                    tb.bar.x + 0.5,
+                    tb.bar.y + 0.5,
+                    tb.bar.w - 1.0,
+                    tb.bar.h - 1.0,
+                    br - 0.5,
+                    0.75,
+                    white.with_alpha(0.28),
                 );
 
                 let btns = [
@@ -1904,13 +2363,23 @@ pub fn render_overlay_buffer(
                     let bg = if active {
                         palette.accent
                     } else if hovered && danger {
-                        Color::from_rgba8(229, 72, 77, 200)
+                        Color::from_rgba8(229, 72, 77, 204)
                     } else if hovered {
-                        white.with_alpha(0.18)
+                        white.with_alpha(0.22)
                     } else {
-                        Color::from_rgba8(255, 255, 255, 14)
+                        Color::from_rgba8(255, 255, 255, 22)
                     };
-                    canvas.fill_continuous_rect(rect.x, rect.y, rect.w, rect.h, 9.0, bg);
+                    let btn_r = rect.h * 0.5;
+                    canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, btn_r, bg);
+                    canvas.stroke_rounded_rect(
+                        rect.x + 0.5,
+                        rect.y + 0.5,
+                        rect.w - 1.0,
+                        rect.h - 1.0,
+                        btn_r - 0.5,
+                        0.75,
+                        white.with_alpha(if active { 0.32 } else { 0.22 }),
+                    );
                     let lw = fonts.measure_width_bold(label, 12.5);
                     canvas.draw_text_bold(
                         fonts,
@@ -1930,15 +2399,24 @@ pub fn render_overlay_buffer(
                     let hw = fonts.measure_width(hint, 12.0);
                     let hx = ((wf - hw - 24.0) * 0.5).max(12.0);
                     let hy = tb.bar.y + tb.bar.h + 10.0;
-                    canvas.fill_continuous_rect(
+                    canvas.fill_rounded_rect(
                         hx,
                         hy,
                         hw + 24.0,
                         26.0,
-                        10.0,
-                        Color::from_rgba8(18, 20, 28, 192),
+                        13.0,
+                        Color::from_rgba8(18, 20, 28, 198),
                     );
-                    canvas.draw_text(fonts, hint, hx + 12.0, hy + 17.0, 12.0, white.with_alpha(0.90));
+                    canvas.stroke_rounded_rect(
+                        hx + 0.5,
+                        hy + 0.5,
+                        hw + 23.0,
+                        25.0,
+                        12.5,
+                        0.75,
+                        white.with_alpha(0.22),
+                    );
+                    canvas.draw_text(fonts, hint, hx + 12.0, hy + 17.0, 12.0, white.with_alpha(0.92));
                 }
             }
 
@@ -2047,6 +2525,7 @@ fn draw_toast_card_contents(
     time_label: Option<&str>,
 ) {
     let palette = theme.palette();
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
     let icon_r = Rect::new(card.x + 12.0, card.y + 18.0, 38.0, 38.0);
     draw_squircle_icon(canvas, icon_r, IconKind::from_app_id(app_name));
 
@@ -2060,20 +2539,22 @@ fn draw_toast_card_contents(
         canvas.draw_text(fonts, ts, close_btn.x - tw - 6.0, card.y + 21.0, 10.5, palette.text_secondary);
     }
 
-    let close_bg = if hovered_close {
-        palette.separator
+    let close_bg = if is_dark {
+        Color::from_rgba8(255, 255, 255, if hovered_close { 48 } else { 28 })
     } else {
-        palette.alt_surface_bg
+        Color::from_rgba8(255, 255, 255, if hovered_close { 204 } else { 148 })
     };
-    canvas.fill_circle(close_btn.x + close_btn.w * 0.5, close_btn.y + close_btn.h * 0.5, 9.0, close_bg);
-    draw_glyph_icon(
-        canvas,
-        close_btn.x + close_btn.w * 0.5,
-        close_btn.y + close_btn.h * 0.5,
-        9.0,
-        IconKind::Close,
-        palette.text_secondary,
+    let close_cx = close_btn.x + close_btn.w * 0.5;
+    let close_cy = close_btn.y + close_btn.h * 0.5;
+    canvas.fill_circle(close_cx, close_cy, 9.0, close_bg);
+    canvas.stroke_circle(
+        close_cx,
+        close_cy,
+        8.6,
+        0.75,
+        Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.18 } else { 0.58 }),
     );
+    draw_glyph_icon(canvas, close_cx, close_cy, 9.0, IconKind::Close, palette.text_primary);
 
     let sub_max = if action_btn.is_some() { card.w - 156.0 } else { card.w - 78.0 };
     let sub_str = if body.is_empty() { app_name } else { body };
@@ -2086,7 +2567,17 @@ fn draw_toast_card_contents(
         } else {
             palette.accent
         };
-        canvas.fill_continuous_rect(ab.x, ab.y, ab.w, ab.h, 7.0, bg);
+        let ar = ab.h * 0.5;
+        canvas.fill_rounded_rect(ab.x, ab.y, ab.w, ab.h, ar, bg);
+        canvas.stroke_rounded_rect(
+            ab.x + 0.5,
+            ab.y + 0.5,
+            ab.w - 1.0,
+            ab.h - 1.0,
+            ar - 0.5,
+            0.75,
+            Color::from_rgb_hex(0xFFFFFF).with_alpha(0.32),
+        );
         let elided = fonts.elide_text(lbl, ab.w - 12.0, 11.0, true);
         let lw = fonts.measure_width_bold(&elided, 11.0);
         canvas.draw_text_bold(
@@ -2100,7 +2591,7 @@ fn draw_toast_card_contents(
     }
 }
 
-/// Rasterizes foreground text/icon layer for a floating notification banner card (`330x76`) over Liquid Glass.
+/// Rasterizes foreground text/icon layer for a floating notification banner card (`330x76`) over optical glass.
 pub fn render_notification_toast(
     app_name: &str,
     summary: &str,
@@ -2136,7 +2627,7 @@ pub fn render_notification_toast(
     MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
 }
 
-/// Rasterizes foreground content for a centered floating OSD capsule (`224x54`) over Liquid Glass.
+/// Rasterizes foreground content for a centered floating OSD capsule (`224x54`) over optical glass.
 pub fn render_osd_capsule(
     icon: IconKind,
     label: &str,
@@ -2166,10 +2657,10 @@ pub fn render_osd_capsule(
         } else {
             Color::from_rgba8(0, 0, 0, 28)
         };
-        canvas.fill_continuous_rect(bar_x, bar_y, bar_w, bar_h, 3.0, track_col);
+        canvas.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 3.0, track_col);
         let fill_w = (bar_w * val.clamp(0.0, 1.0)).max(if val > 0.0 { 6.0 } else { 0.0 });
         if fill_w > 0.0 {
-            canvas.fill_continuous_rect(bar_x, bar_y, fill_w, bar_h, 3.0, palette.accent);
+            canvas.fill_rounded_rect(bar_x, bar_y, fill_w, bar_h, 3.0, palette.accent);
         }
     } else {
         canvas.draw_text_bold(fonts, label, 50.0, 31.5, 14.0, palette.text_primary);
