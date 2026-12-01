@@ -181,6 +181,7 @@ uniform float u_radius;
 uniform float u_border_width;
 uniform vec4 u_glass_params; // (bevel_px, displacement_px, saturation, rim_strength)
 uniform vec4 u_lens_params;  // (dome_zoom, bend_scale, dispersion_scale, rim_lift)
+uniform vec4 u_pointer_local; // (local_px_x, local_px_y, hover_strength, press_strength)
 
 float superellipse_box_sdf(vec2 p, vec2 half_size, float r) {
     float min_half = min(half_size.x, half_size.y);
@@ -290,18 +291,42 @@ void main() {
     float luma = dot(blurred, vec3(0.2126, 0.7152, 0.0722));
     blurred = clamp(mix(vec3(luma), blurred, sat), vec3(0.0), vec3(1.0));
 
-    vec3 frosted = mix(blurred, u_bg_color.rgb, u_bg_color.a);
+    vec3 frosted;
+    if (bevel > 0.5) {
+        // Optical color transmission + airy frost wash keeping refraction and depth alive
+        vec3 trans = mix(vec3(1.0), clamp(u_bg_color.rgb * 1.16 + vec3(0.08), vec3(0.0), vec3(1.0)), u_bg_color.a * 0.55);
+        frosted = mix(blurred * trans, u_bg_color.rgb, u_bg_color.a * 0.78);
+    } else {
+        frosted = mix(blurred, u_bg_color.rgb, u_bg_color.a);
+    }
 
     if (rim_strength > 0.01 && dist < 1.0) {
-        // Dual-direction optical rim: upper-left key + 60% lower-right fill echo (hairline + soft crystal glow)
+        // Dual-direction crystal rim: sharp 1px specular key/fill + soft bevel glow
         float key = clamp(dot(nrm, vec2(-0.7071, -0.7071)), 0.0, 1.0);
         float fill = clamp(dot(nrm, vec2(0.7071, 0.7071)), 0.0, 1.0);
-        float dir = 0.30 + 0.70 * max(key, 0.60 * fill);
-        float line = clamp(1.0 + dist / 1.55, 0.0, 1.0);
-        float glow = clamp(1.0 + dist / max(band * 0.90, 8.0), 0.0, 1.0);
-        float headroom = 1.0 - smoothstep(0.92, 1.0, dot(frosted, vec3(0.2126, 0.7152, 0.0722)));
-        float lit = clamp(rim_strength * 0.36 * dir * headroom * max(line * line, 0.42 * glow * glow), 0.0, 0.85);
-        frosted = frosted * (1.0 - lit) + vec3(lit);
+        float dir = 0.28 + 0.72 * max(key, 0.65 * fill);
+        float line = clamp(1.0 + dist / 1.35, 0.0, 1.0);
+        float sharp = pow(line, 1.55);
+        float glow = clamp(1.0 + dist / max(band * 0.85, 8.0), 0.0, 1.0);
+        float headroom = 1.0 - smoothstep(0.95, 1.0, dot(frosted, vec3(0.2126, 0.7152, 0.0722))) * 0.65;
+        float lit = clamp(rim_strength * 0.52 * dir * headroom * max(sharp, 0.38 * glow * glow), 0.0, 0.90);
+        frosted = frosted + (vec3(1.0) - frosted) * lit;
+
+        // Interactive pointer-tracked radial sheen + local rim highlight
+        if (u_pointer_local.z > 0.01) {
+            float ptr_r = max(min(u_panel_size.x, u_panel_size.y) * 0.85, 44.0);
+            float d_ptr = length(px - u_pointer_local.xy) / ptr_r;
+            float falloff = exp(-d_ptr * d_ptr * 2.1);
+            float spot = falloff * (0.14 * u_pointer_local.z + 0.16 * u_pointer_local.w);
+            float rim_boost = exp(-d_ptr * d_ptr * 3.0) * (0.28 * u_pointer_local.z + 0.25 * u_pointer_local.w) * sharp;
+            frosted = frosted + (vec3(1.0) - frosted) * clamp(spot + rim_boost, 0.0, 0.55);
+        }
+
+        // Subtle outer contrast kiss so bright glass stays crisp on light wallpapers
+        if (bevel > 0.5 && u_border_width <= 0.05) {
+            float edge_kiss = smoothstep(-1.1, 0.0, dist) * (1.0 - smoothstep(0.0, 0.6, dist));
+            frosted = mix(frosted, vec3(0.0), edge_kiss * 0.12);
+        }
     }
 
     vec3 final_rgb = u_border_width > 0.05 && u_border_color.a > 0.01
@@ -439,6 +464,7 @@ impl ShellShaders {
                 UniformName::new("u_border_width", UniformType::_1f),
                 UniformName::new("u_glass_params", UniformType::_4f),
                 UniformName::new("u_lens_params", UniformType::_4f),
+                UniformName::new("u_pointer_local", UniformType::_4f),
             ],
         )?;
         let night_color = renderer.compile_custom_pixel_shader(
@@ -459,12 +485,13 @@ impl ShellShaders {
 /// Multi-tier offscreen Kawase FBO textures for crisp refractive Liquid Glass, medium panels, and deep overlays.
 #[derive(Clone)]
 pub struct BackdropTextures {
+    pub clear: GlesTexture,
     pub crisp: GlesTexture,
     pub medium: GlesTexture,
     pub deep: GlesTexture,
 }
 
-/// Offscreen multi-tier ping-pong FBO pipeline generating crisp-to-deep Liquid Glass backdrops.
+/// Offscreen multi-tier ping-pong FBO pipeline generating clear-to-deep optical glass backdrops.
 pub struct BlurPipeline {
     half_size: Size<i32, BufferCoord>,
     quarter_size: Size<i32, BufferCoord>,
@@ -520,7 +547,7 @@ impl BlurPipeline {
         Ok(())
     }
 
-    /// Captures wallpaper + mapped windows at half-res (crisp Liquid Glass lens) and builds medium/deep Kawase tiers
+    /// Captures wallpaper + mapped surfaces at half-res (clear optical glass) and builds crisp/medium/deep Kawase tiers
     /// only when an overlay/popup/toast/OSD needs them (or on initial allocation).
     pub fn update_backdrop<W: RenderElement<GlesRenderer>>(
         &mut self,
@@ -596,6 +623,7 @@ impl BlurPipeline {
 
         if !build_tiers {
             return Some(BackdropTextures {
+                clear: self.half_a.clone()?,
                 crisp: self.half_b.clone()?,
                 medium: self.tex_med.clone()?,
                 deep: self.tex_a.clone()?,
@@ -740,6 +768,7 @@ impl BlurPipeline {
         }
 
         Some(BackdropTextures {
+            clear: self.half_a.clone()?,
             crisp: self.half_b.clone()?,
             medium: self.tex_med.clone()?,
             deep: self.tex_a.clone()?,
@@ -762,6 +791,7 @@ pub struct BlurredGlassElement {
     pub border_width: f32,
     pub glass_params: [f32; 4],
     pub lens_params: [f32; 4],
+    pub pointer_local: [f32; 4],
 }
 
 impl Element for BlurredGlassElement {
@@ -844,6 +874,7 @@ impl RenderElement<GlesRenderer> for BlurredGlassElement {
                 Uniform::new("u_border_width", self.border_width),
                 Uniform::new("u_glass_params", self.glass_params),
                 Uniform::new("u_lens_params", self.lens_params),
+                Uniform::new("u_pointer_local", self.pointer_local),
             ],
         )
     }

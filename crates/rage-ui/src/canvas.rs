@@ -448,6 +448,172 @@ impl<'a> Canvas<'a> {
         self.fill_rect_shaped(x, y, w, h, radius, true, color);
     }
 
+    /// Renders an optical glass surface over already-drawn canvas pixels with separable blur,
+    /// circular-arc bevel refraction, subtle spectral dispersion, crystal rim lighting,
+    /// and optional pointer-tracked sheen.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_glass_surface(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        continuous: bool,
+        tint: Color,
+        is_dark: bool,
+        frost: f32,
+        pointer: Option<(f32, f32)>,
+    ) {
+        if w <= 0.0 || h <= 0.0 {
+            return;
+        }
+        let min_x = (x.floor() as i32 - 1).max(self.clip.0);
+        let min_y = (y.floor() as i32 - 1).max(self.clip.1);
+        let max_x = ((x + w).ceil() as i32 + 1).min(self.clip.2 - 1);
+        let max_y = ((y + h).ceil() as i32 + 1).min(self.clip.3 - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        let blur_r = (frost.clamp(0.0, 1.0) * 6.0).round() as i32;
+        let pad = blur_r * 2 + 12;
+        let sx0 = (min_x - pad).max(0);
+        let sy0 = (min_y - pad).max(0);
+        let sx1 = (max_x + pad + 1).min(self.width);
+        let sy1 = (max_y + pad + 1).min(self.height);
+        let sw = (sx1 - sx0) as usize;
+        let sh = (sy1 - sy0) as usize;
+        if sw == 0 || sh == 0 {
+            return;
+        }
+
+        let mut snap = vec![0.0_f32; sw * sh * 3];
+        for row in 0..sh {
+            let src_y = sy0 + row as i32;
+            let row_base = ((src_y * self.width + sx0) * 4) as usize;
+            let dst_base = row * sw * 3;
+            for col in 0..sw {
+                let s = row_base + col * 4;
+                let d = dst_base + col * 3;
+                if s + 3 < self.pixels.len() {
+                    snap[d] = self.pixels[s + 2] as f32 / 255.0;
+                    snap[d + 1] = self.pixels[s + 1] as f32 / 255.0;
+                    snap[d + 2] = self.pixels[s] as f32 / 255.0;
+                }
+            }
+        }
+        if blur_r >= 1 {
+            box_blur_rgb_separable(&mut snap, sw, sh, blur_r as usize);
+            box_blur_rgb_separable(&mut snap, sw, sh, blur_r as usize);
+        }
+
+        let half_w = w * 0.5;
+        let half_h = h * 0.5;
+        let cx = x + half_w;
+        let cy = y + half_h;
+        let min_half = half_w.min(half_h);
+        let is_capsule = radius >= min_half - 0.5;
+        let use_cont = continuous && !is_capsule;
+        let band = 12.0_f32.min(min_half).max(1.0);
+        let reach = min_half * 0.5;
+        let ptr_r = min_half.max(22.0) * 1.7;
+        let active_ptr = pointer.filter(|(mx, my)| {
+            *mx >= x - 24.0 && *my >= y - 24.0 && *mx <= x + w + 24.0 && *my <= y + h + 24.0
+        });
+        let trans = (
+            1.0 + ((tint.r * 1.16 + 0.08).clamp(0.0, 1.0) - 1.0) * tint.a * 0.55,
+            1.0 + ((tint.g * 1.16 + 0.08).clamp(0.0, 1.0) - 1.0) * tint.a * 0.55,
+            1.0 + ((tint.b * 1.16 + 0.08).clamp(0.0, 1.0) - 1.0) * tint.a * 0.55,
+        );
+        let mix_a = tint.a * 0.82;
+
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let fx = px as f32 + 0.5;
+                let fy = py as f32 + 0.5;
+                let rx = fx - cx;
+                let ry = fy - cy;
+                let d = superellipse_box_sdf(rx, ry, half_w, half_h, radius, use_cont);
+                if d >= 0.75 {
+                    continue;
+                }
+                let cov = (0.75 - d).clamp(0.0, 1.0);
+                let depth = (-d).max(0.0);
+
+                let (mut r, mut g, mut b, nx, ny) = if depth < band + 1.5 {
+                    let dx = superellipse_box_sdf(rx + 1.0, ry, half_w, half_h, radius, use_cont)
+                        - superellipse_box_sdf(rx - 1.0, ry, half_w, half_h, radius, use_cont);
+                    let dy = superellipse_box_sdf(rx, ry + 1.0, half_w, half_h, radius, use_cont)
+                        - superellipse_box_sdf(rx, ry - 1.0, half_w, half_h, radius, use_cont);
+                    let len = (dx * dx + dy * dy).sqrt();
+                    let (nx, ny) = if len > 1e-4 { (dx / len, dy / len) } else { (0.0, -1.0) };
+                    if depth < band {
+                        let xb = (depth / band).clamp(0.0, 1.0);
+                        let pull = (10.0 * (1.0 - ((2.0 - xb) * xb).max(0.0).sqrt())).min(reach);
+                        let rr = sample_snap_rgb(&snap, sw, sh, fx - nx * (pull + 0.85) - sx0 as f32, fy - ny * (pull + 0.85) - sy0 as f32).0;
+                        let gg = sample_snap_rgb(&snap, sw, sh, fx - nx * pull - sx0 as f32, fy - ny * pull - sy0 as f32).1;
+                        let bp = (pull - 0.85).max(0.0);
+                        let bb = sample_snap_rgb(&snap, sw, sh, fx - nx * bp - sx0 as f32, fy - ny * bp - sy0 as f32).2;
+                        (rr, gg, bb, nx, ny)
+                    } else {
+                        let c = sample_snap_rgb(&snap, sw, sh, fx - sx0 as f32, fy - sy0 as f32);
+                        (c.0, c.1, c.2, nx, ny)
+                    }
+                } else {
+                    let c = sample_snap_rgb(&snap, sw, sh, fx - sx0 as f32, fy - sy0 as f32);
+                    (c.0, c.1, c.2, 0.0, -1.0)
+                };
+
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let sat = 1.26_f32;
+                r = (luma + (r - luma) * sat).clamp(0.0, 1.0);
+                g = (luma + (g - luma) * sat).clamp(0.0, 1.0);
+                b = (luma + (b - luma) * sat).clamp(0.0, 1.0);
+
+                r = (r * trans.0) * (1.0 - mix_a) + tint.r * mix_a;
+                g = (g * trans.1) * (1.0 - mix_a) + tint.g * mix_a;
+                b = (b * trans.2) * (1.0 - mix_a) + tint.b * mix_a;
+
+                if depth < band + 1.0 {
+                    let key = (-0.7071 * nx - 0.7071 * ny).clamp(0.0, 1.0);
+                    let fill = (0.7071 * nx + 0.7071 * ny).clamp(0.0, 1.0);
+                    let dir = 0.28 + 0.72 * key.max(0.65 * fill);
+                    let line = (1.0 + d / 1.35).clamp(0.0, 1.0);
+                    let sharp = line.powf(1.55);
+                    let glow = (1.0 + d / (band * 0.85).max(8.0)).clamp(0.0, 1.0);
+                    let rim_k = if is_dark { 0.36 } else { 0.62 };
+                    let mut lit = (rim_k * dir * sharp.max(0.35 * glow * glow)).clamp(0.0, 0.88);
+                    if let Some((mx, my)) = active_ptr {
+                        let d_ptr = ((fx - mx) * (fx - mx) + (fy - my) * (fy - my)).sqrt() / ptr_r;
+                        let spot = (-d_ptr * d_ptr * 2.2).exp() * if is_dark { 0.14 } else { 0.18 };
+                        let rim_b = (-d_ptr * d_ptr * 3.0).exp() * sharp * 0.26;
+                        lit = (lit + spot + rim_b).clamp(0.0, 0.92);
+                    }
+                    r += (1.0 - r) * lit;
+                    g += (1.0 - g) * lit;
+                    b += (1.0 - b) * lit;
+
+                    if d > -1.0 {
+                        let edge_kiss = ((d + 1.0).clamp(0.0, 1.0)) * (1.0 - (d / 0.6).clamp(0.0, 1.0));
+                        let kiss_k = edge_kiss * if is_dark { 0.24 } else { 0.12 };
+                        r *= 1.0 - kiss_k;
+                        g *= 1.0 - kiss_k;
+                        b *= 1.0 - kiss_k;
+                    }
+                } else if let Some((mx, my)) = active_ptr {
+                    let d_ptr = ((fx - mx) * (fx - mx) + (fy - my) * (fy - my)).sqrt() / ptr_r;
+                    let spot = ((-d_ptr * d_ptr * 2.2).exp() * if is_dark { 0.14 } else { 0.18 }).clamp(0.0, 0.30);
+                    r += (1.0 - r) * spot;
+                    g += (1.0 - g) * spot;
+                    b += (1.0 - b) * spot;
+                }
+
+                self.blend_pixel(px, py, Color { r, g, b, a: 1.0 }, cov);
+            }
+        }
+    }
+
     fn fill_rect_shaped(
         &mut self,
         x: f32,
@@ -1726,6 +1892,74 @@ fn superellipse_box_sdf(
 }
 
 #[inline]
+fn box_blur_rgb_separable(buf: &mut [f32], w: usize, h: usize, radius: usize) {
+    if radius == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let mut tmp = vec![0.0_f32; buf.len()];
+    let denom = (radius * 2 + 1) as f32;
+    let r_i = radius as isize;
+    let w_i = w as isize;
+    let h_i = h as isize;
+
+    for y in 0..h {
+        let row = y * w * 3;
+        let (mut sr, mut sg, mut sb) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for k in -r_i..=r_i {
+            let xk = k.clamp(0, w_i - 1) as usize;
+            let i = row + xk * 3;
+            sr += buf[i];
+            sg += buf[i + 1];
+            sb += buf[i + 2];
+        }
+        for x in 0..w {
+            let d = row + x * 3;
+            tmp[d] = sr / denom;
+            tmp[d + 1] = sg / denom;
+            tmp[d + 2] = sb / denom;
+            let rem_x = (x as isize - r_i).clamp(0, w_i - 1) as usize;
+            let add_x = (x as isize + r_i + 1).clamp(0, w_i - 1) as usize;
+            let ir = row + rem_x * 3;
+            let ia = row + add_x * 3;
+            sr += buf[ia] - buf[ir];
+            sg += buf[ia + 1] - buf[ir + 1];
+            sb += buf[ia + 2] - buf[ir + 2];
+        }
+    }
+
+    for x in 0..w {
+        let (mut sr, mut sg, mut sb) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for k in -r_i..=r_i {
+            let yk = k.clamp(0, h_i - 1) as usize;
+            let i = (yk * w + x) * 3;
+            sr += tmp[i];
+            sg += tmp[i + 1];
+            sb += tmp[i + 2];
+        }
+        for y in 0..h {
+            let d = (y * w + x) * 3;
+            buf[d] = sr / denom;
+            buf[d + 1] = sg / denom;
+            buf[d + 2] = sb / denom;
+            let rem_y = (y as isize - r_i).clamp(0, h_i - 1) as usize;
+            let add_y = (y as isize + r_i + 1).clamp(0, h_i - 1) as usize;
+            let ir = (rem_y * w + x) * 3;
+            let ia = (add_y * w + x) * 3;
+            sr += tmp[ia] - tmp[ir];
+            sg += tmp[ia + 1] - tmp[ir + 1];
+            sb += tmp[ia + 2] - tmp[ir + 2];
+        }
+    }
+}
+
+#[inline]
+fn sample_snap_rgb(buf: &[f32], w: usize, h: usize, lx: f32, ly: f32) -> (f32, f32, f32) {
+    let px = ((lx - 0.5).round() as isize).clamp(0, w as isize - 1) as usize;
+    let py = ((ly - 0.5).round() as isize).clamp(0, h as isize - 1) as usize;
+    let idx = (py * w + px) * 3;
+    (buf[idx], buf[idx + 1], buf[idx + 2])
+}
+
 fn to_u8(v: f32) -> u8 {
     (v.clamp(0.0, 1.0) * 255.0).round() as u8
 }
@@ -1907,6 +2141,37 @@ mod tests {
             canvas.clip_to_window_shape(16.0, true);
         }
         assert_eq!(shaped, before);
+    }
+
+    #[test]
+    fn fill_glass_surface_blurs_refracts_and_respects_bounds() {
+        let (w, h) = (120, 80);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        {
+            let mut canvas = Canvas::new(w, h, &mut buf);
+            canvas.fill_rounded_rect(0.0, 0.0, 60.0, 80.0, 0.0, Color::from_rgb_hex(0x000000));
+            canvas.fill_rounded_rect(60.0, 0.0, 60.0, 80.0, 0.0, Color::from_rgb_hex(0xFFFFFF));
+            canvas.fill_glass_surface(
+                20.0,
+                14.0,
+                80.0,
+                52.0,
+                18.0,
+                true,
+                Color::from_rgba8(245, 248, 252, 96),
+                false,
+                0.70,
+                Some((60.0, 40.0)),
+            );
+        }
+        let px_at = |x: i32, y: i32| -> [u8; 4] {
+            let idx = ((y * w + x) * 4) as usize;
+            [buf[idx], buf[idx + 1], buf[idx + 2], buf[idx + 3]]
+        };
+        assert_eq!(px_at(2, 2), [0, 0, 0, 255]);
+        assert_eq!(px_at(w - 2, h - 2), [255, 255, 255, 255]);
+        let mid_seam = px_at(58, 40);
+        assert!(mid_seam[0] > 15 && mid_seam[0] < 245, "expected blurred glass at seam, got {mid_seam:?}");
     }
 
     #[test]

@@ -1656,24 +1656,18 @@ impl Widget {
             }
             Self::Toast { rect, text } => {
                 canvas.draw_shadow(rect.x, rect.y, rect.w, rect.h, geom.medium_radius, 10);
-                fill_shape(
-                    canvas,
+                let glass_tint = palette.elevated_bg.with_alpha(if is_dark { 0.56 } else { 0.64 });
+                canvas.fill_glass_surface(
                     rect.x,
                     rect.y,
                     rect.w,
                     rect.h,
                     geom.medium_radius,
-                    palette.window_bg.with_alpha(0.92),
-                );
-                stroke_shape(
-                    canvas,
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    geom.medium_radius,
-                    1.0,
-                    palette.shell_border,
+                    geom.continuous_corners,
+                    glass_tint,
+                    is_dark,
+                    0.55,
+                    None,
                 );
                 let tw = fonts.measure_width(text, 12.5);
                 canvas.draw_text(
@@ -1791,14 +1785,23 @@ impl Widget {
                 }
                 let r = rect.h * 0.5;
                 let track_col = if is_dark {
-                    Color::from_rgba8(28, 30, 36, 210)
+                    Color::from_rgba8(28, 30, 36, 140)
                 } else {
-                    Color::from_rgba8(245, 247, 250, 215)
+                    Color::from_rgba8(248, 250, 252, 135)
                 };
                 canvas.draw_shadow(rect.x, rect.y, rect.w, rect.h, r, 10);
-                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, track_col);
-                let rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.18 } else { 0.72 });
-                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, r, 1.0, rim);
+                canvas.fill_glass_surface(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    r,
+                    false,
+                    track_col,
+                    is_dark,
+                    0.28,
+                    Some((ui.pointer_x, ui.pointer_y)),
+                );
 
                 let count = items.len();
                 let tab_w = (rect.w - 6.0).max(1.0) / count as f32;
@@ -2036,8 +2039,19 @@ impl Widget {
                 };
                 let pop_rect = combobox_popup_rect(*rect, options.len(), canvas.height as f32);
                 canvas.draw_shadow(pop_rect.x, pop_rect.y, pop_rect.w, pop_rect.h, pop_r, 10);
-                fill_shape(canvas, pop_rect.x, pop_rect.y, pop_rect.w, pop_rect.h, pop_r, palette.elevated_bg);
-                stroke_shape(canvas, pop_rect.x, pop_rect.y, pop_rect.w, pop_rect.h, pop_r, 0.85, palette.shell_border);
+                let glass_tint = palette.elevated_bg.with_alpha(if is_dark { 0.56 } else { 0.64 });
+                canvas.fill_glass_surface(
+                    pop_rect.x,
+                    pop_rect.y,
+                    pop_rect.w,
+                    pop_rect.h,
+                    pop_r,
+                    geom.continuous_corners,
+                    glass_tint,
+                    is_dark,
+                    0.62,
+                    Some((ui.pointer_x, ui.pointer_y)),
+                );
                 for (i, opt) in options.iter().enumerate() {
                     let ry = pop_rect.y + COMBO_PAD_Y + i as f32 * row_h;
                     let r = Rect::new(pop_rect.x + 6.0, ry, (pop_rect.w - 12.0).max(8.0), row_h);
@@ -2063,8 +2077,19 @@ impl Widget {
                     Color::from_rgba8(60, 60, 67, 24)
                 };
                 canvas.draw_shadow(rect.x, rect.y, rect.w, pop_h, pop_r, 12);
-                fill_shape(canvas, rect.x, rect.y, rect.w, pop_h, pop_r, palette.elevated_bg);
-                stroke_shape(canvas, rect.x, rect.y, rect.w, pop_h, pop_r, 0.85, palette.shell_border);
+                let glass_tint = palette.elevated_bg.with_alpha(if is_dark { 0.56 } else { 0.64 });
+                canvas.fill_glass_surface(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    pop_h,
+                    pop_r,
+                    geom.continuous_corners,
+                    glass_tint,
+                    is_dark,
+                    0.62,
+                    Some((ui.pointer_x, ui.pointer_y)),
+                );
                 let mut y = rect.y + MENU_PAD_Y;
                 for (label, destructive) in items {
                     if label == "---" {
@@ -2107,17 +2132,18 @@ impl Widget {
 
                 let card_r = geom.window_radius.max(28.0);
                 canvas.draw_shadow(rect.x, rect.y, rect.w, rect.h, card_r, 16);
-                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, card_r, palette.elevated_bg);
-                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, card_r, 0.85, palette.shell_border);
-                stroke_shape(
-                    canvas,
-                    rect.x + 0.5,
-                    rect.y + 0.5,
-                    (rect.w - 1.0).max(1.0),
-                    (rect.h - 1.0).max(1.0),
-                    (card_r - 0.5).max(1.0),
-                    0.75,
-                    white.with_alpha(if is_dark { 0.16 } else { 0.55 }),
+                let glass_tint = palette.elevated_bg.with_alpha(if is_dark { 0.54 } else { 0.62 });
+                canvas.fill_glass_surface(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    card_r,
+                    geom.continuous_corners,
+                    glass_tint,
+                    is_dark,
+                    0.72,
+                    Some((ui.pointer_x, ui.pointer_y)),
                 );
 
                 canvas.draw_text_bold(fonts, title, rect.x + 22.0, rect.y + 34.0, 14.5, palette.text_primary);
@@ -2214,17 +2240,18 @@ impl Widget {
 
                 let card_r = geom.window_radius.max(26.0);
                 canvas.draw_shadow(rect.x, rect.y, rect.w, rect.h, card_r, 16);
-                fill_shape(canvas, rect.x, rect.y, rect.w, rect.h, card_r, palette.elevated_bg);
-                stroke_shape(canvas, rect.x, rect.y, rect.w, rect.h, card_r, 0.85, palette.shell_border);
-                stroke_shape(
-                    canvas,
-                    rect.x + 0.5,
-                    rect.y + 0.5,
-                    (rect.w - 1.0).max(1.0),
-                    (rect.h - 1.0).max(1.0),
-                    (card_r - 0.5).max(1.0),
-                    0.75,
-                    white.with_alpha(if is_dark { 0.16 } else { 0.55 }),
+                let glass_tint = palette.elevated_bg.with_alpha(if is_dark { 0.54 } else { 0.62 });
+                canvas.fill_glass_surface(
+                    rect.x,
+                    rect.y,
+                    rect.w,
+                    rect.h,
+                    card_r,
+                    geom.continuous_corners,
+                    glass_tint,
+                    is_dark,
+                    0.72,
+                    Some((ui.pointer_x, ui.pointer_y)),
                 );
 
                 if is_sheet {

@@ -631,6 +631,7 @@ pub struct ShellClickResult {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackdropTier {
+    Clear,
     Crisp,
     Medium,
     Deep,
@@ -3531,6 +3532,7 @@ impl ShellState {
         if self.overlay == ActiveOverlay::LockScreen {
             self.ui.pointer_x = px;
             self.ui.pointer_y = py;
+            self.blur_commit.increment();
             let hov = self.lock_hover_target(px, py);
             if hov != self.last_lock_hover {
                 self.last_lock_hover = hov;
@@ -3603,6 +3605,20 @@ impl ShellState {
         self.last_topbar_hover = now_topbar_hover;
         if !panels_hidden && self.overlay == ActiveOverlay::None && (was_in_dock || now_in_dock) {
             self.dock_dirty = true;
+            self.blur_commit.increment();
+        }
+        if self.open_menu.is_some()
+            || matches!(
+                self.overlay,
+                ActiveOverlay::ControlCenter
+                    | ActiveOverlay::NotificationCenter
+                    | ActiveOverlay::PolkitAuth
+                    | ActiveOverlay::WindowSwitcher
+                    | ActiveOverlay::ClipboardHistory
+                    | ActiveOverlay::NotResponding
+            )
+        {
+            self.blur_commit.increment();
         }
         if let Some(menu) = &self.open_menu {
             let ph = menu.item_index_at(px, py);
@@ -3807,6 +3823,7 @@ impl ShellState {
         }
         if self.dock_pressed_idx.take().is_some() {
             self.dock_dirty = true;
+            self.blur_commit.increment();
         }
         if self.ui.pressed_id.is_some() || self.ui.active_slider_id.is_some() {
             if self.ui.active_slider_id.is_some() && self.overlay == ActiveOverlay::ControlCenter {
@@ -3815,6 +3832,7 @@ impl ShellState {
             self.ui.pressed_id = None;
             self.ui.active_slider_id = None;
             self.ui_dirty = true;
+            self.blur_commit.increment();
         }
     }
 
@@ -4583,6 +4601,7 @@ impl ShellState {
 
                 self.dock_pressed_idx = Some(slot_idx);
                 self.dock_dirty = true;
+                self.blur_commit.increment();
                 if let Some(key) = dock_slot_key(&slot_clone) {
                     let launching = matches!(slot_clone.action, DockAction::LaunchOrFocus { .. }) && !slot_clone.running;
                     if launching || !matches!(slot_clone.action, DockAction::LaunchOrFocus { .. }) {
@@ -5697,8 +5716,31 @@ impl ShellState {
         } else {
             (bg_color, glass_params, lens_params)
         };
+        let pointer_local = if !self.model.reduce_transparency && eff_glass[0] > 0.5 {
+            let lx = self.ui.pointer_x - area.loc.x as f32;
+            let ly = self.ui.pointer_y - area.loc.y as f32;
+            let pad = 28.0_f32;
+            let in_zone = lx >= -pad
+                && ly >= -pad
+                && lx <= area.size.w as f32 + pad
+                && ly <= area.size.h as f32 + pad;
+            let hover_s = if in_zone { 1.0_f32 } else { 0.0 };
+            let press_s = if in_zone
+                && (self.dock_pressed_idx.is_some()
+                    || self.ui.pressed_id.is_some()
+                    || self.ui.active_slider_id.is_some())
+            {
+                1.0_f32
+            } else {
+                0.0
+            };
+            [lx, ly, hover_s, press_s]
+        } else {
+            [0.0; 4]
+        };
         if let (Some(backdrops), Some(shaders)) = (&self.blur_tex, &self.shaders) {
             let tex = match tier {
+                BackdropTier::Clear => &backdrops.clear,
                 BackdropTier::Crisp => &backdrops.crisp,
                 BackdropTier::Medium => &backdrops.medium,
                 BackdropTier::Deep => &backdrops.deep,
@@ -5716,6 +5758,7 @@ impl ShellState {
                 border_width,
                 glass_params: eff_glass,
                 lens_params: eff_lens,
+                pointer_local,
             }));
         }
         fallback.cloned().map(ShellRenderElement::Glass)
@@ -5733,32 +5776,32 @@ impl ShellState {
         let is_dark = matches!(theme.mode, ThemeMode::Dark);
         let no_border = [0.0_f32, 0.0, 0.0, 0.0];
 
-        // Calibrated crystal glass tints and dome optics per surface
+        // Calibrated crystal glass presets: Clear (Floating Dock/Lock Pill), Regular (Panels/OSD/Toasts), Control (Popup menus)
         let dock_tint = if matches!(theme.shell.dock_style, DockStyle::Floating) {
-            if is_dark { [0.16, 0.17, 0.19, 0.20] } else { [0.99, 0.99, 1.0, 0.13] }
+            if is_dark { [0.12, 0.13, 0.16, 0.18] } else { [0.99, 0.99, 1.0, 0.10] }
         } else if is_dark {
             [0.15, 0.16, 0.18, 0.44]
         } else {
             [0.86, 0.88, 0.92, 0.28]
         };
         let dock_optics = if matches!(theme.shell.dock_style, DockStyle::Floating) {
-            [18.0_f32, 26.0, 1.65, 1.10]
+            [18.0_f32, 28.0, 1.72, 1.18]
         } else {
             [4.0_f32, 6.0, 1.25, 0.5]
         };
         let dock_lens = if matches!(theme.shell.dock_style, DockStyle::Floating) {
-            [1.06_f32 + 0.05 * self.dock_mag_ramp, 1.12, 1.20, 0.40 + 0.40 * self.dock_mag_ramp]
+            [1.06_f32 + 0.05 * self.dock_mag_ramp, 1.16, 1.32, 0.46 + 0.36 * self.dock_mag_ramp]
         } else {
             [1.0_f32, 1.0, 1.0, 0.0]
         };
-        let cc_tint = if is_dark { [0.15, 0.16, 0.19, 0.52] } else { [0.98, 0.98, 1.0, 0.46] };
-        let cc_optics = [16.0_f32, 22.0, 1.50, 1.0];
-        let popup_tint = if is_dark { [0.16, 0.17, 0.19, 0.58] } else { [0.98, 0.98, 1.0, 0.54] };
-        let popup_optics = [14.0_f32, 18.0, 1.45, 0.98];
-        let osd_tint = if is_dark { [0.13, 0.14, 0.17, 0.58] } else { [0.95, 0.96, 0.98, 0.50] };
-        let toast_tint = if is_dark { [0.16, 0.17, 0.20, 0.54] } else { [0.98, 0.98, 1.0, 0.52] };
-        let panel_optics = [16.0_f32, 20.0, 1.45, 0.98];
-        let panel_lens = [1.04_f32, 1.08, 1.18, 0.22];
+        let cc_tint = if is_dark { [0.12, 0.13, 0.16, 0.38] } else { [0.98, 0.99, 1.0, 0.34] };
+        let cc_optics = [16.0_f32, 24.0, 1.58, 1.12];
+        let popup_tint = if is_dark { [0.14, 0.15, 0.18, 0.46] } else { [0.98, 0.99, 1.0, 0.42] };
+        let popup_optics = [14.0_f32, 20.0, 1.52, 1.08];
+        let osd_tint = if is_dark { [0.11, 0.12, 0.15, 0.42] } else { [0.96, 0.97, 0.99, 0.36] };
+        let toast_tint = if is_dark { [0.13, 0.14, 0.17, 0.42] } else { [0.98, 0.99, 1.0, 0.38] };
+        let panel_optics = [16.0_f32, 22.0, 1.55, 1.10];
+        let panel_lens = [1.04_f32, 1.10, 1.24, 0.30];
         let topbar_tint = if is_dark { [0.14, 0.16, 0.19, 0.30] } else { [0.80, 0.84, 0.88, 0.18] };
         let flat_blur_optics = [0.0_f32, 0.0, 1.15, 0.0];
         let flat_lens = [1.0_f32, 1.0, 1.0, 0.0];
@@ -5792,13 +5835,13 @@ impl ShellState {
                 if let Some(el) = self.make_frosted_panel(
                     self.lock_pill_id.clone(),
                     pill_area,
-                    [0.44, 0.45, 0.48, 0.22],
-                    [0.0, 0.0, 0.0, 0.22],
+                    [0.42, 0.44, 0.48, 0.18],
+                    [0.0, 0.0, 0.0, 0.20],
                     pr.h * 0.5,
                     0.75,
-                    [14.0, 22.0, 1.85, 0.85],
-                    [1.03, 1.06, 1.15, 0.42],
-                    BackdropTier::Medium,
+                    [14.0, 24.0, 1.80, 1.10],
+                    [1.04, 1.12, 1.24, 0.45],
+                    BackdropTier::Clear,
                     None,
                 ) {
                     out.push(el);
@@ -5863,7 +5906,7 @@ impl ShellState {
                 0.0,
                 popup_optics,
                 panel_lens,
-                BackdropTier::Medium,
+                BackdropTier::Crisp,
                 self.popup_elem.as_ref(),
             ) {
                 out.push(el);
@@ -6066,6 +6109,11 @@ impl ShellState {
             } else {
                 0.0
             };
+            let dock_tier = if matches!(theme.shell.dock_style, DockStyle::Floating) {
+                BackdropTier::Clear
+            } else {
+                BackdropTier::Crisp
+            };
             if let Some(el) = self.make_frosted_panel(
                 self.dock_id.clone(),
                 eff_dock,
@@ -6075,7 +6123,7 @@ impl ShellState {
                 0.0,
                 dock_optics,
                 dock_lens,
-                BackdropTier::Crisp,
+                dock_tier,
                 self.dock_elem.as_ref(),
             ) {
                 out.push(el);
