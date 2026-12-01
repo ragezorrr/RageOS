@@ -11,7 +11,7 @@ use smithay::{
                 GlesError, GlesFrame, GlesPixelProgram, GlesRenderer, GlesTexProgram, GlesTexture,
                 Uniform, UniformName, UniformType,
             },
-            utils::{draw_render_elements, CommitCounter, DamageSet, OpaqueRegions},
+            utils::{CommitCounter, DamageSet, OpaqueRegions},
             Bind, Frame, Offscreen, Renderer, Texture,
         },
     },
@@ -293,9 +293,19 @@ void main() {
 
     vec3 frosted;
     if (bevel > 0.5) {
-        // Optical color transmission + airy frost wash keeping refraction and depth alive
-        vec3 trans = mix(vec3(1.0), clamp(u_bg_color.rgb * 1.16 + vec3(0.08), vec3(0.0), vec3(1.0)), u_bg_color.a * 0.55);
-        frosted = mix(blurred * trans, u_bg_color.rgb, u_bg_color.a * 0.78);
+        // Optical color transmission + backdrop-adaptive frost wash so readable popups stay
+        // crisp over contrasting app windows while Clear glass remains crystal-transparent.
+        float panel_mask = smoothstep(0.24, 0.34, u_bg_color.a);
+        float tint_luma = dot(u_bg_color.rgb, vec3(0.2126, 0.7152, 0.0722));
+        float dark_under_light = clamp((0.72 - luma) / 0.72, 0.0, 1.0);
+        float light_under_dark = clamp((luma - 0.32) / 0.68, 0.0, 1.0);
+        float mismatch = tint_luma > 0.5 ? dark_under_light : light_under_dark;
+        float adapt = mismatch * panel_mask;
+        float trans_w = u_bg_color.a * (0.55 + (tint_luma > 0.5 ? 0.0 : 0.35 * adapt));
+        vec3 trans = mix(vec3(1.0), clamp(u_bg_color.rgb * 1.16 + vec3(0.08), vec3(0.0), vec3(1.0)), trans_w);
+        float target_mix = tint_luma > 0.5 ? 0.78 : 0.74;
+        float wash_w = mix(u_bg_color.a * 0.78, target_mix, adapt);
+        frosted = mix(blurred * trans, u_bg_color.rgb, wash_w);
     } else {
         frosted = mix(blurred, u_bg_color.rgb, u_bg_color.a);
     }
@@ -549,11 +559,13 @@ impl BlurPipeline {
 
     /// Captures wallpaper + mapped surfaces at half-res (clear optical glass) and builds crisp/medium/deep Kawase tiers
     /// only when an overlay/popup/toast/OSD needs them (or on initial allocation).
+    #[allow(clippy::too_many_arguments)]
     pub fn update_backdrop<W: RenderElement<GlesRenderer>>(
         &mut self,
         renderer: &mut GlesRenderer,
         shaders: &ShellShaders,
         output_size: Size<i32, Physical>,
+        output_scale: f64,
         wallpaper_elem: &W,
         space_elems: &[SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>],
         need_medium_deep: bool,
@@ -567,10 +579,11 @@ impl BlurPipeline {
         let hh = self.half_size.h;
         let half_phys = Size::from((hw, hh));
         let half_damage = [Rectangle::from_size(half_phys)];
-        let half_scale = Scale::from((
-            hw as f64 / output_size.w.max(1) as f64,
-            hh as f64 / output_size.h.max(1) as f64,
-        ));
+        let eff_scale = Scale::from(if output_scale.is_finite() && output_scale > 0.05 {
+            output_scale
+        } else {
+            1.0
+        });
 
         // Pass 0: render wallpaper + open windows into half-res half_a
         {
@@ -585,8 +598,13 @@ impl BlurPipeline {
             let wp_src = wallpaper_elem.src();
             let _ = frame.clear([0.08, 0.12, 0.24, 1.0].into(), &half_damage);
             let _ = wallpaper_elem.draw(&mut frame, wp_src, dst, &half_damage, &[]);
-            if !space_elems.is_empty() {
-                let _ = draw_render_elements(&mut frame, half_scale, space_elems, &half_damage);
+            for elem in space_elems.iter().rev() {
+                let full_geo = elem.geometry(eff_scale);
+                let scaled_dst = scale_rect_to_backdrop(full_geo, output_size, half_phys);
+                if scaled_dst.size.w > 0 && scaled_dst.size.h > 0 {
+                    let local_dmg = [Rectangle::from_size(scaled_dst.size)];
+                    let _ = elem.draw(&mut frame, elem.src(), scaled_dst, &local_dmg, &[]);
+                }
             }
             let _ = frame.finish();
         }
@@ -896,6 +914,21 @@ pub(crate) fn glass_damage_since(
     }
 }
 
+/// Scales a full-output physical element rect (both origin and size) into the offscreen backdrop target.
+pub(crate) fn scale_rect_to_backdrop(
+    full_geo: Rectangle<i32, Physical>,
+    output_size: Size<i32, Physical>,
+    target_size: Size<i32, Physical>,
+) -> Rectangle<i32, Physical> {
+    let sx = target_size.w as f64 / output_size.w.max(1) as f64;
+    let sy = target_size.h as f64 / output_size.h.max(1) as f64;
+    let x0 = (full_geo.loc.x as f64 * sx).round() as i32;
+    let y0 = (full_geo.loc.y as f64 * sy).round() as i32;
+    let x1 = ((full_geo.loc.x + full_geo.size.w) as f64 * sx).round() as i32;
+    let y1 = ((full_geo.loc.y + full_geo.size.h) as f64 * sy).round() as i32;
+    Rectangle::new((x0, y0).into(), ((x1 - x0).max(0), (y1 - y0).max(0)).into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -913,5 +946,22 @@ mod tests {
         assert!(glass_damage_since(area, c1, scale, Some(c1)).is_empty());
         assert_eq!(glass_damage_since(area, c1, scale, Some(c2)).len(), 1);
         assert_eq!(glass_damage_since(area, c1, scale, None).len(), 1);
+    }
+
+    #[test]
+    fn scale_rect_to_backdrop_scales_both_origin_and_size() {
+        let r1 = scale_rect_to_backdrop(
+            Rectangle::new((48, 56).into(), (777, 480).into()),
+            (1280, 800).into(),
+            (640, 400).into(),
+        );
+        assert_eq!(r1, Rectangle::new((24, 28).into(), (389, 240).into()));
+
+        let r2 = scale_rect_to_backdrop(
+            Rectangle::new((200, 160).into(), (1600, 1000).into()),
+            (3840, 2160).into(),
+            (1920, 1080).into(),
+        );
+        assert_eq!(r2, Rectangle::new((100, 80).into(), (800, 500).into()));
     }
 }

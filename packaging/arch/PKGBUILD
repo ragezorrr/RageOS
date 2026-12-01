@@ -47,7 +47,7 @@ else
     pkgname=("${_all_rage_pkgs[@]}")
 fi
 
-pkgver=0.1.20
+pkgver=0.1.21
 pkgrel=1
 pkgdesc='Pure-Rust Wayland desktop environment and apps for Arch Linux'
 arch=('x86_64')

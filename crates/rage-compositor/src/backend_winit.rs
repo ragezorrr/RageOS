@@ -292,13 +292,13 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let cached_wins = {
                 let renderer = backend.renderer();
                 let preview_win_elems =
-                    space_render_elements(renderer, [&state.space], &output, out_scale as f32)
+                    space_render_elements(renderer, [&state.space], &output, 1.0_f32)
                         .ok();
                 if !hide_shell {
                     if let Some(elems_ref) = preview_win_elems.as_deref() {
                         state
                             .shell
-                            .prepare_backdrop(renderer, out_phys, elems_ref);
+                            .prepare_backdrop(renderer, out_phys, out_scale, elems_ref);
                     }
                 }
                 preview_win_elems
@@ -315,9 +315,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let win_elems = if let Some(w) = cached_wins.as_ref() {
                     let _ = w;
-                    space_render_elements(renderer, [&state.space], &output, out_scale as f32)?
+                    space_render_elements(renderer, [&state.space], &output, 1.0_f32)?
                 } else {
-                    space_render_elements(renderer, [&state.space], &output, out_scale as f32)?
+                    space_render_elements(renderer, [&state.space], &output, 1.0_f32)?
                 };
                 let win_shadows = if hide_shell {
                     Vec::new()
@@ -417,7 +417,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
                 let win_elems = match cached_wins {
                     Some(w) => w,
-                    None => space_render_elements(renderer, [&state.space], &output, out_scale as f32)?,
+                    None => space_render_elements(renderer, [&state.space], &output, 1.0_f32)?,
                 };
                 let win_shadows = if hide_shell {
                     Vec::new()

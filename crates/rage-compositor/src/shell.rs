@@ -565,7 +565,7 @@ impl ShellLayout {
         let pw = 440.min(w - 32).max(260);
         let ph = 248.min(h - 64).max(200);
         let nc_w = 348.min(w - 24).max(240);
-        let nc_h = 408
+        let nc_h = 424
             .min(h - theme.shell.topbar_height - theme.shell.dock_height - 24)
             .max(220);
         let nc_x = (w - nc_w - 8).max(0);
@@ -586,6 +586,25 @@ impl ShellLayout {
             launcher,
             polkit_dialog,
         }
+    }
+
+    pub fn notification_center_rect_for(
+        &self,
+        dnd_enabled: bool,
+        notif_count: usize,
+    ) -> Rectangle<i32, Logical> {
+        let base = self.notification_center;
+        let max_cards = if dnd_enabled { 3 } else { 4 };
+        let header_h = if dnd_enabled { 84 } else { 52 };
+        let desired_h = if notif_count == 0 {
+            header_h + 116
+        } else {
+            let shown = notif_count.min(max_cards) as i32;
+            let extra_footer = if notif_count > max_cards { 24 } else { 0 };
+            header_h + shown * 76 + (shown - 1).max(0) * 8 + 14 + extra_footer
+        };
+        let clamped_h = desired_h.clamp(142, base.size.h.max(142));
+        Rectangle::new(base.loc, (base.size.w, clamped_h).into())
     }
 }
 
@@ -2255,6 +2274,13 @@ impl ShellState {
             || self.snap_preview.is_some()
     }
 
+    fn needs_medium_deep_tiers(&self) -> bool {
+        self.overlay != ActiveOverlay::None
+            || self.open_menu.is_some()
+            || !self.toasts.is_empty()
+            || self.osd.is_some()
+    }
+
     fn backdrop_promotion_needed(&self) -> bool {
         let dock_revealed = self.backdrop_dock_was_hidden && !self.dock_is_hidden();
         let overlay_entered = !self.backdrop_overlay_active && self.backdrop_has_extra_frosted();
@@ -2275,6 +2301,7 @@ impl ShellState {
 
     pub fn mark_backdrop_stale(&mut self) {
         self.backdrop_stale = true;
+        self.backdrop_tiers_valid = false;
     }
 
     /// Returns true if `rect` intersects any currently visible frosted-glass panel or active overlay.
@@ -2300,7 +2327,11 @@ impl ShellState {
                 }
             }
             ActiveOverlay::NotificationCenter => {
-                if rects_overlap(rect, self.layout.notification_center) {
+                if rects_overlap(
+                    rect,
+                    self.layout
+                        .notification_center_rect_for(self.model.dnd_enabled, self.notif_history.len()),
+                ) {
                     return true;
                 }
             }
@@ -2379,6 +2410,7 @@ impl ShellState {
             || (self.backdrop_content_dirty
                 && self.last_backdrop_update.elapsed() >= Duration::from_millis(80))
             || (self.backdrop_stale && self.backdrop_promotion_needed())
+            || (self.needs_medium_deep_tiers() && !self.backdrop_tiers_valid)
     }
 
     pub fn set_keyboard_layout(&mut self, label: impl Into<String>) {
@@ -2486,7 +2518,17 @@ impl ShellState {
         raw_actions: Vec<String>,
     ) {
         let actions = parse_notification_actions(&raw_actions);
-        let time_label = current_clock_label_fmt(self.model.clock_24h);
+        let time_label = if self.model.clock_24h {
+            current_date_and_time().1
+        } else {
+            let full = current_clock_label_fmt(false);
+            let parts: Vec<&str> = full.split_whitespace().collect();
+            if parts.len() >= 2 {
+                format!("{} {}", parts[parts.len() - 2], parts[parts.len() - 1])
+            } else {
+                current_date_and_time().1
+            }
+        };
         if let Some(existing) = self.notif_history.iter_mut().find(|n| n.id == id && id != 0) {
             existing.app_name = app_name.clone();
             existing.summary = summary.clone();
@@ -3262,12 +3304,10 @@ impl ShellState {
         &mut self,
         renderer: &mut GlesRenderer,
         output_phys: Size<i32, Physical>,
+        output_scale: f64,
         space_elems: &[SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>],
     ) {
-        let need_medium_deep = self.overlay != ActiveOverlay::None
-            || self.open_menu.is_some()
-            || !self.toasts.is_empty()
-            || self.osd.is_some();
+        let need_medium_deep = self.needs_medium_deep_tiers();
         let overlay_entered = !self.backdrop_overlay_active && self.backdrop_has_extra_frosted();
         let dock_revealed = self.backdrop_dock_was_hidden && !self.dock_is_hidden();
         let promoted = self.backdrop_stale && (overlay_entered || dock_revealed);
@@ -3294,11 +3334,12 @@ impl ShellState {
                 renderer,
                 shaders,
                 output_phys,
+                output_scale,
                 wp_el,
                 space_elems,
                 need_medium_deep,
             );
-            self.backdrop_tiers_valid = need_medium_deep || self.backdrop_tiers_valid;
+            self.backdrop_tiers_valid = need_medium_deep;
             self.blur_commit.increment();
             self.backdrop_dirty = false;
             self.backdrop_content_dirty = false;
@@ -3657,7 +3698,9 @@ impl ShellState {
                 self.last_overlay_hovered = inside;
             }
             ActiveOverlay::NotificationCenter => {
-                let r = self.layout.notification_center;
+                let r = self
+                    .layout
+                    .notification_center_rect_for(self.model.dnd_enabled, self.notif_history.len());
                 let inside = Rect::new(r.loc.x as f32, r.loc.y as f32, r.size.w as f32, r.size.h as f32)
                     .contains(px, py);
                 if inside || self.last_overlay_hovered {
@@ -4811,7 +4854,9 @@ impl ShellState {
 
         // 3b. Notification Center clicks
         if self.overlay == ActiveOverlay::NotificationCenter {
-            let r = self.layout.notification_center;
+            let r = self
+                .layout
+                .notification_center_rect_for(self.model.dnd_enabled, self.notif_history.len());
             let nc_rect = Rect::new(r.loc.x as f32, r.loc.y as f32, r.size.w as f32, r.size.h as f32);
             if !nc_rect.contains(px, py) {
                 self.overlay = ActiveOverlay::None;
@@ -6343,9 +6388,12 @@ impl ShellState {
                 }
             }
             ActiveOverlay::NotificationCenter => {
+                let nc_rect = self
+                    .layout
+                    .notification_center_rect_for(self.model.dnd_enabled, self.notif_history.len());
                 if let Some(el) = self.make_frosted_panel(
                     self.nc_id.clone(),
-                    self.layout.notification_center,
+                    nc_rect,
                     cc_tint,
                     no_border,
                     16.0_f32,
@@ -6353,11 +6401,18 @@ impl ShellState {
                     cc_optics,
                     panel_lens,
                     BackdropTier::Medium,
-                    self.nc_elem.as_ref(),
+                    None,
                 ) {
                     out.push(el);
                 }
-                if let Some(sh) = &self.nc_shadow_elem {
+                if let Some(sh) = &mut self.nc_shadow_elem {
+                    sh.resize(expand_rect(nc_rect, 20, 4), None);
+                    sh.update_uniforms(vec![
+                        Uniform::new("u_radius", 16.0_f32),
+                        Uniform::new("u_spread", 20.0_f32),
+                        Uniform::new("u_opacity", if is_dark { 0.36_f32 } else { 0.24_f32 }),
+                        Uniform::new("u_contact", 0.65_f32),
+                    ]);
                     out.push(ShellRenderElement::Glass(sh.clone()));
                 }
             }
@@ -7267,6 +7322,48 @@ mod tests {
         // Opening an overlay promotes stale backdrop cleanly
         shell.overlay = ActiveOverlay::ControlCenter;
         assert!(shell.backdrop_promotion_needed());
+        assert!(shell.needs_redraw());
+    }
+
+    #[test]
+    fn medium_deep_tiers_invalidate_on_stale_and_trigger_redraw_on_popup() {
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.ui_dirty = false;
+        shell.topbar_dirty = false;
+        shell.dock_dirty = false;
+        shell.popup_dirty = false;
+        shell.overlay_dirty = false;
+        shell.toasts_dirty = false;
+        shell.osd_dirty = false;
+        shell.backdrop_dirty = false;
+        shell.backdrop_content_dirty = false;
+        shell.backdrop_stale = false;
+        shell.backdrop_overlay_active = false;
+        shell.backdrop_tiers_valid = true;
+
+        // Mark backdrop stale when no popup/overlay is visible: tiers invalidate without eager redraw
+        shell.mark_backdrop_stale();
+        assert!(!shell.backdrop_tiers_valid);
+        assert!(!shell.needs_redraw());
+
+        // Even if backdrop_stale was cleared by a Clear/Crisp-only update, missing medium/deep tiers
+        // still trigger redraw when a popup toast or overlay opens.
+        shell.backdrop_stale = false;
+        shell.toasts.push(ActiveToast {
+            id: 1,
+            app_name: "Test".into(),
+            summary: "Title".into(),
+            body: "Body".into(),
+            actions: Vec::new(),
+            created_at: Instant::now(),
+        });
+        assert!(shell.needs_medium_deep_tiers());
+        assert!(shell.needs_redraw());
+
+        shell.toasts.clear();
+        shell.overlay = ActiveOverlay::ControlCenter;
+        assert!(shell.needs_medium_deep_tiers());
         assert!(shell.needs_redraw());
     }
 

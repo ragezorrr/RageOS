@@ -577,13 +577,13 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
             .map(|o| o.current_scale().fractional_scale())
             .unwrap_or(1.0);
         let mut cached_primary_wins = primary_output.as_ref().and_then(|o| {
-            space_render_elements(&mut gpu.renderer, [&rt.state.space], o, primary_scale as f32).ok()
+            space_render_elements(&mut gpu.renderer, [&rt.state.space], o, 1.0_f32).ok()
         });
         if !hide_shell {
             if let Some(preview_wins) = cached_primary_wins.as_deref() {
                 rt.state
                     .shell
-                    .prepare_backdrop(&mut gpu.renderer, out_sz, preview_wins);
+                    .prepare_backdrop(&mut gpu.renderer, out_sz, primary_scale, preview_wins);
             }
         }
         let win_shadows = if hide_shell {
@@ -605,7 +605,7 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                     &mut gpu.renderer,
                     [&rt.state.space],
                     &surf.output,
-                    out_scale as f32,
+                    1.0_f32,
                 ) {
                     w
                 } else {
@@ -615,7 +615,7 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                 &mut gpu.renderer,
                 [&rt.state.space],
                 &surf.output,
-                out_scale as f32,
+                1.0_f32,
             ) {
                 w
             } else {

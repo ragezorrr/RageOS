@@ -1263,7 +1263,7 @@ pub struct ToastHitRegions {
 
 impl ToastHitRegions {
     pub fn compute(rect: Rect, has_action: bool) -> Self {
-        let close_btn = Rect::new(rect.x + rect.w - 26.0, rect.y + 8.0, 18.0, 18.0);
+        let close_btn = Rect::new(rect.x + rect.w - 26.0, rect.y + 12.0, 18.0, 18.0);
         let action_btn = has_action.then(|| {
             Rect::new(rect.x + rect.w - 86.0, rect.y + rect.h - 30.0, 74.0, 22.0)
         });
@@ -1291,18 +1291,18 @@ impl NotificationCenterRegions {
         history: &[NotificationHistoryItem],
     ) -> Self {
         let wf = layout.notification_center.size.w as f32;
-        let calendar_btn = Rect::new(wf - 180.0, 13.0, 56.0, 24.0);
-        let clock_btn = Rect::new(wf - 118.0, 13.0, 48.0, 24.0);
-        let clear_btn = Rect::new(wf - 64.0, 13.0, 52.0, 24.0);
+        let calendar_btn = Rect::new(wf - 194.0, 12.0, 66.0, 24.0);
+        let clock_btn = Rect::new(wf - 122.0, 12.0, 52.0, 24.0);
+        let clear_btn = Rect::new(wf - 64.0, 12.0, 52.0, 24.0);
 
         let mut items = Vec::new();
-        let mut y = if dnd_enabled { 78.0 } else { 48.0 };
+        let mut y = if dnd_enabled { 84.0 } else { 52.0 };
         let max_cards = if dnd_enabled { 3 } else { 4 };
         let card_w = (wf - 24.0).max(180.0);
         let card_h = 76.0;
         for item in history.iter().take(max_cards) {
             let card = Rect::new(12.0, y, card_w, card_h);
-            let close_btn = Rect::new(card.x + card.w - 26.0, card.y + 8.0, 18.0, 18.0);
+            let close_btn = Rect::new(card.x + card.w - 26.0, card.y + 12.0, 18.0, 18.0);
             let action_btn = (!item.actions.is_empty()).then(|| {
                 Rect::new(card.x + card.w - 86.0, card.y + card.h - 30.0, 74.0, 22.0)
             });
@@ -2063,7 +2063,7 @@ pub fn render_overlay_buffer(
             Some((Rect::new(r.loc.x as f32, r.loc.y as f32, wf, hf), buf))
         }
         ActiveOverlay::NotificationCenter => {
-            let r = layout.notification_center;
+            let r = layout.notification_center_rect_for(model.dnd_enabled, notif_history.len());
             let w = r.size.w.max(1);
             let h = r.size.h.max(1);
             let wf = w as f32;
@@ -2072,11 +2072,21 @@ pub fn render_overlay_buffer(
             let mut canvas = Canvas::new(w, h, &mut pixels);
             let palette = theme.palette();
             let is_dark = matches!(theme.mode, ThemeMode::Dark);
+            let title_ink = if is_dark {
+                palette.text_primary
+            } else {
+                Color::from_rgb_hex(0x1D1E22)
+            };
+            let muted_ink = if is_dark {
+                Color::from_rgb_hex(0xD0D5DE)
+            } else {
+                Color::from_rgb_hex(0x3E414A)
+            };
             let reg = NotificationCenterRegions::compute(layout, model.dnd_enabled, notif_history);
             let lx = ui.pointer_x - r.loc.x as f32;
             let ly = ui.pointer_y - r.loc.y as f32;
 
-            canvas.draw_text_bold(fonts, "Notifications", 14.0, 29.0, 14.0, palette.text_primary);
+            canvas.draw_text_bold(fonts, "Notifications", 14.0, 28.5, 14.0, title_ink);
 
             let draw_pill = |canvas: &mut Canvas, fonts: &mut FontCache, rect: Rect, label: &str, active: bool| {
                 let hov = rect.contains(lx, ly);
@@ -2085,7 +2095,7 @@ pub fn render_overlay_buffer(
                 } else if is_dark {
                     Color::from_rgba8(255, 255, 255, if hov { 48 } else { 28 })
                 } else {
-                    Color::from_rgba8(255, 255, 255, if hov { 200 } else { 148 })
+                    Color::from_rgba8(255, 255, 255, if hov { 200 } else { 156 })
                 };
                 let pr = rect.h * 0.5;
                 canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, pr, bg);
@@ -2107,7 +2117,7 @@ pub fn render_overlay_buffer(
                         rect.h,
                         pr,
                         0.75,
-                        Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 16 }),
+                        Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 18 }),
                     );
                     canvas.stroke_rounded_rect(
                         rect.x + 0.5,
@@ -2116,10 +2126,10 @@ pub fn render_overlay_buffer(
                         rect.h - 1.0,
                         pr - 0.5,
                         0.75,
-                        Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.16 } else { 0.62 }),
+                        Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.16 } else { 0.68 }),
                     );
                 }
-                let fg = if active { Color::from_rgb_hex(0xFFFFFF) } else { palette.text_primary };
+                let fg = if active { Color::from_rgb_hex(0xFFFFFF) } else { title_ink };
                 let tw = fonts.measure_width(label, 11.0);
                 canvas.draw_text(fonts, label, rect.x + (rect.w - tw) * 0.5, rect.y + 15.5, 11.0, fg);
             };
@@ -2127,40 +2137,48 @@ pub fn render_overlay_buffer(
             draw_pill(&mut canvas, fonts, reg.clock_btn, "Clock", false);
             draw_pill(&mut canvas, fonts, reg.clear_btn, "Clear", !notif_history.is_empty());
 
-            let card_bg = if is_dark {
-                Color::from_rgba8(255, 255, 255, 22)
+            let div_col = if is_dark {
+                Color::from_rgba8(255, 255, 255, 26)
             } else {
-                Color::from_rgba8(255, 255, 255, 112)
+                Color::from_rgba8(0, 0, 0, 22)
             };
-            let card_edge = Color::from_rgba8(0, 0, 0, if is_dark { 46 } else { 14 });
-            let card_rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.14 } else { 0.52 });
+            canvas.fill_rounded_rect(12.0, 43.0, (wf - 24.0).max(1.0), 1.0, 0.0, div_col);
+
+            let card_bg = if is_dark {
+                Color::from_rgba8(255, 255, 255, 26)
+            } else {
+                Color::from_rgba8(255, 255, 255, 156)
+            };
+            let card_edge = Color::from_rgba8(0, 0, 0, if is_dark { 48 } else { 18 });
+            let card_rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.16 } else { 0.68 });
 
             if model.dnd_enabled {
-                canvas.fill_continuous_rect(12.0, 44.0, wf - 24.0, 26.0, 8.0, card_bg);
-                canvas.stroke_continuous_rect(12.0, 44.0, wf - 24.0, 26.0, 8.0, 0.75, card_edge);
-                canvas.stroke_continuous_rect(12.5, 44.5, wf - 25.0, 25.0, 7.5, 0.75, card_rim);
+                canvas.fill_continuous_rect(12.0, 49.0, wf - 24.0, 26.0, 8.0, card_bg);
+                canvas.stroke_continuous_rect(12.0, 49.0, wf - 24.0, 26.0, 8.0, 0.75, card_edge);
+                canvas.stroke_continuous_rect(12.5, 49.5, wf - 25.0, 25.0, 7.5, 0.75, card_rim);
                 canvas.draw_text(
                     fonts,
                     "Do Not Disturb active — banners silenced",
                     22.0,
-                    61.0,
+                    66.0,
                     11.0,
-                    palette.text_secondary,
+                    muted_ink,
                 );
             }
 
             if notif_history.is_empty() {
+                let body_mid_y = (44.0 + hf) * 0.5;
                 draw_glyph_icon(
                     &mut canvas,
                     wf * 0.5,
-                    hf * 0.5 - 12.0,
-                    28.0,
+                    body_mid_y - 12.0,
+                    26.0,
                     IconKind::Notifications,
-                    palette.text_secondary,
+                    muted_ink,
                 );
                 let empty = "No Notifications";
                 let ew = fonts.measure_width(empty, 13.0);
-                canvas.draw_text(fonts, empty, (wf - ew) * 0.5, hf * 0.5 + 18.0, 13.0, palette.text_secondary);
+                canvas.draw_text(fonts, empty, (wf - ew) * 0.5, body_mid_y + 16.0, 13.0, muted_ink);
             } else {
                 for (item, (card, close_btn, action_btn)) in notif_history.iter().zip(reg.items.iter()) {
                     canvas.fill_continuous_rect(card.x, card.y, card.w, card.h, 12.0, card_bg);
@@ -2189,6 +2207,12 @@ pub fn render_overlay_buffer(
                         close_btn.contains(lx, ly),
                         Some(&item.time_label),
                     );
+                }
+                let max_cards = if model.dnd_enabled { 3 } else { 4 };
+                if notif_history.len() > max_cards {
+                    let more = format!("+{} more", notif_history.len() - max_cards);
+                    let mw = fonts.measure_width(&more, 11.0);
+                    canvas.draw_text(fonts, &more, (wf - mw) * 0.5, hf - 12.0, 11.0, muted_ink);
                 }
             }
 
@@ -2526,17 +2550,34 @@ fn draw_toast_card_contents(
 ) {
     let palette = theme.palette();
     let is_dark = matches!(theme.mode, ThemeMode::Dark);
+    let title_ink = if is_dark {
+        palette.text_primary
+    } else {
+        Color::from_rgb_hex(0x1D1E22)
+    };
+    let body_ink = if is_dark {
+        Color::from_rgb_hex(0xD0D5DE)
+    } else {
+        Color::from_rgb_hex(0x3E414A)
+    };
     let icon_r = Rect::new(card.x + 12.0, card.y + 18.0, 38.0, 38.0);
     draw_squircle_icon(canvas, icon_r, IconKind::from_app_id(app_name));
 
-    let title_max = if time_label.is_some() { card.w - 134.0 } else { card.w - 94.0 };
+    let ts_w = time_label
+        .map(|ts| fonts.measure_width(ts, 10.5))
+        .unwrap_or(0.0);
+    let title_right = if ts_w > 0.0 {
+        close_btn.x - ts_w - 14.0
+    } else {
+        close_btn.x - 8.0
+    };
+    let title_max = (title_right - (card.x + 60.0)).max(40.0);
     let title_str = if summary.is_empty() { app_name } else { summary };
     let title = fonts.elide_text(title_str, title_max, 13.0, true);
-    canvas.draw_text_bold(fonts, &title, card.x + 60.0, card.y + 29.0, 13.0, palette.text_primary);
+    canvas.draw_text_bold(fonts, &title, card.x + 60.0, card.y + 27.0, 13.0, title_ink);
 
     if let Some(ts) = time_label {
-        let tw = fonts.measure_width(ts, 10.5);
-        canvas.draw_text(fonts, ts, close_btn.x - tw - 6.0, card.y + 21.0, 10.5, palette.text_secondary);
+        canvas.draw_text(fonts, ts, close_btn.x - ts_w - 6.0, card.y + 26.0, 10.5, body_ink);
     }
 
     let close_bg = if is_dark {
@@ -2554,12 +2595,12 @@ fn draw_toast_card_contents(
         0.75,
         Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.18 } else { 0.58 }),
     );
-    draw_glyph_icon(canvas, close_cx, close_cy, 9.0, IconKind::Close, palette.text_primary);
+    draw_glyph_icon(canvas, close_cx, close_cy, 9.0, IconKind::Close, title_ink);
 
     let sub_max = if action_btn.is_some() { card.w - 156.0 } else { card.w - 78.0 };
     let sub_str = if body.is_empty() { app_name } else { body };
     let sub = fonts.elide_text(sub_str, sub_max, 12.0, false);
-    canvas.draw_text(fonts, &sub, card.x + 60.0, card.y + 50.0, 12.0, palette.text_secondary);
+    canvas.draw_text(fonts, &sub, card.x + 60.0, card.y + 50.0, 12.0, body_ink);
 
     if let (Some(ab), Some(lbl)) = (action_btn, action_label) {
         let bg = if hovered_action {
