@@ -845,6 +845,7 @@ pub struct ShellState {
     backdrop_overlay_active: bool,
     backdrop_dock_was_hidden: bool,
     last_launcher_hover: Option<usize>,
+    last_launcher_caret_visible: bool,
     last_lock_hover: u8,
     last_popup_hover: Option<usize>,
     last_topbar_hover: Option<u16>,
@@ -1242,6 +1243,7 @@ impl ShellState {
             backdrop_overlay_active: false,
             backdrop_dock_was_hidden: false,
             last_launcher_hover: None,
+            last_launcher_caret_visible: true,
             last_lock_hover: 0,
             last_popup_hover: None,
             last_topbar_hover: None,
@@ -1539,6 +1541,8 @@ impl ShellState {
         }
         self.overlay = next;
         if self.overlay == ActiveOverlay::Launcher {
+            self.ui.reset_caret_blink();
+            self.last_launcher_caret_visible = true;
             self.trigger_apps_refresh_async(true);
         } else {
             self.model.launcher_query.clear();
@@ -1905,6 +1909,14 @@ impl ShellState {
                 .is_some_and(|s| now.duration_since(s).as_secs_f32() < 0.45)
         {
             overlay_changed = true;
+        }
+        if self.overlay == ActiveOverlay::Launcher {
+            self.ui.now = now;
+            let caret_vis = self.ui.caret_visible();
+            if caret_vis != self.last_launcher_caret_visible {
+                self.last_launcher_caret_visible = caret_vis;
+                overlay_changed = true;
+            }
         }
 
         let prev_toasts = self.toasts.len();
@@ -5018,7 +5030,18 @@ impl ShellState {
                 }
             }
 
-            if !m.search_rect.contains(px, py) {
+            if m.search_rect.contains(px, py) {
+                self.ui.reset_caret_blink();
+                self.last_launcher_caret_visible = true;
+                if !self.model.launcher_query.is_empty()
+                    && px >= m.search_rect.x + m.search_rect.w - 34.0
+                {
+                    self.model.launcher_query.clear();
+                    self.launchpad_page = 0;
+                }
+                self.ui_dirty = true;
+                self.overlay_dirty = true;
+            } else {
                 self.overlay = ActiveOverlay::None;
                 self.model.launcher_query.clear();
                 self.ui_dirty = true;
@@ -5377,10 +5400,14 @@ impl ShellState {
                     self.model.launcher_query.pop();
                     self.launchpad_folder_open = None;
                     self.launchpad_page = 0;
+                    self.ui.reset_caret_blink();
+                    self.last_launcher_caret_visible = true;
                 } else if let Some(c) = ch.filter(|c| !c.is_control()) {
                     self.model.launcher_query.push(c);
                     self.launchpad_folder_open = None;
                     self.launchpad_page = 0;
+                    self.ui.reset_caret_blink();
+                    self.last_launcher_caret_visible = true;
                 }
                 self.last_launcher_hover = None;
                 if self.overlay == ActiveOverlay::None {

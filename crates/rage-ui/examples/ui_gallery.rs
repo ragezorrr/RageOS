@@ -167,6 +167,7 @@ impl RageApp for GalleryApp {
             ("brightness", ActionValue::Float(v)) => self.brightness = v,
             ("volume", ActionValue::Float(v)) => self.volume = v,
             ("toggle_popover", ActionValue::Trigger) => self.show_popover = !self.show_popover,
+            ("search", ActionValue::Text(t)) => self.search_query = t,
             ("reset", ActionValue::Trigger) => *self = Self::default(),
             _ => {}
         }

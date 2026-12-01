@@ -698,6 +698,9 @@ impl RageApp for EditorApp {
             ("redo", ActionValue::Trigger) => {
                 self.buffer.redo();
             }
+            ("find", ActionValue::Text(t)) => {
+                self.find_query = t;
+            }
             ("find_next", ActionValue::Trigger) => {
                 if !self.buffer.find_next(&self.find_query) {
                     self.status = format!("Not found: {}", self.find_query);

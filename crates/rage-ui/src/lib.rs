@@ -26,6 +26,7 @@ pub use media::{
 pub use rage_proto::ThemeSnapshot;
 pub use smithay_client_toolkit::seat::keyboard::Keysym;
 pub use widgets::{
-    draw_glass_pill_lens, draw_radial_spinner, ActionValue, Rect, UiInteraction, Widget,
+    caret_blink_visible, draw_glass_pill_lens, draw_radial_spinner, draw_text_field,
+    is_search_field, millis_until_caret_toggle_at, ActionValue, Rect, UiInteraction, Widget,
     WidgetAction, WindowOp,
 };

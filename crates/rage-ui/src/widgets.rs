@@ -267,14 +267,17 @@ pub struct UiInteraction {
     pub active_slider_id: Option<String>,
     pub focused_input_id: Option<String>,
     pub focused_widget_id: Option<String>,
+    pub keyboard_focus: bool,
     pub active_window: bool,
     pub viewport_height: f32,
     pub now: Instant,
+    pub caret_epoch: Instant,
     pub anim: RefCell<AnimationState>,
 }
 
 impl Default for UiInteraction {
     fn default() -> Self {
+        let now = Instant::now();
         Self {
             pointer_x: -1.0,
             pointer_y: -1.0,
@@ -283,12 +286,48 @@ impl Default for UiInteraction {
             active_slider_id: None,
             focused_input_id: None,
             focused_widget_id: None,
+            keyboard_focus: false,
             active_window: true,
             viewport_height: 800.0,
-            now: Instant::now(),
+            now,
+            caret_epoch: now,
             anim: RefCell::new(AnimationState::default()),
         }
     }
+}
+
+const CARET_BLINK_HALF_MS: u128 = 530;
+const CARET_BLINK_PERIOD_MS: u128 = CARET_BLINK_HALF_MS * 2;
+
+/// Returns whether a focused text caret should be visible for `(now, epoch)`.
+pub fn caret_blink_visible(now: Instant, epoch: Instant) -> bool {
+    (now.saturating_duration_since(epoch).as_millis() % CARET_BLINK_PERIOD_MS) < CARET_BLINK_HALF_MS
+}
+
+/// Returns milliseconds remaining until the next caret visibility toggle.
+pub fn millis_until_caret_toggle_at(now: Instant, epoch: Instant) -> u64 {
+    let phase = (now.saturating_duration_since(epoch).as_millis() % CARET_BLINK_PERIOD_MS) as u64;
+    let half = CARET_BLINK_HALF_MS as u64;
+    half - (phase % half)
+}
+
+/// Returns `true` when a text input represents a search/filter/find field regardless of UI language.
+pub fn is_search_field(id: &str, placeholder: &str) -> bool {
+    let id_low = id.to_ascii_lowercase();
+    if id_low == "search"
+        || id_low == "find"
+        || id_low.ends_with("_search")
+        || id_low.starts_with("search_")
+    {
+        return true;
+    }
+    let ph = placeholder.to_lowercase();
+    ph.contains("search")
+        || ph.contains("filter")
+        || ph.contains("find")
+        || ph.contains("поиск")
+        || ph.contains("пошук")
+        || ph.contains("фильтр")
 }
 
 impl UiInteraction {
@@ -300,6 +339,20 @@ impl UiInteraction {
 
     pub fn any_animations_active(&self) -> bool {
         self.anim.borrow().any_active(self.now)
+    }
+
+    pub fn reset_caret_blink(&mut self) {
+        let now = Instant::now();
+        self.now = now;
+        self.caret_epoch = now;
+    }
+
+    pub fn caret_visible(&self) -> bool {
+        self.active_window && caret_blink_visible(self.now, self.caret_epoch)
+    }
+
+    pub fn millis_until_caret_toggle(&self) -> u64 {
+        millis_until_caret_toggle_at(self.now, self.caret_epoch)
     }
 }
 
@@ -435,6 +488,257 @@ pub fn draw_radial_spinner(canvas: &mut Canvas<'_>, cx: f32, cy: f32, radius: f3
             cy + ang.sin() * r_out,
             stroke,
             color.with_alpha(color.a * alpha),
+        );
+    }
+}
+
+/// Draws a native text input or optical glass Search Field capsule with clear badge and keyboard-only focus ring.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_text_field(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    theme: &RageTheme,
+    ui: &UiInteraction,
+    rect: Rect,
+    id: &str,
+    text: &str,
+    placeholder: &str,
+    opacity: f32,
+) {
+    let palette = theme.palette();
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
+    let focused = ui.focused_input_id.as_deref() == Some(id)
+        || ui.focused_widget_id.as_deref() == Some(id);
+    let is_search = is_search_field(id, placeholder);
+    let radius = rect.h * 0.5;
+    let cy = rect.y + rect.h * 0.5;
+    let alpha_scale = opacity.clamp(0.0, 1.0);
+    let scale_a = |c: Color| c.with_alpha(c.a * alpha_scale);
+
+    if is_search {
+        if alpha_scale >= 0.99 {
+            canvas.draw_outer_pill_shadow(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                radius,
+                4,
+                1.0,
+                if is_dark { 0.14 } else { 0.08 },
+                true,
+            );
+            let tint = if is_dark {
+                Color::from_rgba8(110, 110, 110, if focused { 112 } else { 89 })
+            } else {
+                Color::from_rgba8(255, 255, 255, if focused { 244 } else { 224 })
+            };
+            canvas.fill_glass_surface(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                radius,
+                false,
+                tint,
+                is_dark,
+                if is_dark { 0.52 } else { 0.24 },
+                Some((ui.pointer_x, ui.pointer_y)),
+            );
+        } else {
+            let fill = if is_dark {
+                Color::from_rgba8(110, 110, 110, if focused { 112 } else { 89 })
+            } else {
+                Color::from_rgba8(255, 255, 255, if focused { 244 } else { 226 })
+            };
+            canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, scale_a(fill));
+        }
+
+        canvas.fill_rounded_gradient(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            radius,
+            scale_a(Color::from_rgba8(0, 0, 0, if is_dark { 14 } else { 4 })),
+            scale_a(Color::from_rgba8(255, 255, 255, if is_dark { 10 } else { 22 })),
+        );
+        let inner_rim = scale_a(Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.22 } else { 0.85 }));
+        canvas.stroke_rounded_rect(
+            rect.x + 0.75,
+            rect.y + 0.75,
+            (rect.w - 1.5).max(1.0),
+            (rect.h - 1.5).max(1.0),
+            (radius - 0.75).max(1.0),
+            0.75,
+            inner_rim,
+        );
+        let outer = scale_a(Color::from_rgba8(0, 0, 0, if is_dark { 72 } else { 22 }));
+        canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, 0.75, outer);
+
+        if focused && ui.keyboard_focus {
+            let ring = scale_a(if is_dark {
+                Color::from_rgba8(255, 255, 255, 128)
+            } else {
+                Color::from_rgba8(0, 0, 0, 102)
+            });
+            canvas.stroke_rounded_rect(
+                rect.x - 2.0,
+                rect.y - 2.0,
+                rect.w + 4.0,
+                rect.h + 4.0,
+                radius + 2.0,
+                2.0,
+                ring,
+            );
+        }
+    } else {
+        let fill = if is_dark {
+            Color::from_rgba8(110, 110, 110, if focused { 102 } else { 89 })
+        } else {
+            Color::from_rgba8(244, 244, 246, if focused { 250 } else { 240 })
+        };
+        canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, scale_a(fill));
+        canvas.fill_rounded_gradient(
+            rect.x,
+            rect.y,
+            rect.w,
+            rect.h,
+            radius,
+            scale_a(Color::from_rgba8(0, 0, 0, if is_dark { 18 } else { 8 })),
+            scale_a(Color::from_rgba8(255, 255, 255, if is_dark { 12 } else { 32 })),
+        );
+        if focused {
+            canvas.stroke_rounded_rect(
+                rect.x - 2.0,
+                rect.y - 2.0,
+                rect.w + 4.0,
+                rect.h + 4.0,
+                radius + 2.0,
+                2.2,
+                scale_a(palette.accent.with_alpha(0.30)),
+            );
+            canvas.stroke_rounded_rect(
+                rect.x,
+                rect.y,
+                rect.w,
+                rect.h,
+                radius,
+                1.35,
+                scale_a(palette.accent),
+            );
+        } else {
+            let inner_rim = scale_a(Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.16 } else { 0.58 }));
+            canvas.stroke_rounded_rect(
+                rect.x + 0.75,
+                rect.y + 0.75,
+                (rect.w - 1.5).max(1.0),
+                (rect.h - 1.5).max(1.0),
+                (radius - 0.75).max(1.0),
+                0.75,
+                inner_rim,
+            );
+            let outer = scale_a(Color::from_rgba8(0, 0, 0, if is_dark { 64 } else { 24 }));
+            canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, 0.75, outer);
+        }
+    }
+
+    let ph_col = scale_a(if is_search {
+        if is_dark {
+            Color::from_rgba8(255, 255, 255, 168)
+        } else {
+            Color::from_rgba8(0, 0, 0, 128)
+        }
+    } else {
+        palette.placeholder_text
+    });
+    let fg_col = scale_a(if is_search {
+        if is_dark {
+            Color::from_rgb_hex(0xFFFFFF)
+        } else {
+            Color::from_rgba8(0, 0, 0, 224)
+        }
+    } else {
+        palette.text_primary
+    });
+    let left_pad = (rect.h * 0.35).clamp(12.0, 16.0);
+    let text_x = if is_search {
+        draw_glyph_icon(
+            canvas,
+            rect.x + left_pad + 7.5,
+            cy,
+            15.0,
+            IconKind::Search,
+            ph_col,
+        );
+        if !text.is_empty() {
+            let hov_clear = rect.contains(ui.pointer_x, ui.pointer_y)
+                && ui.pointer_x >= rect.x + rect.w - 32.0;
+            let clear_col = scale_a(if is_dark {
+                Color::from_rgba8(255, 255, 255, if hov_clear { 216 } else { 140 })
+            } else {
+                Color::from_rgba8(0, 0, 0, if hov_clear { 200 } else { 128 })
+            });
+            draw_glyph_icon(
+                canvas,
+                rect.x + rect.w - left_pad - 6.0,
+                cy,
+                14.0,
+                IconKind::Clear,
+                clear_col,
+            );
+        }
+        rect.x + left_pad + 23.0
+    } else {
+        rect.x + 14.0
+    };
+    let font_px = if is_search && rect.h >= 36.0 { 13.5 } else { 12.5 };
+    let pad_right = if is_search && !text.is_empty() {
+        (left_pad + 18.0).max(32.0)
+    } else {
+        14.0
+    };
+    let max_text_w = (rect.x + rect.w - pad_right - text_x).max(16.0);
+    let visible_text = if text.is_empty() {
+        fonts.elide_text(placeholder, max_text_w, font_px, false)
+    } else {
+        let mut start_idx = 0usize;
+        let chars: Vec<(usize, char)> = text.char_indices().collect();
+        while start_idx < chars.len()
+            && fonts.measure_width(&text[chars[start_idx].0..], font_px) > max_text_w
+        {
+            start_idx += 1;
+        }
+        if start_idx < chars.len() {
+            text[chars[start_idx].0..].to_string()
+        } else {
+            String::new()
+        }
+    };
+    let baseline_y = cy + font_px * 0.36;
+    canvas.draw_text(
+        fonts,
+        &visible_text,
+        text_x,
+        baseline_y,
+        font_px,
+        if text.is_empty() { ph_col } else { fg_col },
+    );
+    if focused && ui.caret_visible() {
+        let caret_x = if text.is_empty() {
+            text_x
+        } else {
+            (text_x + 1.0 + fonts.measure_width(&visible_text, font_px))
+                .min(rect.x + rect.w - pad_right)
+        };
+        let caret_h = (font_px + 3.5).min((rect.h - 8.0).max(8.0));
+        canvas.fill_rounded_rect(
+            caret_x,
+            rect.y + (rect.h - caret_h) * 0.5,
+            1.5,
+            caret_h,
+            0.5,
+            scale_a(palette.accent),
         );
     }
 }
@@ -1046,132 +1350,7 @@ impl Widget {
                 text,
                 placeholder,
             } => {
-                let focused = ui.focused_input_id.as_deref() == Some(id.as_str())
-                    || ui.focused_widget_id.as_deref() == Some(id.as_str());
-                let is_search = placeholder.to_lowercase().contains("search")
-                    || placeholder.to_lowercase().contains("filter");
-                let radius = rect.h * 0.5;
-                let fill = if is_dark {
-                    if focused {
-                        Color::from_rgba8(150, 150, 150, 102)
-                    } else {
-                        Color::from_rgba8(110, 110, 110, 89)
-                    }
-                } else if is_search {
-                    if focused {
-                        Color::from_rgba8(245, 245, 247, 245)
-                    } else {
-                        Color::from_rgba8(232, 231, 230, 238)
-                    }
-                } else if focused {
-                    Color::from_rgba8(255, 255, 255, 250)
-                } else {
-                    Color::from_rgba8(244, 244, 246, 240)
-                };
-                canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, fill);
-                // Soft recessed top inner depth + lower glass highlight matching optical field well
-                canvas.fill_rounded_gradient(
-                    rect.x,
-                    rect.y,
-                    rect.w,
-                    rect.h,
-                    radius,
-                    Color::from_rgba8(0, 0, 0, if is_dark { 18 } else { 8 }),
-                    Color::from_rgba8(255, 255, 255, if is_dark { 12 } else { 32 }),
-                );
-
-                if focused {
-                    canvas.stroke_rounded_rect(
-                        rect.x - 2.0,
-                        rect.y - 2.0,
-                        rect.w + 4.0,
-                        rect.h + 4.0,
-                        radius + 2.0,
-                        2.2,
-                        palette.accent.with_alpha(0.30),
-                    );
-                    canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, 1.35, palette.accent);
-                } else {
-                    let inner_rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.16 } else { 0.58 });
-                    canvas.stroke_rounded_rect(
-                        rect.x + 0.75,
-                        rect.y + 0.75,
-                        (rect.w - 1.5).max(1.0),
-                        (rect.h - 1.5).max(1.0),
-                        (radius - 0.75).max(1.0),
-                        0.75,
-                        inner_rim,
-                    );
-                    let outer = if is_dark {
-                        Color::from_rgba8(0, 0, 0, 64)
-                    } else {
-                        Color::from_rgba8(0, 0, 0, 24)
-                    };
-                    canvas.stroke_rounded_rect(rect.x, rect.y, rect.w, rect.h, radius, 0.75, outer);
-                }
-
-                let col = if text.is_empty() {
-                    palette.placeholder_text
-                } else {
-                    palette.text_primary
-                };
-                let text_x = if is_search {
-                    draw_glyph_icon(
-                        canvas,
-                        rect.x + 15.5,
-                        rect.y + rect.h * 0.5,
-                        13.5,
-                        IconKind::Search,
-                        palette.placeholder_text,
-                    );
-                    if !text.is_empty() {
-                        draw_glyph_icon(
-                            canvas,
-                            rect.x + rect.w - 16.0,
-                            rect.y + rect.h * 0.5,
-                            13.5,
-                            IconKind::Clear,
-                            palette.placeholder_text,
-                        );
-                    }
-                    rect.x + 31.0
-                } else {
-                    rect.x + 14.0
-                };
-                let pad_right = if is_search && !text.is_empty() { 30.0 } else { 14.0 };
-                let max_text_w = (rect.x + rect.w - pad_right - text_x).max(16.0);
-                let visible_text = if text.is_empty() {
-                    fonts.elide_text(placeholder, max_text_w, 12.5, false)
-                } else {
-                    // Keep tail of text visible while typing so it never overflows the field
-                    let mut start_idx = 0usize;
-                    let chars: Vec<(usize, char)> = text.char_indices().collect();
-                    while start_idx < chars.len()
-                        && fonts.measure_width(&text[chars[start_idx].0..], 12.5) > max_text_w
-                    {
-                        start_idx += 1;
-                    }
-                    if start_idx < chars.len() {
-                        text[chars[start_idx].0..].to_string()
-                    } else {
-                        String::new()
-                    }
-                };
-                let baseline_y = rect.y + rect.h * 0.5 + 12.5 * 0.36;
-                canvas.draw_text(fonts, &visible_text, text_x, baseline_y, 12.5, col);
-                if focused {
-                    let caret_x = (text_x + 1.0 + fonts.measure_width(&visible_text, 12.5))
-                        .min(rect.x + rect.w - pad_right);
-                    let caret_h = 16.0_f32.min((rect.h - 8.0).max(8.0));
-                    canvas.fill_rounded_rect(
-                        caret_x,
-                        rect.y + (rect.h - caret_h) * 0.5,
-                        1.5,
-                        caret_h,
-                        0.5,
-                        palette.accent,
-                    );
-                }
+                draw_text_field(canvas, fonts, theme, ui, *rect, id, text, placeholder, 1.0);
             }
             Self::Label {
                 rect,
@@ -3047,9 +3226,7 @@ fn hit_press_node(
             return true;
         }
         Widget::TextInput { rect, id, text, placeholder } if rect.contains(px, py) => {
-            let is_search = placeholder.to_lowercase().contains("search")
-                || placeholder.to_lowercase().contains("filter");
-            if is_search && !text.is_empty() && px >= rect.x + rect.w - 30.0 {
+            if is_search_field(id, placeholder) && !text.is_empty() && px >= rect.x + rect.w - 32.0 {
                 res.action = Some(WidgetAction {
                     id: id.clone(),
                     value: ActionValue::Text(String::new()),
@@ -3057,6 +3234,7 @@ fn hit_press_node(
             }
             ui.focused_input_id = Some(id.clone());
             ui.focused_widget_id = Some(id.clone());
+            ui.reset_caret_blink();
             res.needs_redraw = true;
             return true;
         }
@@ -3401,5 +3579,53 @@ mod tests {
         }
         assert!(p1.iter().any(|&b| b != 0), "spinner must render visible pixels");
         assert_ne!(p1, p2, "spinner blades must advance rotation over time");
+    }
+
+    #[test]
+    fn search_field_detects_localized_placeholders_and_clears_via_badge() {
+        assert!(is_search_field("store_search", "Поиск в pacman и AUR..."));
+        assert!(is_search_field("store_search", "Пошук у pacman та AUR..."));
+        assert!(is_search_field("find", "Find (Ctrl+F)..."));
+        assert!(!is_search_field("wifi_pass", "Password"));
+        assert!(!is_search_field("new_event", "Add event on Dec 1..."));
+
+        let theme = RageTheme::default();
+        let mut ui = UiInteraction::default();
+        let widgets = vec![Widget::TextInput {
+            rect: Rect::new(20.0, 20.0, 220.0, 36.0),
+            id: "store_search".into(),
+            text: "firefox".into(),
+            placeholder: "Поиск в pacman и AUR...".into(),
+        }];
+        let clear_hit = handle_pointer_press(&widgets, &theme, &mut ui, 224.0, 38.0);
+        assert_eq!(
+            clear_hit.action,
+            Some(WidgetAction {
+                id: "store_search".into(),
+                value: ActionValue::Text(String::new()),
+            })
+        );
+        assert_eq!(ui.focused_input_id.as_deref(), Some("store_search"));
+        assert!(!ui.keyboard_focus);
+    }
+
+    #[test]
+    fn caret_blinks_on_half_second_cadence_and_hides_when_inactive() {
+        let t0 = Instant::now();
+        assert!(caret_blink_visible(t0, t0));
+        assert!(caret_blink_visible(t0 + std::time::Duration::from_millis(520), t0));
+        assert!(!caret_blink_visible(t0 + std::time::Duration::from_millis(530), t0));
+        assert!(!caret_blink_visible(t0 + std::time::Duration::from_millis(1050), t0));
+        assert!(caret_blink_visible(t0 + std::time::Duration::from_millis(1060), t0));
+
+        let mut ui = UiInteraction::default();
+        ui.caret_epoch = t0;
+        ui.now = t0 + std::time::Duration::from_millis(200);
+        assert!(ui.caret_visible());
+        ui.now = t0 + std::time::Duration::from_millis(600);
+        assert!(!ui.caret_visible());
+        ui.now = t0 + std::time::Duration::from_millis(200);
+        ui.active_window = false;
+        assert!(!ui.caret_visible());
     }
 }

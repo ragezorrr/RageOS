@@ -1228,7 +1228,7 @@ impl InstallerApp {
                 self.draw_account_page(dx, opacity, interactive, canvas, fonts, ui, colors)
             }
             Step::TimeZone => {
-                self.draw_timezone_page(dx, opacity, interactive, canvas, fonts, colors)
+                self.draw_timezone_page(dx, opacity, interactive, canvas, fonts, ui, colors)
             }
             Step::Summary => self.draw_summary_page(dx, opacity, canvas, fonts, colors),
             Step::Progress => self.draw_progress_page(dx, opacity, canvas, fonts, colors),
@@ -2380,6 +2380,7 @@ impl InstallerApp {
         interactive: bool,
         canvas: &mut Canvas<'_>,
         fonts: &mut FontCache,
+        ui: &UiInteraction,
         colors: &InstallerColors,
     ) {
         let lang = self.lang();
@@ -2417,6 +2418,7 @@ impl InstallerApp {
             canvas,
             fonts,
             colors,
+            ui,
             search_r,
             &self.tz_query,
             tr(lang, "Search for a city or country"),
@@ -3563,6 +3565,10 @@ impl RageApp for InstallerApp {
 
     fn custom_animating(&self) -> bool {
         self.transition.is_some() || self.install_rx.is_some()
+    }
+
+    fn has_active_text_caret(&self) -> bool {
+        self.focused == FocusField::TzSearch
     }
 
     fn view(&mut self, _ctx: &UiContext) -> Vec<Widget> {

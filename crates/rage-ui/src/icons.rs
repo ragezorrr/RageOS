@@ -228,7 +228,8 @@ impl IconKind {
             | Self::Disks
             | Self::Store
             | Self::Stopwatch
-            | Self::Timer => &[],
+            | Self::Timer
+            | Self::Clear => &[],
             _ => self.xdg_names(),
         }
     }
@@ -680,8 +681,15 @@ pub fn draw_glyph_icon(
             canvas.fill_rounded_rect(cx - r * 0.58, cy - r * 0.15, r * 1.16, r * 0.82, 2.5, color);
         }
         IconKind::Search => {
-            canvas.stroke_circle(cx - r * 0.15, cy - r * 0.15, r * 0.48, 1.6, color);
-            canvas.draw_line(cx + r * 0.2, cy + r * 0.2, cx + r * 0.72, cy + r * 0.72, 1.7, color);
+            canvas.stroke_circle(cx - r * 0.18, cy - r * 0.15, r * 0.46, 1.35, color);
+            canvas.draw_line(
+                cx + r * 0.17,
+                cy + r * 0.20,
+                cx + r * 0.58,
+                cy + r * 0.61,
+                1.4,
+                color,
+            );
         }
         IconKind::Power => {
             canvas.stroke_circle(cx, cy + r * 0.08, r * 0.62, 1.6, color);
@@ -721,10 +729,17 @@ pub fn draw_glyph_icon(
             canvas.draw_line(cx - r * 0.1, cy + r * 0.42, cx + r * 0.52, cy - r * 0.38, 1.8, color);
         }
         IconKind::Clear => {
-            canvas.fill_circle(cx, cy, r * 0.72, color.with_alpha(color.a * 0.25));
-            let s = r * 0.32;
-            canvas.draw_line(cx - s, cy - s, cx + s, cy + s, 1.3, color);
-            canvas.draw_line(cx + s, cy - s, cx - s, cy + s, 1.3, color);
+            let badge_r = (r * 0.94).max(5.5);
+            canvas.fill_circle(cx, cy, badge_r, color);
+            let luma = color.r * 0.299 + color.g * 0.587 + color.b * 0.114;
+            let cut = if luma > 0.52 {
+                Color::from_rgba8(24, 24, 28, 235)
+            } else {
+                Color::from_rgba8(255, 255, 255, 242)
+            };
+            let s = badge_r * 0.40;
+            canvas.draw_line(cx - s, cy - s, cx + s, cy + s, 1.35, cut);
+            canvas.draw_line(cx + s, cy - s, cx - s, cy + s, 1.35, cut);
         }
         IconKind::Camera => {
             canvas.stroke_rounded_rect(cx - r * 0.72, cy - r * 0.45, r * 1.44, r * 0.96, 2.5, 1.4, color);

@@ -1118,9 +1118,9 @@ impl LaunchpadMetrics {
             4
         };
 
-        let search_w = (w * 0.22).min(h * 0.42).clamp(240.0, (w - 48.0).max(240.0));
+        let search_w = (w * 0.22).min(h * 0.42).clamp(240.0, 380.0_f32.min((w - 48.0).max(240.0)));
         let search_px = (h * 0.017).clamp(12.0, 22.0);
-        let search_h = (search_px * 2.3).round().max(34.0);
+        let search_h = (search_px * 2.3).round().max(38.0);
         let search_rect = Rect::new((w - search_w) * 0.5, 42.0, search_w, search_h);
 
         let dot_size = (h * 0.0115).clamp(9.0, 14.0);
@@ -1749,11 +1749,11 @@ pub fn render_overlay_buffer(
             let m = LaunchpadMetrics::compute(w as f32, h as f32);
             let white = Color::from_rgb_hex(0xFFFFFF);
 
-            // Search Pill (circular capsule with inner depth gradient and specular rim)
+            // Search Pill (circular capsule with inner depth gradient, clear badge, and specular rim)
             let sr = m.search_rect;
             let s_rad = sr.h * 0.5;
-            let fill_a = if model.launcher_query.is_empty() { 0.18 } else { 0.28 };
-            canvas.draw_outer_pill_shadow(sr.x, sr.y, sr.w, sr.h, s_rad, 6, 3.0, 0.14, true);
+            let fill_a = if model.launcher_query.is_empty() { 0.22 } else { 0.30 };
+            canvas.draw_outer_pill_shadow(sr.x, sr.y, sr.w, sr.h, s_rad, 5, 1.5, 0.14, true);
             canvas.fill_rounded_rect(sr.x, sr.y, sr.w, sr.h, s_rad, white.with_alpha(fill_a));
             canvas.fill_rounded_gradient(
                 sr.x,
@@ -1761,10 +1761,10 @@ pub fn render_overlay_buffer(
                 sr.w,
                 sr.h,
                 s_rad,
-                Color::from_rgba8(0, 0, 0, 26),
-                white.with_alpha(0.08),
+                Color::from_rgba8(0, 0, 0, 22),
+                white.with_alpha(0.10),
             );
-            canvas.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, s_rad, 0.75, Color::from_rgba8(0, 0, 0, 42));
+            canvas.stroke_rounded_rect(sr.x, sr.y, sr.w, sr.h, s_rad, 0.75, Color::from_rgba8(0, 0, 0, 44));
             canvas.stroke_rounded_rect(
                 sr.x + 0.5,
                 sr.y + 0.5,
@@ -1772,15 +1772,44 @@ pub fn render_overlay_buffer(
                 sr.h - 1.0,
                 s_rad - 0.5,
                 0.85,
-                white.with_alpha(0.45),
+                white.with_alpha(0.50),
             );
-            draw_glyph_icon(&mut canvas, sr.x + 18.0, sr.y + sr.h * 0.5, 15.0, IconKind::Search, white.with_alpha(0.85));
+            let cy = sr.y + sr.h * 0.5;
+            draw_glyph_icon(&mut canvas, sr.x + 21.5, cy, 15.0, IconKind::Search, white.with_alpha(0.75));
+            let text_x = sr.x + 37.0;
+            let right_pad = if model.launcher_query.is_empty() { 14.0 } else { 32.0 };
+            let max_text_w = (sr.w - (text_x - sr.x) - right_pad).max(16.0);
             let (disp, dcol) = if model.launcher_query.is_empty() {
-                ("Search", white.with_alpha(0.68))
+                ("Search".to_string(), white.with_alpha(0.66))
             } else {
-                (model.launcher_query.as_str(), white)
+                (fonts.elide_text(&model.launcher_query, max_text_w, 13.5, false), white)
             };
-            canvas.draw_text(fonts, disp, sr.x + 36.0, sr.y + sr.h * 0.64, 14.0, dcol);
+            canvas.draw_text(fonts, &disp, text_x, cy + 13.5 * 0.36, 13.5, dcol);
+            let caret_x = if model.launcher_query.is_empty() {
+                text_x
+            } else {
+                (text_x + 1.0 + fonts.measure_width(&disp, 13.5)).min(sr.x + sr.w - right_pad)
+            };
+            if rage_ui::caret_blink_visible(now, ui.caret_epoch) {
+                canvas.fill_rounded_rect(
+                    caret_x,
+                    sr.y + (sr.h - 17.0) * 0.5,
+                    1.5,
+                    17.0,
+                    0.5,
+                    theme.palette().accent,
+                );
+            }
+            if !model.launcher_query.is_empty() {
+                draw_glyph_icon(
+                    &mut canvas,
+                    sr.x + sr.w - 20.0,
+                    cy,
+                    14.0,
+                    IconKind::Clear,
+                    white.with_alpha(0.55),
+                );
+            }
 
             if let Some(folder_idx) = launchpad_folder_open {
                 if let Some(LaunchpadItem::Folder { title, entries }) = launchpad_items.get(folder_idx) {

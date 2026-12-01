@@ -134,6 +134,10 @@ pub trait RageApp {
     fn custom_animating(&self) -> bool {
         false
     }
+    /// Returns true when custom-rendered UI holds an active text caret outside `Widget::TextInput`.
+    fn has_active_text_caret(&self) -> bool {
+        false
+    }
     /// Polls non-visual background channels/timers without forcing continuous frame redraws;
     /// returns `true` when state changed and a redraw is needed.
     fn poll_background(&mut self) -> bool {
@@ -426,6 +430,7 @@ struct AppHost<A: RageApp> {
     last_title: String,
     last_titlebar_click: Option<Instant>,
     last_draw: Instant,
+    last_caret_visible: bool,
     ctrl_down: bool,
     shift_down: bool,
     keyboard_layout: u32,
@@ -500,6 +505,7 @@ pub fn run_app<A: RageApp + 'static>(
         last_title: initial_title,
         last_titlebar_click: None,
         last_draw: Instant::now() - Duration::from_secs(1),
+        last_caret_visible: false,
         ctrl_down: false,
         shift_down: false,
         keyboard_layout: 0,
@@ -507,8 +513,13 @@ pub fn run_app<A: RageApp + 'static>(
 
     let mut prev_animating = false;
     loop {
+        let caret_active = host.ui.active_window
+            && (host.ui.focused_input_id.is_some() || host.app.has_active_text_caret());
         let timeout = if host.dirty || prev_animating {
             Duration::from_millis(8)
+        } else if caret_active {
+            let max_wait = if host.app.has_pending_background() { 33 } else { 100 };
+            Duration::from_millis(host.ui.millis_until_caret_toggle().clamp(12, max_wait))
         } else if host.app.has_pending_background() {
             Duration::from_millis(33)
         } else {
@@ -524,6 +535,13 @@ pub fn run_app<A: RageApp + 'static>(
             host.dirty = true;
         }
         host.ui.now = Instant::now();
+        let caret_now_active = host.ui.active_window
+            && (host.ui.focused_input_id.is_some() || host.app.has_active_text_caret());
+        let caret_vis = caret_now_active && host.ui.caret_visible();
+        if caret_vis != host.last_caret_visible {
+            host.last_caret_visible = caret_vis;
+            host.dirty = true;
+        }
         let animating = host.ui.any_animations_active()
             || host.app.custom_animating()
             || has_active_spinner(&host.cached_widgets);
@@ -971,7 +989,15 @@ impl<A: RageApp + 'static> WindowHandler for AppHost<A> {
             self.buffer = None;
         }
         self.maximized = configure.is_maximized();
+        let was_active = self.ui.active_window;
         self.ui.active_window = configure.is_activated();
+        if !was_active
+            && self.ui.active_window
+            && (self.ui.focused_input_id.is_some() || self.app.has_active_text_caret())
+        {
+            self.ui.reset_caret_blink();
+            self.last_caret_visible = true;
+        }
         self.dirty = true;
         if self.first_configure {
             self.first_configure = false;
@@ -1067,6 +1093,11 @@ impl<A: RageApp + 'static> AppHost<A> {
             if let Some(req) = self.app.take_focus_request() {
                 self.ui.focused_input_id = Some(req.clone());
                 self.ui.focused_widget_id = Some(req);
+                self.ui.reset_caret_blink();
+                self.last_caret_visible = true;
+            } else if self.ui.focused_input_id.is_some() || self.app.has_active_text_caret() {
+                self.ui.reset_caret_blink();
+                self.last_caret_visible = true;
             }
             self.dirty = true;
             return;
@@ -1078,6 +1109,8 @@ impl<A: RageApp + 'static> AppHost<A> {
                     for ch in clip.chars().filter(|c| !c.is_control()) {
                         self.app.on_text_input(&input_id, KeyInput::Char(ch));
                     }
+                    self.ui.reset_caret_blink();
+                    self.last_caret_visible = true;
                     self.dirty = true;
                 }
             }
@@ -1086,9 +1119,17 @@ impl<A: RageApp + 'static> AppHost<A> {
         let input_id = self.ui.focused_input_id.clone().unwrap_or_default();
         if sym == Keysym::BackSpace {
             self.app.on_text_input(&input_id, KeyInput::Backspace);
+            if self.ui.focused_input_id.is_some() || self.app.has_active_text_caret() {
+                self.ui.reset_caret_blink();
+                self.last_caret_visible = true;
+            }
             self.dirty = true;
         } else if sym == Keysym::Return {
             self.app.on_text_input(&input_id, KeyInput::Enter);
+            if self.ui.focused_input_id.is_some() || self.app.has_active_text_caret() {
+                self.ui.reset_caret_blink();
+                self.last_caret_visible = true;
+            }
             self.dirty = true;
         } else if sym == Keysym::Tab {
             let mut ids = Vec::new();
@@ -1102,9 +1143,12 @@ impl<A: RageApp + 'static> AppHost<A> {
                     .map(|i| (i + 1) % ids.len())
                     .unwrap_or(0);
                 let next = ids[next_idx].clone();
+                self.ui.keyboard_focus = true;
                 self.ui.focused_widget_id = Some(next.clone());
                 if is_text_input_id(&self.cached_widgets, &next) {
                     self.ui.focused_input_id = Some(next);
+                    self.ui.reset_caret_blink();
+                    self.last_caret_visible = true;
                 } else {
                     self.ui.focused_input_id = None;
                 }
@@ -1113,6 +1157,10 @@ impl<A: RageApp + 'static> AppHost<A> {
         } else if let Some(txt) = event.utf8 {
             for ch in txt.chars().filter(|c| !c.is_control()) {
                 self.app.on_text_input(&input_id, KeyInput::Char(ch));
+                if self.ui.focused_input_id.is_some() || self.app.has_active_text_caret() {
+                    self.ui.reset_caret_blink();
+                    self.last_caret_visible = true;
+                }
                 self.dirty = true;
             }
         }
@@ -1279,6 +1327,7 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                 }
                 PointerEventKind::Press { serial, button, .. } => {
                     self.last_press_serial = Some(serial);
+                    self.ui.keyboard_focus = false;
                     if let Some(p) = self.active_popup.take() {
                         self.app.on_action(WidgetAction {
                             id: p.id,
@@ -1321,6 +1370,10 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                     {
                         if let Some(op) = self.app.take_window_op() {
                             self.apply_window_op(op, Some(serial));
+                        }
+                        if self.app.has_active_text_caret() {
+                            self.ui.reset_caret_blink();
+                            self.last_caret_visible = true;
                         }
                         self.dirty = true;
                         continue;
@@ -1385,6 +1438,10 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                     if let Some(req) = self.app.take_focus_request() {
                         self.ui.focused_input_id = Some(req.clone());
                         self.ui.focused_widget_id = Some(req);
+                        self.ui.reset_caret_blink();
+                        self.last_caret_visible = true;
+                    } else if self.ui.focused_input_id.is_some() {
+                        self.last_caret_visible = self.ui.caret_visible();
                     }
                     if hit.needs_redraw {
                         self.dirty = true;

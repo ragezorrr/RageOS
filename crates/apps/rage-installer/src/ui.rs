@@ -3,7 +3,7 @@
 use std::path::Path;
 
 use rage_theme::{AccentPreset, Color, RageTheme, ThemeMode};
-use rage_ui::{draw_glyph_icon, Canvas, FontCache, IconKind, Rect};
+use rage_ui::{draw_text_field, Canvas, FontCache, Rect, UiInteraction};
 
 use crate::assets::AssetCache;
 
@@ -774,107 +774,38 @@ pub fn draw_search_field(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
     colors: &InstallerColors,
+    ui_parent: &UiInteraction,
     rect: Rect,
     text: &str,
     placeholder: &str,
     focused: bool,
     opacity: f32,
 ) {
-    let radius = rect.h * 0.5;
-    canvas.fill_rounded_rect(
-        rect.x,
-        rect.y,
-        rect.w,
-        rect.h,
-        radius,
-        with_opacity(colors.card_bg, opacity),
-    );
-    if focused {
-        canvas.stroke_rounded_rect(
-            rect.x,
-            rect.y,
-            rect.w,
-            rect.h,
-            radius,
-            1.2,
-            with_opacity(colors.highlight, opacity),
-        );
-        canvas.stroke_rounded_rect(
-            rect.x - 2.0,
-            rect.y - 2.0,
-            rect.w + 4.0,
-            rect.h + 4.0,
-            radius + 2.0,
-            2.0,
-            with_opacity(colors.highlight.with_alpha(0.25), opacity),
-        );
-    }
-
-    draw_glyph_icon(
+    let mut theme = RageTheme::default();
+    theme.mode = if colors.dark { ThemeMode::Dark } else { ThemeMode::Light };
+    let ui = UiInteraction {
+        pointer_x: ui_parent.pointer_x,
+        pointer_y: ui_parent.pointer_y,
+        focused_input_id: focused.then(|| "installer_search".into()),
+        focused_widget_id: focused.then(|| "installer_search".into()),
+        keyboard_focus: ui_parent.keyboard_focus,
+        active_window: ui_parent.active_window,
+        viewport_height: ui_parent.viewport_height,
+        now: ui_parent.now,
+        caret_epoch: ui_parent.caret_epoch,
+        ..UiInteraction::default()
+    };
+    draw_text_field(
         canvas,
-        rect.x + 17.0,
-        rect.y + rect.h * 0.5,
-        14.0,
-        IconKind::Search,
-        with_opacity(colors.disabled_text, opacity),
+        fonts,
+        &theme,
+        &ui,
+        rect,
+        "installer_search",
+        text,
+        placeholder,
+        opacity,
     );
-    if !text.is_empty() {
-        draw_glyph_icon(
-            canvas,
-            rect.x + rect.w - 17.0,
-            rect.y + rect.h * 0.5,
-            14.0,
-            IconKind::Clear,
-            with_opacity(colors.disabled_text, opacity),
-        );
-    }
-
-    let text_x = rect.x + 34.0;
-    let right_pad = if text.is_empty() { 14.0 } else { 34.0 };
-    let max_w = (rect.w - (text_x - rect.x) - right_pad).max(16.0);
-    let by = baseline_in(rect.y, rect.h, 13.5);
-    if text.is_empty() {
-        let elided = fonts.elide_text(placeholder, max_w, 13.5, false);
-        canvas.draw_text(
-            fonts,
-            &elided,
-            text_x,
-            by,
-            13.5,
-            with_opacity(colors.placeholder, opacity),
-        );
-        if focused {
-            canvas.fill_rounded_rect(
-                text_x,
-                rect.y + 9.0,
-                1.5,
-                rect.h - 18.0,
-                0.75,
-                with_opacity(colors.highlight, opacity),
-            );
-        }
-    } else {
-        let visible = tail_fit_text(fonts, text, max_w, 13.5);
-        canvas.draw_text(
-            fonts,
-            &visible,
-            text_x,
-            by,
-            13.5,
-            with_opacity(colors.text, opacity),
-        );
-        if focused {
-            let cx = text_x + fonts.measure_width(&visible, 13.5) + 1.0;
-            canvas.fill_rounded_rect(
-                cx.min(rect.x + rect.w - right_pad),
-                rect.y + 9.0,
-                1.5,
-                rect.h - 18.0,
-                0.75,
-                with_opacity(colors.highlight, opacity),
-            );
-        }
-    }
 }
 
 /// Draws a borderless inline text field used inside the account form card.

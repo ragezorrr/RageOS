@@ -10,8 +10,8 @@ use std::{sync::mpsc, time::Instant};
 
 use rage_theme::{RageTheme, ThemeMode};
 use rage_ui::{
-    apply_theme_snapshot, run_app, save_rgba_png, Canvas, FontCache, KeyInput, Keysym, RageApp,
-    Rect, ThemeSnapshot, UiContext, UiInteraction, Widget, WidgetAction,
+    apply_theme_snapshot, run_app, save_rgba_png, ActionValue, Canvas, FontCache, KeyInput,
+    Keysym, RageApp, Rect, ThemeSnapshot, UiContext, UiInteraction, Widget, WidgetAction,
 };
 
 use crate::{
@@ -394,7 +394,12 @@ impl RageApp for RageStoreApp {
         }]
     }
 
-    fn on_action(&mut self, _action: WidgetAction) {}
+    fn on_action(&mut self, action: WidgetAction) {
+        if let ("store_search", ActionValue::Text(t)) = (action.id.as_str(), action.value) {
+            self.search_query = t;
+            self.trigger_search();
+        }
+    }
 
     fn on_text_input(&mut self, input_id: &str, key: KeyInput) {
         if input_id != "store_search" {
