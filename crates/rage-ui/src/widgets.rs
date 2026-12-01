@@ -412,21 +412,22 @@ pub fn draw_glass_pill_lens(canvas: &mut Canvas<'_>, rect: Rect, lift_t: f32, is
 }
 
 /// Renders an 8-spoke radial spinner centered at `(cx, cy)`.
+/// Draws an 8-blade clockwise radial activity spinner matching native shell/app glass surfaces.
 pub fn draw_radial_spinner(canvas: &mut Canvas<'_>, cx: f32, cy: f32, radius: f32, color: Color, now: Instant) {
+    static SPINNER_EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    let epoch = *SPINNER_EPOCH.get_or_init(Instant::now);
+    let elapsed_ms = now.saturating_duration_since(epoch).as_millis() as usize;
+
     let spokes = 8_usize;
-    let phase = ((now.elapsed().as_millis() / 90) % spokes as u128) as usize;
-    let r_in = (radius * 0.42).max(2.0);
+    let step = (elapsed_ms / 100) % spokes;
+    let r_in = (radius * 0.40).max(2.0);
     let r_out = (radius * 0.88).max(r_in + 2.0);
-    let stroke = (radius * 0.16).clamp(1.25, 2.2);
+    let stroke = (radius * 0.22).clamp(1.6, 3.8);
     for i in 0..spokes {
-        let ang = i as f32 * std::f32::consts::TAU / spokes as f32;
-        let dist = (spokes + i - phase) % spokes;
-        let alpha = match dist {
-            0 => 0.95,
-            1 => 0.72,
-            2 => 0.52,
-            _ => 0.24,
-        };
+        let ang = -std::f32::consts::FRAC_PI_2 + i as f32 * std::f32::consts::TAU / spokes as f32;
+        let age = (spokes + step - i) % spokes;
+        let t = 1.0 - (age as f32 / (spokes - 1) as f32);
+        let alpha = 0.16 + 0.84 * t * t;
         canvas.draw_line(
             cx + ang.cos() * r_in,
             cy + ang.sin() * r_in,
@@ -3373,7 +3374,7 @@ mod tests {
                 value: ActionValue::Trigger,
             })
         );
-        // Clicking scrim outside top Sheet triggers Sheet dismiss without hitting underlying "behind" button
+        // Clicking an scrim outside top Sheet triggers Sheet dismiss without hitting underlying "behind" button
         let hit_scrim = handle_pointer_press(&modal_and_sheet, &theme, &mut ui, 20.0, 20.0);
         assert_eq!(
             hit_scrim.action,
@@ -3382,5 +3383,23 @@ mod tests {
                 value: ActionValue::Trigger,
             })
         );
+    }
+
+    #[test]
+    fn radial_spinner_rotates_across_timestamps() {
+        let mut p1 = vec![0u8; 48 * 48 * 4];
+        let mut p2 = vec![0u8; 48 * 48 * 4];
+        let t0 = Instant::now();
+        let t1 = t0 + std::time::Duration::from_millis(225);
+        {
+            let mut c1 = Canvas::new(48, 48, &mut p1);
+            draw_radial_spinner(&mut c1, 24.0, 24.0, 14.0, Color::from_rgb_hex(0x6C727F), t0);
+        }
+        {
+            let mut c2 = Canvas::new(48, 48, &mut p2);
+            draw_radial_spinner(&mut c2, 24.0, 24.0, 14.0, Color::from_rgb_hex(0x6C727F), t1);
+        }
+        assert!(p1.iter().any(|&b| b != 0), "spinner must render visible pixels");
+        assert_ne!(p1, p2, "spinner blades must advance rotation over time");
     }
 }

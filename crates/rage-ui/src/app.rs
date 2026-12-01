@@ -524,7 +524,9 @@ pub fn run_app<A: RageApp + 'static>(
             host.dirty = true;
         }
         host.ui.now = Instant::now();
-        let animating = host.ui.any_animations_active() || host.app.custom_animating();
+        let animating = host.ui.any_animations_active()
+            || host.app.custom_animating()
+            || has_active_spinner(&host.cached_widgets);
         prev_animating = animating;
         if (host.dirty || animating)
             && !host.first_configure
@@ -1515,6 +1517,26 @@ fn is_text_input_id(widgets: &[Widget], target: &str) -> bool {
             | Widget::Modal { children, .. }
             | Widget::Sheet { children, .. } => {
                 if is_text_input_id(children, target) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn has_active_spinner(widgets: &[Widget]) -> bool {
+    for w in widgets {
+        match w {
+            Widget::Spinner { .. } | Widget::GlassButton { loading: true, .. } => return true,
+            Widget::Card { children, .. }
+            | Widget::ScrollArea { children, .. }
+            | Widget::Grid { children, .. }
+            | Widget::Popover { children, .. }
+            | Widget::Modal { children, .. }
+            | Widget::Sheet { children, .. } => {
+                if has_active_spinner(children) {
                     return true;
                 }
             }

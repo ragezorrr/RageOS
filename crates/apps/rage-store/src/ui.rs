@@ -1,9 +1,9 @@
 //! Liquid Glass App Store UI renderer and hit-testing for `rage-store`.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, time::Instant};
 
 use rage_theme::{Color, RageTheme, ThemeMode};
-use rage_ui::{draw_glyph_icon, Canvas, FontCache, IconKind, Rect, UiInteraction};
+use rage_ui::{draw_glyph_icon, draw_radial_spinner, Canvas, FontCache, IconKind, Rect, UiInteraction};
 
 use crate::{
     backend::{InstalledSnapshot, PackageDetails, PackageSource, PackageSummary, StoreUpdate},
@@ -192,7 +192,7 @@ pub fn render_store(
 
     let prev_clip = canvas.push_clip(viewport.x, viewport.y, viewport.w, viewport.h);
     let content_h = if vm.detail_target.is_some() {
-        render_detail_view(canvas, fonts, &pal, ptr, viewport, vm, &mut hits)
+        render_detail_view(canvas, fonts, &pal, ptr, viewport, vm, ui.now, &mut hits)
     } else {
         match vm.nav {
             NavSection::Discover => {
@@ -202,13 +202,13 @@ pub fn render_store(
                 render_category_view(canvas, fonts, &pal, ptr, viewport, cat, vm, &mut hits)
             }
             NavSection::Search => {
-                render_search_view(canvas, fonts, &pal, ptr, viewport, vm, &mut hits)
+                render_search_view(canvas, fonts, &pal, ptr, viewport, vm, ui.now, &mut hits)
             }
             NavSection::Installed => {
                 render_installed_view(canvas, fonts, &pal, ptr, viewport, vm, &mut hits)
             }
             NavSection::Updates => {
-                render_updates_view(canvas, fonts, &pal, ptr, viewport, vm, &mut hits)
+                render_updates_view(canvas, fonts, &pal, ptr, viewport, vm, ui.now, &mut hits)
             }
         }
     };
@@ -845,6 +845,7 @@ fn render_search_view(
     ptr: (f32, f32),
     vp: Rect,
     vm: &StoreViewModel<'_>,
+    now: Instant,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
     let pad = 24.0;
@@ -903,13 +904,22 @@ fn render_search_view(
     }
 
     if vm.searching {
+        let search_row = Rect::new(fx + 10.0, y, 160.0, 28.0);
+        draw_radial_spinner(
+            canvas,
+            search_row.x + 9.0,
+            search_row.y + search_row.h * 0.5,
+            9.0,
+            pal.text_sec,
+            now,
+        );
         canvas.draw_text(
             fonts,
             tr(vm.lang, "searching"),
-            fx + 10.0,
-            center_baseline(Rect::new(fx, y, 100.0, 28.0), 12.5),
+            search_row.x + 24.0,
+            center_baseline(search_row, 12.5),
             12.5,
-            pal.accent,
+            pal.text_sec,
         );
     }
     y += 42.0;
@@ -1052,6 +1062,7 @@ fn render_updates_view(
     ptr: (f32, f32),
     vp: Rect,
     vm: &StoreViewModel<'_>,
+    now: Instant,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
     let pad = 24.0;
@@ -1097,33 +1108,84 @@ fn render_updates_view(
     let rw = (fonts.measure_width_bold(ref_lbl, 12.5) + 26.0).max(98.0);
     rx -= rw;
     let ref_btn = Rect::new(rx, y + 1.0, rw, 32.0);
-    draw_pill_button(
-        canvas,
-        fonts,
-        ref_btn,
-        ref_lbl,
-        false,
-        false,
-        pal,
-        ref_btn.contains(ptr.0, ptr.1) && vp.contains(ptr.0, ptr.1),
-    );
-    hits.push(HitRegion {
-        rect: ref_btn,
-        action: HitAction::RefreshUpdates,
-    });
+    if vm.checking_updates {
+        canvas.fill_rounded_rect(
+            ref_btn.x,
+            ref_btn.y,
+            ref_btn.w,
+            ref_btn.h,
+            ref_btn.h * 0.5,
+            pal.pill_bg,
+        );
+        draw_radial_spinner(
+            canvas,
+            ref_btn.x + ref_btn.w * 0.5,
+            ref_btn.y + ref_btn.h * 0.5,
+            8.0,
+            pal.text_sec,
+            now,
+        );
+    } else {
+        draw_pill_button(
+            canvas,
+            fonts,
+            ref_btn,
+            ref_lbl,
+            false,
+            false,
+            pal,
+            ref_btn.contains(ptr.0, ptr.1) && vp.contains(ptr.0, ptr.1),
+        );
+        hits.push(HitRegion {
+            rect: ref_btn,
+            action: HitAction::RefreshUpdates,
+        });
+    }
 
     y += 48.0;
 
     if vm.checking_updates {
+        let box_rect = Rect::new(x, y + 14.0, inner_w, 176.0);
+        canvas.fill_continuous_rect(
+            box_rect.x,
+            box_rect.y,
+            box_rect.w,
+            box_rect.h,
+            16.0,
+            pal.card_bg,
+        );
+        canvas.stroke_continuous_rect(
+            box_rect.x,
+            box_rect.y,
+            box_rect.w,
+            box_rect.h,
+            16.0,
+            1.0,
+            pal.card_border,
+        );
+        let cx = box_rect.x + box_rect.w * 0.5;
+        draw_radial_spinner(canvas, cx, box_rect.y + 62.0, 16.0, pal.text_sec, now);
+        let title = tr(vm.lang, "checking_updates");
+        let tw = fonts.measure_width_bold(title, 15.0);
+        canvas.draw_text_bold(
+            fonts,
+            title,
+            cx - tw * 0.5,
+            line_baseline(box_rect.y + 98.0, 15.0),
+            15.0,
+            pal.text,
+        );
+        let sub = "Arch • RageOS • AUR";
+        let sw = fonts.measure_width(sub, 12.5);
         canvas.draw_text(
             fonts,
-            tr(vm.lang, "checking_updates"),
-            x,
-            line_baseline(y + 8.0, 14.0),
-            14.0,
-            pal.accent,
+            sub,
+            cx - sw * 0.5,
+            line_baseline(box_rect.y + 126.0, 12.5),
+            12.5,
+            pal.text_sec,
         );
-        return (y - start_y) + 80.0;
+        return (box_rect.y + box_rect.h - start_y) + 28.0;
     }
 
     if vm.updates.is_empty() {
@@ -1494,6 +1556,7 @@ fn render_detail_view(
     ptr: (f32, f32),
     vp: Rect,
     vm: &StoreViewModel<'_>,
+    now: Instant,
     hits: &mut Vec<HitRegion>,
 ) -> f32 {
     let pad = 24.0;
@@ -1663,13 +1726,14 @@ fn render_detail_view(
     y += 92.0;
 
     if vm.detail_loading && vm.detail_data.is_none() {
+        draw_radial_spinner(canvas, x + 10.0, y + 17.0, 9.0, pal.text_sec, now);
         canvas.draw_text(
             fonts,
             tr(vm.lang, "loading_details"),
-            x,
+            x + 28.0,
             line_baseline(y + 10.0, 13.5),
             13.5,
-            pal.accent,
+            pal.text_sec,
         );
         return (y - start_y) + 80.0;
     }
