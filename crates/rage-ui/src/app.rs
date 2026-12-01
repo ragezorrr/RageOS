@@ -11,14 +11,18 @@ use rage_proto::{
 };
 use rage_theme::{AccentPreset, DockStyle, RageTheme, ThemeMode, WindowButtonsSide};
 use smithay_client_toolkit::{
-    compositor::{CompositorHandler, CompositorState},
+    compositor::{CompositorHandler, CompositorState, Surface},
     delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, delegate_shm, delegate_xdg_shell, delegate_xdg_window,
+    delegate_registry, delegate_seat, delegate_shm, delegate_xdg_popup, delegate_xdg_shell,
+    delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{EventLoop, LoopHandle},
         calloop_wayland_source::WaylandSource,
-        protocols::xdg::shell::client::xdg_toplevel::ResizeEdge,
+        protocols::xdg::shell::client::{
+            xdg_positioner::{Anchor, ConstraintAdjustment, Gravity},
+            xdg_toplevel::ResizeEdge,
+        },
     },
     registry::{ProvidesRegistryState, RegistryState},
     registry_handlers,
@@ -29,8 +33,9 @@ use smithay_client_toolkit::{
     },
     shell::{
         xdg::{
+            popup::{Popup, PopupConfigure, PopupHandler},
             window::{Window, WindowConfigure, WindowDecorations, WindowHandler},
-            XdgShell,
+            XdgPositioner, XdgShell, XdgSurface,
         },
         WaylandSurface,
     },
@@ -48,8 +53,9 @@ use wayland_client::{
 use crate::{
     canvas::{Canvas, FontCache},
     widgets::{
-        collect_focusable_ids, handle_pointer_motion, handle_pointer_press, Rect, UiInteraction,
-        Widget, WidgetAction, WindowOp,
+        collect_focusable_ids, context_menu_total_height, draw_context_menu_popup,
+        handle_pointer_motion, handle_pointer_press, hit_test_context_menu, ActionValue, Rect,
+        UiInteraction, Widget, WidgetAction, WindowOp,
     },
 };
 
@@ -155,6 +161,14 @@ pub trait RageApp {
     }
     /// Optional viewport click hook invoked when clicking below TitleBar and not handled by widgets.
     fn on_viewport_press(&mut self, _px: f32, _py: f32, _button: u32, _w: f32, _h: f32) -> bool {
+        false
+    }
+    /// Optional viewport pointer motion hook invoked when pointer moves inside the window.
+    fn on_viewport_motion(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        false
+    }
+    /// Optional viewport pointer release hook invoked when pointer button releases inside the window.
+    fn on_viewport_release(&mut self, _px: f32, _py: f32, _button: u32, _w: f32, _h: f32) -> bool {
         false
     }
     /// Optional raw key/shortcut hook (`Ctrl+S`, arrows, `Escape`); returns `true` if handled.
@@ -365,15 +379,34 @@ fn normalize_ctrl_keysym(sym: Keysym) -> Keysym {
     }
 }
 
+const POPUP_SHADOW_PAD: i32 = 14;
+
+struct ActiveContextPopup {
+    popup: Popup,
+    buffer: Option<Buffer>,
+    id: String,
+    anchor: (i32, i32),
+    menu_w: f32,
+    menu_h: f32,
+    items: Vec<(String, bool)>,
+    pointer_x: f32,
+    pointer_y: f32,
+    configured: bool,
+}
+
 struct AppHost<A: RageApp> {
     app: A,
     registry_state: RegistryState,
+    compositor_state: CompositorState,
+    xdg_shell: XdgShell,
     seat_state: SeatState,
     output_state: OutputState,
     shm: Shm,
     pool: SlotPool,
+    popup_pool: SlotPool,
     buffer: Option<Buffer>,
     window: Window,
+    active_popup: Option<ActiveContextPopup>,
     width: u32,
     height: u32,
     maximized: bool,
@@ -383,6 +416,7 @@ struct AppHost<A: RageApp> {
     seat: Option<wl_seat::WlSeat>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
+    last_press_serial: Option<u32>,
     fonts: FontCache,
     ui: UiInteraction,
     cached_widgets: Vec<Widget>,
@@ -431,17 +465,22 @@ pub fn run_app<A: RageApp + 'static>(
     window.commit();
 
     let pool = SlotPool::new((initial_width * initial_height * 4) as usize, &shm)?;
+    let popup_pool = SlotPool::new(260 * 440 * 4, &shm)?;
 
     let initial_title = app.title().to_string();
     let mut host = AppHost {
         app,
         registry_state: RegistryState::new(&globals),
+        compositor_state: compositor,
+        xdg_shell,
         seat_state: SeatState::new(&globals, &qh),
         output_state: OutputState::new(&globals, &qh),
         shm,
         pool,
+        popup_pool,
         buffer: None,
         window,
+        active_popup: None,
         width: initial_width,
         height: initial_height,
         maximized: false,
@@ -451,6 +490,7 @@ pub fn run_app<A: RageApp + 'static>(
         seat: None,
         keyboard: None,
         pointer: None,
+        last_press_serial: None,
         fonts: FontCache::new(),
         ui: UiInteraction::default(),
         cached_widgets: Vec::new(),
@@ -567,8 +607,127 @@ impl<A: RageApp + 'static> AppHost<A> {
         }
     }
 
+    fn draw_active_popup(&mut self) {
+        let Some(p) = &mut self.active_popup else {
+            return;
+        };
+        if !p.configured {
+            return;
+        }
+        let surf_w = (p.menu_w.ceil() as i32 + POPUP_SHADOW_PAD * 2).max(16);
+        let surf_h = (p.menu_h.ceil() as i32 + POPUP_SHADOW_PAD * 2).max(16);
+        let stride = surf_w * 4;
+        let needed = (stride * surf_h) as usize;
+        if self.popup_pool.len() < needed {
+            let _ = self.popup_pool.resize(needed);
+        }
+        let buffer = p.buffer.get_or_insert_with(|| {
+            self.popup_pool
+                .create_buffer(surf_w, surf_h, stride, wl_shm::Format::Argb8888)
+                .expect("create popup shm buffer")
+                .0
+        });
+        let pixels = match self.popup_pool.canvas(buffer) {
+            Some(buf) => buf,
+            None => {
+                let (second, buf) = self
+                    .popup_pool
+                    .create_buffer(surf_w, surf_h, stride, wl_shm::Format::Argb8888)
+                    .expect("create double popup shm buffer");
+                *buffer = second;
+                buf
+            }
+        };
+        let theme = self.app.theme().clone();
+        let mut canvas = Canvas::new(surf_w, surf_h, pixels);
+        canvas.clear(rage_theme::Color::from_rgba8(0, 0, 0, 0));
+        draw_context_menu_popup(
+            &mut canvas,
+            &mut self.fonts,
+            &theme,
+            POPUP_SHADOW_PAD as f32,
+            POPUP_SHADOW_PAD as f32,
+            p.menu_w,
+            &p.items,
+            POPUP_SHADOW_PAD as f32 + p.pointer_x,
+            POPUP_SHADOW_PAD as f32 + p.pointer_y,
+        );
+        let surface = p.popup.wl_surface();
+        surface.damage_buffer(0, 0, surf_w, surf_h);
+        let _ = buffer.attach_to(surface);
+        surface.commit();
+    }
+
+    fn sync_context_popup(&mut self, qh: &QueueHandle<Self>) {
+        let menu = self.cached_widgets.iter().find_map(|w| match w {
+            Widget::ContextMenu { rect, id, items } if !items.is_empty() => {
+                Some((*rect, id.clone(), items.clone()))
+            }
+            _ => None,
+        });
+        let Some((rect, id, items)) = menu else {
+            self.active_popup = None;
+            return;
+        };
+        let menu_w = rect.w.max(120.0);
+        let menu_h = context_menu_total_height(&items).max(rect.h);
+        let anchor = (rect.x.round() as i32, rect.y.round() as i32);
+        let unchanged = self.active_popup.as_ref().is_some_and(|p| {
+            p.id == id && p.anchor == anchor && p.items == items && (p.menu_w - menu_w).abs() < 0.5
+        });
+        if unchanged {
+            self.draw_active_popup();
+            return;
+        }
+        self.active_popup = None;
+        let Ok(positioner) = XdgPositioner::new(&self.xdg_shell) else {
+            return;
+        };
+        let surf_w = menu_w.ceil() as i32 + POPUP_SHADOW_PAD * 2;
+        let surf_h = menu_h.ceil() as i32 + POPUP_SHADOW_PAD * 2;
+        positioner.set_size(surf_w, surf_h);
+        positioner.set_anchor_rect(anchor.0 - POPUP_SHADOW_PAD, anchor.1 - POPUP_SHADOW_PAD, 1, 1);
+        positioner.set_anchor(Anchor::TopLeft);
+        positioner.set_gravity(Gravity::BottomRight);
+        positioner.set_constraint_adjustment(
+            ConstraintAdjustment::FlipX
+                | ConstraintAdjustment::FlipY
+                | ConstraintAdjustment::SlideX
+                | ConstraintAdjustment::SlideY,
+        );
+        let Ok(surf) = Surface::new(&self.compositor_state, qh) else {
+            return;
+        };
+        let Ok(popup) = Popup::from_surface(
+            Some(self.window.xdg_surface()),
+            &positioner,
+            qh,
+            surf,
+            &self.xdg_shell,
+        ) else {
+            return;
+        };
+        if let (Some(seat), Some(serial)) = (&self.seat, self.last_press_serial) {
+            popup.xdg_popup().grab(seat, serial);
+        }
+        popup.wl_surface().commit();
+        self.active_popup = Some(ActiveContextPopup {
+            popup,
+            buffer: None,
+            id,
+            anchor,
+            menu_w,
+            menu_h,
+            items,
+            pointer_x: -1.0,
+            pointer_y: -1.0,
+            configured: false,
+        });
+    }
+
     fn draw(&mut self, qh: &QueueHandle<Self>) {
         self.rebuild_widgets();
+        self.sync_context_popup(qh);
         let width = self.width.max(1);
         let height = self.height.max(1);
         let stride = width as i32 * 4;
@@ -666,6 +825,9 @@ impl<A: RageApp + 'static> AppHost<A> {
             .paint_overlay(&mut canvas, &mut self.fonts, &self.ui, width as f32, height as f32);
 
         for w in &self.cached_widgets {
+            if self.active_popup.is_some() && matches!(w, Widget::ContextMenu { .. }) {
+                continue;
+            }
             w.draw_popups(&mut canvas, &mut self.fonts, &theme, &self.ui);
         }
 
@@ -884,6 +1046,16 @@ impl<A: RageApp + 'static> AppHost<A> {
         } else {
             event.keysym
         };
+        if sym == Keysym::Escape {
+            if let Some(p) = self.active_popup.take() {
+                self.app.on_action(WidgetAction {
+                    id: p.id,
+                    value: ActionValue::Bool(false),
+                });
+                self.dirty = true;
+                return;
+            }
+        }
         if self.app.on_shortcut_key_ex(
             sym,
             self.ctrl_down,
@@ -1019,6 +1191,58 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
         events: &[PointerEvent],
     ) {
         for event in events {
+            let is_popup_surface = self
+                .active_popup
+                .as_ref()
+                .is_some_and(|p| p.popup.wl_surface() == &event.surface);
+            if is_popup_surface {
+                let (px, py) = (event.position.0 as f32, event.position.1 as f32);
+                match event.kind {
+                    PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
+                        if let Some(p) = &mut self.active_popup {
+                            p.pointer_x = px - POPUP_SHADOW_PAD as f32;
+                            p.pointer_y = py - POPUP_SHADOW_PAD as f32;
+                        }
+                        self.draw_active_popup();
+                    }
+                    PointerEventKind::Leave { .. } => {
+                        if let Some(p) = &mut self.active_popup {
+                            p.pointer_x = -1.0;
+                            p.pointer_y = -1.0;
+                        }
+                        self.draw_active_popup();
+                    }
+                    PointerEventKind::Press { button, serial, .. } => {
+                        self.last_press_serial = Some(serial);
+                        if button == 0x110 {
+                            let hit_idx = self.active_popup.as_ref().and_then(|p| {
+                                hit_test_context_menu(
+                                    &p.items,
+                                    p.menu_w,
+                                    px - POPUP_SHADOW_PAD as f32,
+                                    py - POPUP_SHADOW_PAD as f32,
+                                )
+                            });
+                            let popup_id = self.active_popup.take().map(|p| p.id);
+                            if let Some(id) = popup_id {
+                                let value = hit_idx
+                                    .map(ActionValue::Index)
+                                    .unwrap_or(ActionValue::Bool(false));
+                                self.app.on_action(WidgetAction { id, value });
+                                self.dirty = true;
+                            }
+                        } else if let Some(p) = self.active_popup.take() {
+                            self.app.on_action(WidgetAction {
+                                id: p.id,
+                                value: ActionValue::Bool(false),
+                            });
+                            self.dirty = true;
+                        }
+                    }
+                    _ => {}
+                }
+                continue;
+            }
             if &event.surface != self.window.wl_surface() {
                 continue;
             }
@@ -1028,10 +1252,13 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                     let prev_hovered = self.ui.hovered_id.clone();
                     let w = self.width as f32;
                     let h = self.height as f32;
+                    let mut viewport_dirty = self.app.on_viewport_motion(px, py, w, h);
                     if let Some(act) = handle_pointer_motion(&self.cached_widgets, &mut self.ui, px, py) {
                         self.app.on_action(act);
-                        self.dirty = true;
-                    } else if matches!(event.kind, PointerEventKind::Enter { .. })
+                        viewport_dirty = true;
+                    }
+                    if viewport_dirty
+                        || matches!(event.kind, PointerEventKind::Enter { .. })
                         || self.ui.hovered_id != prev_hovered
                         || self.ui.active_slider_id.is_some()
                         || self.ui.pressed_id.is_some()
@@ -1049,6 +1276,14 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                     self.dirty = true;
                 }
                 PointerEventKind::Press { serial, button, .. } => {
+                    self.last_press_serial = Some(serial);
+                    if let Some(p) = self.active_popup.take() {
+                        self.app.on_action(WidgetAction {
+                            id: p.id,
+                            value: ActionValue::Bool(false),
+                        });
+                        self.dirty = true;
+                    }
                     const BTN_LEFT: u32 = 0x110;
                     if button != BTN_LEFT {
                         let theme = self.app.theme().clone();
@@ -1153,9 +1388,16 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                         self.dirty = true;
                     }
                 }
-                PointerEventKind::Release { .. } => {
+                PointerEventKind::Release { button, .. } => {
                     self.ui.pressed_id = None;
                     self.ui.active_slider_id = None;
+                    let _ = self.app.on_viewport_release(
+                        px,
+                        py,
+                        button,
+                        self.width as f32,
+                        self.height as f32,
+                    );
                     if self
                         .app
                         .custom_pointer_release(px, py, self.width as f32, self.height as f32)
@@ -1186,6 +1428,39 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
     }
 }
 
+impl<A: RageApp + 'static> PopupHandler for AppHost<A> {
+    fn configure(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        popup: &Popup,
+        _config: PopupConfigure,
+    ) {
+        if let Some(p) = &mut self.active_popup {
+            if p.popup.wl_surface() == popup.wl_surface() {
+                p.configured = true;
+            }
+        }
+        self.draw_active_popup();
+    }
+
+    fn done(&mut self, _: &Connection, _: &QueueHandle<Self>, popup: &Popup) {
+        if self
+            .active_popup
+            .as_ref()
+            .is_some_and(|p| p.popup.wl_surface() == popup.wl_surface())
+        {
+            if let Some(p) = self.active_popup.take() {
+                self.app.on_action(WidgetAction {
+                    id: p.id,
+                    value: ActionValue::Bool(false),
+                });
+                self.dirty = true;
+            }
+        }
+    }
+}
+
 impl<A: RageApp + 'static> ShmHandler for AppHost<A> {
     fn shm_state(&mut self) -> &mut Shm {
         &mut self.shm
@@ -1206,6 +1481,7 @@ delegate_seat!(@<A: RageApp + 'static> AppHost<A>);
 delegate_keyboard!(@<A: RageApp + 'static> AppHost<A>);
 delegate_pointer!(@<A: RageApp + 'static> AppHost<A>);
 delegate_xdg_shell!(@<A: RageApp + 'static> AppHost<A>);
+delegate_xdg_popup!(@<A: RageApp + 'static> AppHost<A>);
 delegate_xdg_window!(@<A: RageApp + 'static> AppHost<A>);
 delegate_registry!(@<A: RageApp + 'static> AppHost<A>);
 

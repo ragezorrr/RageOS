@@ -1133,18 +1133,8 @@ impl RageApp for FilesApp {
         if let Some((mx, my)) = self.context_menu {
             let menu_w = 176.0;
             let items = self.context_menu_items();
-            let menu_h = 12.0
-                + items
-                    .iter()
-                    .map(|(l, _)| if l == "---" { 9.0 } else { 28.0 })
-                    .sum::<f32>();
-            let x = mx.clamp(8.0, (ctx.width - menu_w - 8.0).max(8.0));
-            let y = my.clamp(
-                ctx.titlebar_height + 4.0,
-                (ctx.height - menu_h - 8.0).max(ctx.titlebar_height + 4.0),
-            );
             widgets.push(Widget::ContextMenu {
-                rect: Rect::new(x, y, menu_w, 0.0),
+                rect: Rect::new(mx, my, menu_w, 0.0),
                 id: "ctx_menu".into(),
                 items,
             });

@@ -2071,11 +2071,6 @@ impl Widget {
             Self::ContextMenu { rect, items, .. } if !items.is_empty() => {
                 let pop_h = context_menu_total_h(items).max(rect.h);
                 let pop_r = geom.card_radius.max(20.0);
-                let hover_wash = if is_dark {
-                    Color::from_rgba8(235, 235, 245, 34)
-                } else {
-                    Color::from_rgba8(60, 60, 67, 24)
-                };
                 canvas.draw_shadow(rect.x, rect.y, rect.w, pop_h, pop_r, 12);
                 let glass_tint = palette.elevated_bg.with_alpha(if is_dark { 0.56 } else { 0.64 });
                 canvas.fill_glass_surface(
@@ -2090,32 +2085,7 @@ impl Widget {
                     0.62,
                     Some((ui.pointer_x, ui.pointer_y)),
                 );
-                let mut y = rect.y + MENU_PAD_Y;
-                for (label, destructive) in items {
-                    if label == "---" {
-                        canvas.fill_rounded_rect(rect.x + 12.0, y + 4.5, (rect.w - 24.0).max(8.0), 0.75, 0.35, palette.separator);
-                        y += MENU_SEP_H;
-                        continue;
-                    }
-                    let r = Rect::new(rect.x + 6.0, y, (rect.w - 12.0).max(8.0), MENU_ROW_H);
-                    let hov = r.contains(ui.pointer_x, ui.pointer_y);
-                    if hov {
-                        let bg = if *destructive {
-                            palette.destructive.with_alpha(if is_dark { 0.22 } else { 0.14 })
-                        } else {
-                            hover_wash
-                        };
-                        fill_shape(canvas, r.x, r.y, r.w, r.h, r.h * 0.5, bg);
-                    }
-                    let fg = if *destructive {
-                        palette.destructive
-                    } else {
-                        palette.text_primary
-                    };
-                    let elided = fonts.elide_text(label, (r.w - 22.0).max(16.0), 12.5, false);
-                    canvas.draw_text(fonts, &elided, r.x + 11.0, r.y + 19.0, 12.5, fg);
-                    y += MENU_ROW_H;
-                }
+                draw_context_menu_items(canvas, fonts, theme, rect.x, rect.y, rect.w, items, ui.pointer_x, ui.pointer_y);
             }
             Self::ConfirmDialog {
                 rect,
@@ -2407,6 +2377,136 @@ fn combobox_popup_rect(rect: Rect, option_count: usize, viewport_h: f32) -> Rect
     Rect::new(rect.x, pop_y, rect.w, pop_h)
 }
 
+pub(crate) fn context_menu_total_height(items: &[(String, bool)]) -> f32 {
+    context_menu_total_h(items)
+}
+
+pub(crate) fn hit_test_context_menu(
+    items: &[(String, bool)],
+    width: f32,
+    local_x: f32,
+    local_y: f32,
+) -> Option<usize> {
+    if local_x < 6.0 || local_x > (width - 6.0).max(6.0) {
+        return None;
+    }
+    let mut y = MENU_PAD_Y;
+    for (idx, (label, _)) in items.iter().enumerate() {
+        let h = if label == "---" { MENU_SEP_H } else { MENU_ROW_H };
+        if label != "---" && local_y >= y && local_y < y + h {
+            return Some(idx);
+        }
+        y += h;
+    }
+    None
+}
+
+fn draw_context_menu_items(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    theme: &RageTheme,
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    items: &[(String, bool)],
+    pointer_x: f32,
+    pointer_y: f32,
+) {
+    let palette = theme.palette();
+    let geom = theme.geometry;
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
+    let hover_wash = if is_dark {
+        Color::from_rgba8(235, 235, 245, 34)
+    } else {
+        Color::from_rgba8(60, 60, 67, 24)
+    };
+    let mut y = origin_y + MENU_PAD_Y;
+    for (label, destructive) in items {
+        if label == "---" {
+            canvas.fill_rounded_rect(
+                origin_x + 12.0,
+                y + 4.5,
+                (width - 24.0).max(8.0),
+                0.75,
+                0.35,
+                palette.separator,
+            );
+            y += MENU_SEP_H;
+            continue;
+        }
+        let r = Rect::new(origin_x + 6.0, y, (width - 12.0).max(8.0), MENU_ROW_H);
+        if r.contains(pointer_x, pointer_y) {
+            let bg = if *destructive {
+                palette.destructive.with_alpha(if is_dark { 0.22 } else { 0.14 })
+            } else {
+                hover_wash
+            };
+            let rr = r.h * 0.5;
+            let is_capsule = rr >= r.w.min(r.h) * 0.5 - 0.5;
+            if geom.continuous_corners && !is_capsule {
+                canvas.fill_continuous_rect(r.x, r.y, r.w, r.h, rr, bg);
+            } else {
+                canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, rr, bg);
+            }
+        }
+        let fg = if *destructive {
+            palette.destructive
+        } else {
+            palette.text_primary
+        };
+        let elided = fonts.elide_text(label, (r.w - 22.0).max(16.0), 12.5, false);
+        canvas.draw_text(fonts, &elided, r.x + 11.0, r.y + 19.0, 12.5, fg);
+        y += MENU_ROW_H;
+    }
+}
+
+/// Renders a standalone floating context menu card with soft drop shadow for `xdg_popup` surfaces.
+pub(crate) fn draw_context_menu_popup(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    theme: &RageTheme,
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    items: &[(String, bool)],
+    pointer_x: f32,
+    pointer_y: f32,
+) {
+    let pop_h = context_menu_total_h(items);
+    let pop_r = 14.0_f32;
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
+    let geom = theme.geometry;
+
+    canvas.draw_shadow(origin_x, origin_y, width, pop_h, pop_r, 12);
+    let card_bg = if is_dark {
+        Color::from_rgba8(34, 36, 42, 240)
+    } else {
+        Color::from_rgba8(248, 249, 252, 240)
+    };
+    if geom.continuous_corners {
+        canvas.fill_continuous_rect(origin_x, origin_y, width, pop_h, pop_r, card_bg);
+    } else {
+        canvas.fill_rounded_rect(origin_x, origin_y, width, pop_h, pop_r, card_bg);
+    }
+    let outer_edge = Color::from_rgba8(0, 0, 0, if is_dark { 150 } else { 30 });
+    let inner_rim = Color::from_rgba8(255, 255, 255, if is_dark { 38 } else { 185 });
+    if geom.continuous_corners {
+        canvas.stroke_continuous_rect(
+            origin_x + 1.0,
+            origin_y + 1.0,
+            (width - 2.0).max(1.0),
+            (pop_h - 2.0).max(1.0),
+            (pop_r - 1.0).max(0.0),
+            1.0,
+            inner_rim,
+        );
+        canvas.stroke_continuous_rect(origin_x, origin_y, width, pop_h, pop_r, 0.75, outer_edge);
+    } else {
+        canvas.stroke_rounded_rect(origin_x, origin_y, width, pop_h, pop_r, 0.75, outer_edge);
+    }
+    draw_context_menu_items(canvas, fonts, theme, origin_x, origin_y, width, items, pointer_x, pointer_y);
+}
+
 fn context_menu_total_h(items: &[(String, bool)]) -> f32 {
     MENU_PAD_Y * 2.0
         + items
@@ -2420,15 +2520,7 @@ fn context_menu_item_at(rect: Rect, items: &[(String, bool)], px: f32, py: f32) 
     if !pop_rect.contains(px, py) {
         return None;
     }
-    let mut y = pop_rect.y + MENU_PAD_Y;
-    for (idx, (label, _)) in items.iter().enumerate() {
-        let h = if label == "---" { MENU_SEP_H } else { MENU_ROW_H };
-        if label != "---" && py >= y && py < y + h {
-            return Some(idx);
-        }
-        y += h;
-    }
-    None
+    hit_test_context_menu(items, rect.w, px - rect.x, py - rect.y)
 }
 
 fn hit_press_popups(

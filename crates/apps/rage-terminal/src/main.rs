@@ -62,6 +62,7 @@ pub struct TermBuffer {
     pub cursor_row: usize,
     pub cursor_col: usize,
     pub in_alt_screen: bool,
+    pub window_title: Option<String>,
     alt_saved_grid: Option<Vec<Vec<TermCell>>>,
     alt_saved_cursor: (usize, usize),
     saved_cursor: (usize, usize),
@@ -69,6 +70,7 @@ pub struct TermBuffer {
     scroll_bottom: usize,
     esc: EscState,
     csi_buf: String,
+    osc_buf: String,
     utf8_pending: Vec<u8>,
     cur_fg: Option<u32>,
     cur_bg: Option<u32>,
@@ -131,6 +133,7 @@ impl TermBuffer {
             cursor_row: 0,
             cursor_col: 0,
             in_alt_screen: false,
+            window_title: None,
             alt_saved_grid: None,
             alt_saved_cursor: (0, 0),
             saved_cursor: (0, 0),
@@ -138,6 +141,7 @@ impl TermBuffer {
             scroll_bottom: rows - 1,
             esc: EscState::Ground,
             csi_buf: String::new(),
+            osc_buf: String::new(),
             utf8_pending: Vec::new(),
             cur_fg: None,
             cur_bg: None,
@@ -495,6 +499,20 @@ impl TermBuffer {
         }
     }
 
+    fn apply_osc(&mut self) {
+        let raw = std::mem::take(&mut self.osc_buf);
+        if let Some((code, rest)) = raw.split_once(';') {
+            if matches!(code, "0" | "2") {
+                let title = rest.trim();
+                self.window_title = if title.is_empty() {
+                    None
+                } else {
+                    Some(title.to_string())
+                };
+            }
+        }
+    }
+
     pub fn push_bytes(&mut self, bytes: &[u8]) {
         self.utf8_pending.extend_from_slice(bytes);
         let mut decoded = String::new();
@@ -543,7 +561,10 @@ impl TermBuffer {
                     self.csi_buf.clear();
                     match ch {
                         '[' => self.esc = EscState::Csi,
-                        ']' => self.esc = EscState::Osc,
+                        ']' => {
+                            self.osc_buf.clear();
+                            self.esc = EscState::Osc;
+                        }
                         'M' => {
                             if self.cursor_row == self.scroll_top {
                                 self.scroll_down_region(1);
@@ -577,12 +598,20 @@ impl TermBuffer {
                 }
                 EscState::Osc => {
                     if ch == '\x07' {
+                        self.apply_osc();
                         self.esc = EscState::Ground;
                     } else if ch == '\x1b' {
                         self.esc = EscState::OscEsc;
+                    } else if self.osc_buf.len() < 160 && !ch.is_control() {
+                        self.osc_buf.push(ch);
                     }
                 }
                 EscState::OscEsc => {
+                    if ch == '\\' {
+                        self.apply_osc();
+                    } else {
+                        self.osc_buf.clear();
+                    }
                     self.esc = EscState::Ground;
                 }
             }
@@ -771,6 +800,107 @@ impl TermTab {
         }
         self.scroll_back = 0;
     }
+
+    fn snapshot_visible_rows(&self) -> (Vec<Vec<TermCell>>, (usize, usize), usize, bool) {
+        let guard = self.buffer.lock().expect("term buffer");
+        let vis_rows = guard.rows;
+        let sb = if guard.in_alt_screen {
+            0
+        } else {
+            self.scroll_back.min(guard.scrollback.len())
+        };
+        let mut combined: Vec<Vec<TermCell>> = Vec::with_capacity(vis_rows);
+        if sb > 0 {
+            let sb_start = guard.scrollback.len().saturating_sub(sb);
+            for r in &guard.scrollback[sb_start..] {
+                if combined.len() < vis_rows {
+                    combined.push(r.clone());
+                }
+            }
+        }
+        for r in &guard.grid {
+            if combined.len() < vis_rows {
+                combined.push(r.clone());
+            }
+        }
+        (
+            combined,
+            (guard.cursor_row, guard.cursor_col),
+            guard.scrollback.len(),
+            guard.in_alt_screen,
+        )
+    }
+
+    fn display_title(&self) -> String {
+        if let Ok(guard) = self.buffer.lock() {
+            if let Some(title) = &guard.window_title {
+                let t = title.trim();
+                if !t.is_empty() {
+                    return t.chars().take(24).collect();
+                }
+            }
+        }
+        self.title.clone()
+    }
+}
+
+fn normalize_selection(a: (usize, usize), b: (usize, usize)) -> ((usize, usize), (usize, usize)) {
+    if a.0 < b.0 || (a.0 == b.0 && a.1 <= b.1) {
+        (a, b)
+    } else {
+        (b, a)
+    }
+}
+
+fn cell_in_selection(
+    row: usize,
+    col: usize,
+    sel: Option<((usize, usize), (usize, usize))>,
+) -> bool {
+    let Some(((r0, c0), (r1, c1))) = sel else {
+        return false;
+    };
+    if row < r0 || row > r1 {
+        return false;
+    }
+    if r0 == r1 {
+        col >= c0 && col <= c1
+    } else if row == r0 {
+        col >= c0
+    } else if row == r1 {
+        col <= c1
+    } else {
+        true
+    }
+}
+
+fn extract_selected_text_from_rows(
+    rows: &[Vec<TermCell>],
+    a: (usize, usize),
+    b: (usize, usize),
+) -> String {
+    if rows.is_empty() {
+        return String::new();
+    }
+    let ((r0, c0), (r1, c1)) = normalize_selection(a, b);
+    let r_end = r1.min(rows.len() - 1);
+    let mut lines = Vec::new();
+    for (r_idx, row) in rows.iter().enumerate().take(r_end + 1).skip(r0.min(r_end)) {
+        if row.is_empty() {
+            lines.push(String::new());
+            continue;
+        }
+        let max_c = row.len() - 1;
+        let start_c = if r_idx == r0 { c0.min(max_c) } else { 0 };
+        let end_c = if r_idx == r1 { c1.min(max_c) } else { max_c };
+        if start_c <= end_c {
+            let line: String = row[start_c..=end_c].iter().map(|c| c.ch).collect();
+            lines.push(line.trim_end().to_string());
+        } else {
+            lines.push(String::new());
+        }
+    }
+    lines.join("\n").trim_end().to_string()
 }
 
 struct TerminalApp {
@@ -782,6 +912,8 @@ struct TerminalApp {
     font_size: f32,
     measured_cell_w: f32,
     context_menu: Option<(f32, f32)>,
+    selection: Option<((usize, usize), (usize, usize))>,
+    selecting: bool,
 }
 
 impl TerminalApp {
@@ -797,6 +929,8 @@ impl TerminalApp {
             font_size: 13.5,
             measured_cell_w: 13.5 * 0.61,
             context_menu: None,
+            selection: None,
+            selecting: false,
         }
     }
 
@@ -808,6 +942,114 @@ impl TerminalApp {
         let cell_w = self.measured_cell_w.max(6.5);
         let line_h = (self.font_size * 1.42).round().max(14.0);
         (cell_w, line_h)
+    }
+
+    fn sync_palette_theme(&mut self) {
+        self.theme.mode = if TERM_PALETTES[self.palette_idx].dark {
+            ThemeMode::Dark
+        } else {
+            ThemeMode::Light
+        };
+    }
+
+    fn new_tab(&mut self) {
+        let next_idx = self.tabs.len() + 1;
+        self.tabs.push(TermTab::spawn(next_idx));
+        self.active_tab = self.tabs.len() - 1;
+        self.selection = None;
+        self.selecting = false;
+    }
+
+    fn close_active_tab(&mut self) {
+        if self.tabs.len() > 1 {
+            self.tabs.remove(self.active_tab);
+            self.active_tab = self.active_tab.min(self.tabs.len() - 1);
+            self.selection = None;
+            self.selecting = false;
+        }
+    }
+
+    fn clear_terminal(&mut self) {
+        self.selection = None;
+        if let Some(tab) = self.current_tab_mut() {
+            tab.write_pty(b"\x1b[2J\x1b[3J\x1b[H");
+        }
+    }
+
+    fn paste_clipboard(&mut self) {
+        if let Some(clip) = rage_ui::clipboard_get() {
+            self.selection = None;
+            if let Some(tab) = self.current_tab_mut() {
+                tab.write_pty(clip.as_bytes());
+            }
+        }
+    }
+
+    fn copy_selection_or_visible(&self) {
+        let Some(tab) = self.tabs.get(self.active_tab) else {
+            return;
+        };
+        let text = if let Some((a, b)) = self.selection {
+            let (rows, _, _, _) = tab.snapshot_visible_rows();
+            extract_selected_text_from_rows(&rows, a, b)
+        } else if let Ok(guard) = tab.buffer.lock() {
+            guard
+                .grid
+                .iter()
+                .map(|r| r.iter().map(|c| c.ch).collect::<String>().trim_end().to_string())
+                .collect::<Vec<_>>()
+                .join("\n")
+                .trim()
+                .to_string()
+        } else {
+            String::new()
+        };
+        if !text.is_empty() {
+            rage_ui::clipboard_set(&text);
+        }
+    }
+
+    fn cycle_palette(&mut self) {
+        self.user_overrode_palette = true;
+        self.palette_idx = (self.palette_idx + 1) % TERM_PALETTES.len();
+        self.sync_palette_theme();
+    }
+
+    fn zoom_by(&mut self, delta: f32) {
+        self.font_size = (self.font_size + delta).clamp(10.0, 24.0);
+        self.selection = None;
+    }
+
+    fn reset_zoom(&mut self) {
+        self.font_size = 13.5;
+        self.selection = None;
+    }
+
+    fn write_pty_and_clear(&mut self, data: &[u8]) {
+        self.selection = None;
+        self.selecting = false;
+        if let Some(tab) = self.current_tab_mut() {
+            tab.write_pty(data);
+        }
+    }
+
+    fn viewport_pos_to_cell(&self, px: f32, py: f32) -> (usize, usize) {
+        let (cell_w, line_h) = self.cell_metrics();
+        let pad_x = 14.0;
+        let pad_y = self.theme.geometry.titlebar_height + 11.0;
+        let raw_c = ((px - pad_x).max(0.0) / cell_w).floor() as usize;
+        let raw_r = ((py - pad_y).max(0.0) / line_h).floor() as usize;
+        let (max_r, max_c) = self
+            .tabs
+            .get(self.active_tab)
+            .and_then(|t| {
+                t.buffer
+                    .lock()
+                    .ok()
+                    .map(|g| (g.rows.saturating_sub(1), g.cols.saturating_sub(1)))
+            })
+            .unwrap_or((DEFAULT_ROWS - 1, DEFAULT_COLS - 1));
+        (raw_r.min(max_r), raw_c.min(max_c))
     }
 }
 
@@ -829,11 +1071,7 @@ impl RageApp for TerminalApp {
         if !self.user_overrode_palette {
             self.palette_idx = if snap.dark_mode { 0 } else { 2 };
         }
-        self.theme.mode = if TERM_PALETTES[self.palette_idx].dark {
-            ThemeMode::Dark
-        } else {
-            ThemeMode::Light
-        };
+        self.sync_palette_theme();
     }
 
     fn custom_animating(&self) -> bool {
@@ -843,23 +1081,20 @@ impl RageApp for TerminalApp {
     }
 
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
-        let top = ctx.titlebar_height + 6.0;
+        let top = ctx.titlebar_height + 1.0;
         let (cell_w, line_h) = self.cell_metrics();
-        let rows = (((ctx.height - top - 58.0).max(60.0)) / line_h) as u16;
-        let cols = (((ctx.width - 44.0).max(160.0)) / cell_w) as u16;
+        let rows = (((ctx.height - top - 20.0).max(60.0)) / line_h) as u16;
+        let cols = (((ctx.width - 28.0).max(160.0)) / cell_w) as u16;
         if let Some(tab) = self.current_tab_mut() {
             tab.sync_pty_winsize(cols.max(20), rows.max(4));
         }
 
         let tab_x = ctx.titlebar_left_inset + 6.0;
         let max_tab_strip = (ctx.width - ctx.titlebar_right_inset - tab_x - 38.0).max(80.0);
-        let tab_names: Vec<String> = self.tabs.iter().map(|t| t.title.clone()).collect();
-        let tab_w = ((tab_names.len() as f32) * 86.0)
+        let tab_names: Vec<String> = self.tabs.iter().map(TermTab::display_title).collect();
+        let tab_w = ((tab_names.len() as f32) * 118.0)
             .min(max_tab_strip)
-            .max(68.0);
-        let clear_x = (ctx.width - 98.0).max(200.0);
-        let pal_x = (clear_x - 112.0).max(88.0);
-        let status_w = (pal_x - 24.0).max(40.0);
+            .max(76.0);
         let mut widgets = vec![
             Widget::SegmentedControl {
                 rect: Rect::new(tab_x, 6.0, tab_w, 28.0),
@@ -876,55 +1111,25 @@ impl RageApp for TerminalApp {
                 destructive: false,
                 loading: false,
             },
-            Widget::GlassButton {
-                rect: Rect::new(pal_x, ctx.height - 34.0, 102.0, 26.0),
-                id: "cycle_palette".into(),
-                label: TERM_PALETTES[self.palette_idx].name.into(),
-                tint: None,
-                icon: None,
-                destructive: false,
-                loading: false,
-            },
-            Widget::GlassButton {
-                rect: Rect::new(clear_x, ctx.height - 34.0, 84.0, 26.0),
-                id: "clear".into(),
-                label: "Clear".into(),
-                tint: None,
-                icon: None,
-                destructive: false,
-                loading: false,
-            },
         ];
 
-        let mode_lbl = self
-            .tabs
-            .get(self.active_tab)
-            .and_then(|t| t.buffer.lock().ok().map(|b| if b.in_alt_screen { "ALT" } else { "VT100" }))
-            .unwrap_or("VT100");
-        widgets.push(Widget::Label {
-            rect: Rect::new(16.0, ctx.height - 28.0, status_w, 18.0),
-            text: format!("{} × {}  •  {mode_lbl}  •  xterm-256color", cols.max(20), rows.max(4)),
-            size: 11.5,
-            secondary: true,
-        });
         if let Some((mx, my)) = self.context_menu {
-            let menu_w = 176.0;
-            let x = mx.clamp(8.0, (ctx.width - menu_w - 8.0).max(8.0));
-            let y = my.clamp(ctx.titlebar_height + 4.0, (ctx.height - 170.0).max(ctx.titlebar_height + 4.0));
             widgets.push(Widget::ContextMenu {
-                rect: Rect::new(x, y, menu_w, 0.0),
+                rect: Rect::new(mx, my, 196.0, 0.0),
                 id: "term_ctx".into(),
                 items: vec![
-                    ("New Tab".into(), false),
-                    ("Close Tab".into(), false),
-                    ("Clear Terminal".into(), false),
-                    ("---".into(), false),
+                    ("Copy (Ctrl+Shift+C)".into(), false),
                     ("Paste (Ctrl+Shift+V)".into(), false),
-                    ("Copy Visible".into(), false),
+                    ("---".into(), false),
+                    ("Clear Terminal".into(), false),
+                    ("New Tab (Ctrl+Shift+T)".into(), false),
+                    ("Close Tab (Ctrl+Shift+W)".into(), false),
                     ("---".into(), false),
                     ("Zoom In".into(), false),
                     ("Zoom Out".into(), false),
-                    ("Switch Palette".into(), false),
+                    ("Reset Zoom".into(), false),
+                    ("---".into(), false),
+                    (format!("Theme: {}", TERM_PALETTES[self.palette_idx].name), false),
                 ],
             });
         }
@@ -940,29 +1145,24 @@ impl RageApp for TerminalApp {
         height: f32,
     ) {
         let preset = TERM_PALETTES[self.palette_idx];
-        let top = self.theme.geometry.titlebar_height + 6.0;
-        let term_r = Rect::new(
-            10.0,
-            top,
-            (width - 20.0).max(160.0),
-            (height - top - 42.0).max(100.0),
-        );
-        canvas.fill_continuous_rect(
-            term_r.x,
-            term_r.y,
-            term_r.w,
-            term_r.h,
-            10.0,
-            Color::from_rgb_hex(preset.bg_hex),
-        );
-        canvas.stroke_continuous_rect(
-            term_r.x,
-            term_r.y,
-            term_r.w,
-            term_r.h,
-            10.0,
+        let titlebar_h = self.theme.geometry.titlebar_height;
+        let top = titlebar_h + 1.0;
+        let term_h = (height - top).max(1.0);
+        canvas.fill_rounded_rect(
+            0.0,
+            titlebar_h,
+            width,
             1.0,
+            0.0,
             Color::from_rgb_hex(preset.surface_hex),
+        );
+        canvas.fill_rounded_rect(
+            0.0,
+            top,
+            width,
+            term_h,
+            0.0,
+            Color::from_rgb_hex(preset.bg_hex),
         );
 
         let sample_w = fonts.measure_width_mono("MMMMMMMMMM", self.font_size) / 10.0;
@@ -972,44 +1172,21 @@ impl RageApp for TerminalApp {
         let Some(tab) = self.tabs.get(self.active_tab) else {
             return;
         };
-        let term_clip = canvas.push_clip(
-            term_r.x + 2.0,
-            term_r.y + 2.0,
-            (term_r.w - 4.0).max(1.0),
-            (term_r.h - 4.0).max(1.0),
-        );
+        let term_clip = canvas.push_clip(0.0, top, width, term_h);
         let (cell_w, line_h) = self.cell_metrics();
-        let (rows_snap, cursor_pos, sb_len, in_alt) = {
-            let guard = tab.buffer.lock().expect("term buffer");
-            let vis_rows = guard.rows;
-            let sb = if guard.in_alt_screen { 0 } else { tab.scroll_back.min(guard.scrollback.len()) };
-            let mut combined: Vec<Vec<TermCell>> = Vec::with_capacity(vis_rows);
-            if sb > 0 {
-                let sb_start = guard.scrollback.len().saturating_sub(sb);
-                for r in &guard.scrollback[sb_start..] {
-                    if combined.len() < vis_rows {
-                        combined.push(r.clone());
-                    }
-                }
-            }
-            for r in &guard.grid {
-                if combined.len() < vis_rows {
-                    combined.push(r.clone());
-                }
-            }
-            (
-                combined,
-                (guard.cursor_row, guard.cursor_col),
-                guard.scrollback.len(),
-                guard.in_alt_screen,
-            )
-        };
+        let (rows_snap, cursor_pos, sb_len, in_alt) = tab.snapshot_visible_rows();
 
         let def_fg = Color::from_rgb_hex(preset.fg_hex);
         let def_bg = Color::from_rgb_hex(preset.bg_hex);
-        let pad_x = term_r.x + 12.0;
-        let pad_y = term_r.y + 10.0;
+        let sel_bg = self.theme.palette().accent.with_alpha(0.32);
+        let pad_x = 14.0;
+        let pad_y = top + 10.0;
         let mut ch_buf = [0u8; 4];
+        let norm_sel = self.selection.map(|(a, b)| normalize_selection(a, b));
+        let cursor_visible = tab.scroll_back == 0 || in_alt;
+        let max_col = rows_snap.first().map(|r| r.len().saturating_sub(1)).unwrap_or(0);
+        let cur_r = cursor_pos.0.min(rows_snap.len().saturating_sub(1));
+        let cur_c = cursor_pos.1.min(max_col);
 
         for (r_idx, row) in rows_snap.iter().enumerate() {
             let cell_y = pad_y + r_idx as f32 * line_h;
@@ -1026,6 +1203,20 @@ impl RageApp for TerminalApp {
                 if let Some(bg_col) = bg {
                     canvas.fill_rounded_rect(cx, cell_y, cell_w + 0.5, line_h, 0.0, bg_col);
                 }
+                if cell_in_selection(r_idx, c_idx, norm_sel) {
+                    canvas.fill_rounded_rect(cx, cell_y, cell_w + 0.5, line_h, 0.0, sel_bg);
+                }
+                if cursor_visible && r_idx == cur_r && c_idx == cur_c {
+                    canvas.fill_rounded_rect(
+                        cx,
+                        cell_y + 1.0,
+                        cell_w.max(7.0),
+                        line_h - 2.0,
+                        2.0,
+                        self.theme.palette().accent.with_alpha(0.85),
+                    );
+                    fg = Color::from_rgb_hex(0xFFFFFF);
+                }
                 if cell.ch != ' ' {
                     let s = cell.ch.encode_utf8(&mut ch_buf);
                     canvas.draw_text_mono(fonts, s, cx, baseline_y, self.font_size, fg);
@@ -1033,29 +1224,15 @@ impl RageApp for TerminalApp {
             }
         }
 
-        if tab.scroll_back == 0 || in_alt {
-            let max_col = rows_snap.first().map(|r| r.len().saturating_sub(1)).unwrap_or(0);
-            let cur_x = pad_x + cursor_pos.1.min(max_col) as f32 * cell_w;
-            let cur_y = pad_y + cursor_pos.0.min(rows_snap.len().saturating_sub(1)) as f32 * line_h;
-            canvas.fill_rounded_rect(
-                cur_x,
-                cur_y + 1.0,
-                cell_w.max(7.0),
-                line_h - 2.0,
-                2.0,
-                self.theme.palette().accent.with_alpha(0.65),
-            );
-        }
-
         if !in_alt && sb_len > 0 {
             let total = sb_len + rows_snap.len();
             let vis = (rows_snap.len() as f32 / total as f32).clamp(0.12, 1.0);
             let ratio = 1.0 - (tab.scroll_back.min(sb_len) as f32 / sb_len as f32);
-            let sb_h = (term_r.h - 20.0).max(20.0);
+            let sb_h = (term_h - 20.0).max(20.0);
             let thumb_h = (sb_h * vis).max(24.0);
-            let thumb_y = term_r.y + 10.0 + (sb_h - thumb_h) * ratio;
+            let thumb_y = top + 10.0 + (sb_h - thumb_h) * ratio;
             canvas.fill_rounded_rect(
-                term_r.x + term_r.w - 8.0,
+                width - 8.0,
                 thumb_y,
                 4.0,
                 thumb_h,
@@ -1069,6 +1246,39 @@ impl RageApp for TerminalApp {
     fn on_viewport_press(&mut self, px: f32, py: f32, button: u32, _w: f32, _h: f32) -> bool {
         if button == 0x111 {
             self.context_menu = Some((px, py));
+            return true;
+        }
+        if button == 0x110 {
+            self.context_menu = None;
+            let cell = self.viewport_pos_to_cell(px, py);
+            self.selection = Some((cell, cell));
+            self.selecting = true;
+            return true;
+        }
+        false
+    }
+
+    fn on_viewport_motion(&mut self, px: f32, py: f32, _w: f32, _h: f32) -> bool {
+        if !self.selecting {
+            return false;
+        }
+        let cell = self.viewport_pos_to_cell(px, py);
+        if let Some((start, end)) = &mut self.selection {
+            if *end != cell {
+                *end = cell;
+                let _ = *start;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn on_viewport_release(&mut self, _px: f32, _py: f32, button: u32, _w: f32, _h: f32) -> bool {
+        if button == 0x110 && self.selecting {
+            self.selecting = false;
+            if self.selection.is_some_and(|(a, b)| a == b) {
+                self.selection = None;
+            }
             return true;
         }
         false
@@ -1093,33 +1303,31 @@ impl RageApp for TerminalApp {
     ) -> bool {
         if ctrl {
             if sym == Keysym::equal || sym == Keysym::plus {
-                self.font_size = (self.font_size + 1.0).min(24.0);
+                self.zoom_by(1.0);
                 return true;
             }
             if sym == Keysym::minus {
-                self.font_size = (self.font_size - 1.0).max(10.0);
+                self.zoom_by(-1.0);
+                return true;
+            }
+            if sym == Keysym::_0 {
+                self.reset_zoom();
+                return true;
+            }
+            if shift && (sym == Keysym::T || sym == Keysym::t) {
+                self.new_tab();
+                return true;
+            }
+            if shift && (sym == Keysym::W || sym == Keysym::w) {
+                self.close_active_tab();
                 return true;
             }
             if shift && (sym == Keysym::V || sym == Keysym::v) {
-                if let Some(clip) = rage_ui::clipboard_get() {
-                    if let Some(tab) = self.current_tab_mut() {
-                        tab.write_pty(clip.as_bytes());
-                    }
-                }
+                self.paste_clipboard();
                 return true;
             }
             if shift && (sym == Keysym::C || sym == Keysym::c) {
-                if let Some(tab) = self.tabs.get(self.active_tab) {
-                    if let Ok(guard) = tab.buffer.lock() {
-                        let text: String = guard
-                            .grid
-                            .iter()
-                            .map(|r| r.iter().map(|c| c.ch).collect::<String>().trim_end().to_string())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        rage_ui::clipboard_set(text.trim());
-                    }
-                }
+                self.copy_selection_or_visible();
                 return true;
             }
             let ctrl_special = match sym {
@@ -1132,18 +1340,14 @@ impl RageApp for TerminalApp {
                 _ => None,
             };
             if let Some(b) = ctrl_special {
-                if let Some(tab) = self.current_tab_mut() {
-                    tab.write_pty(&[b]);
-                }
+                self.write_pty_and_clear(&[b]);
                 return true;
             }
             if let Some(ch) = sym.key_char() {
                 let lower = ch.to_ascii_lowercase();
                 if lower.is_ascii_lowercase() {
                     let ctrl_byte = (lower as u8) - b'a' + 1;
-                    if let Some(tab) = self.current_tab_mut() {
-                        tab.write_pty(&[ctrl_byte]);
-                    }
+                    self.write_pty_and_clear(&[ctrl_byte]);
                     return true;
                 }
             }
@@ -1176,9 +1380,7 @@ impl RageApp for TerminalApp {
             _ => None,
         };
         if let Some(bytes) = seq {
-            if let Some(tab) = self.current_tab_mut() {
-                tab.write_pty(bytes);
-            }
+            self.write_pty_and_clear(bytes);
             return true;
         }
         false
@@ -1190,94 +1392,37 @@ impl RageApp for TerminalApp {
             ("term_ctx", ActionValue::Index(i)) => {
                 self.context_menu = None;
                 match i {
-                    0 => {
-                        let next_idx = self.tabs.len() + 1;
-                        self.tabs.push(TermTab::spawn(next_idx));
-                        self.active_tab = self.tabs.len() - 1;
-                    }
-                    1 => {
-                        if self.tabs.len() > 1 {
-                            self.tabs.remove(self.active_tab);
-                            self.active_tab = self.active_tab.min(self.tabs.len() - 1);
-                        }
-                    }
-                    2 => {
-                        if let Some(tab) = self.current_tab_mut() {
-                            tab.write_pty(b"clear\n");
-                        }
-                    }
-                    4 => {
-                        if let Some(clip) = rage_ui::clipboard_get() {
-                            if let Some(tab) = self.current_tab_mut() {
-                                tab.write_pty(clip.as_bytes());
-                            }
-                        }
-                    }
-                    5 => {
-                        if let Some(tab) = self.tabs.get(self.active_tab) {
-                            if let Ok(guard) = tab.buffer.lock() {
-                                let text: String = guard
-                                    .grid
-                                    .iter()
-                                    .map(|r| r.iter().map(|c| c.ch).collect::<String>().trim_end().to_string())
-                                    .collect::<Vec<_>>()
-                                    .join("\n");
-                                rage_ui::clipboard_set(text.trim());
-                            }
-                        }
-                    }
-                    7 => self.font_size = (self.font_size + 1.0).min(24.0),
-                    8 => self.font_size = (self.font_size - 1.0).max(10.0),
-                    9 => {
-                        self.user_overrode_palette = true;
-                        self.palette_idx = (self.palette_idx + 1) % TERM_PALETTES.len();
-                        self.theme.mode = if TERM_PALETTES[self.palette_idx].dark {
-                            ThemeMode::Dark
-                        } else {
-                            ThemeMode::Light
-                        };
-                    }
+                    0 => self.copy_selection_or_visible(),
+                    1 => self.paste_clipboard(),
+                    3 => self.clear_terminal(),
+                    4 => self.new_tab(),
+                    5 => self.close_active_tab(),
+                    7 => self.zoom_by(1.0),
+                    8 => self.zoom_by(-1.0),
+                    9 => self.reset_zoom(),
+                    11 => self.cycle_palette(),
                     _ => {}
                 }
             }
             ("tabs", ActionValue::Index(i)) if i < self.tabs.len() => {
                 self.active_tab = i;
+                self.selection = None;
+                self.selecting = false;
             }
-            ("new_tab", ActionValue::Trigger) => {
-                let next_idx = self.tabs.len() + 1;
-                self.tabs.push(TermTab::spawn(next_idx));
-                self.active_tab = self.tabs.len() - 1;
-            }
-            ("cycle_palette", ActionValue::Trigger) => {
-                self.user_overrode_palette = true;
-                self.palette_idx = (self.palette_idx + 1) % TERM_PALETTES.len();
-                self.theme.mode = if TERM_PALETTES[self.palette_idx].dark {
-                    ThemeMode::Dark
-                } else {
-                    ThemeMode::Light
-                };
-            }
-            ("clear", ActionValue::Trigger) => {
-                if let Some(tab) = self.current_tab_mut() {
-                    tab.write_pty(b"clear\n");
-                }
-            }
+            ("new_tab", ActionValue::Trigger) => self.new_tab(),
             _ => {}
         }
     }
 
     fn on_text_input(&mut self, _input_id: &str, key: KeyInput) {
-        let Some(tab) = self.current_tab_mut() else {
-            return;
-        };
         match key {
             KeyInput::Char(c) => {
                 let mut buf = [0u8; 4];
                 let s = c.encode_utf8(&mut buf);
-                tab.write_pty(s.as_bytes());
+                self.write_pty_and_clear(s.as_bytes());
             }
-            KeyInput::Backspace => tab.write_pty(b"\x7f"),
-            KeyInput::Enter => tab.write_pty(b"\r"),
+            KeyInput::Backspace => self.write_pty_and_clear(b"\x7f"),
+            KeyInput::Enter => self.write_pty_and_clear(b"\r"),
         }
     }
 }
@@ -1308,5 +1453,16 @@ mod tests {
         buf.push_bytes(b"\x1b[?1049l");
         assert!(!buf.in_alt_screen);
         assert_eq!(buf.grid[0][0].ch, 'm');
+    }
+
+    #[test]
+    fn parses_osc_titles_and_extracts_selected_text() {
+        let mut buf = TermBuffer::new(24, 4);
+        buf.push_bytes(b"\x1b]0;~/RageOS\x07cargo test\r\nall good");
+        assert_eq!(buf.window_title.as_deref(), Some("~/RageOS"));
+        assert_eq!(
+            extract_selected_text_from_rows(&buf.grid, (0, 6), (1, 2)),
+            "test\nall"
+        );
     }
 }

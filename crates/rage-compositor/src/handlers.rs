@@ -25,7 +25,7 @@ use smithay::{
         protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
         Client, Resource,
     },
-    utils::{Logical, Point, Serial},
+    utils::{Logical, Point, Rectangle, Serial},
     wayland::{
         buffer::BufferHandler,
         compositor::{with_states, CompositorClientState, CompositorHandler, CompositorState},
@@ -243,8 +243,29 @@ impl XdgShellHandler for RageState {
         }
     }
 
-    fn new_popup(&mut self, surface: PopupSurface, _positioner: PositionerState) {
-        if let Err(err) = self.popups.track_popup(PopupKind::Xdg(surface.clone())) {
+    fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
+        let popup_kind = PopupKind::Xdg(surface.clone());
+        let win_loc = find_popup_root_surface(&popup_kind)
+            .ok()
+            .and_then(|root| {
+                self.space
+                    .elements()
+                    .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &root))
+                    .and_then(|w| self.space.element_location(w))
+            })
+            .unwrap_or_default();
+        let top_h = self.shell.layout.topbar.size.h;
+        let out_w = self.shell.output_size.w.max(320);
+        let out_h = self.shell.output_size.h.max(top_h + 124);
+        let target = Rectangle::new(
+            (-win_loc.x, top_h - win_loc.y).into(),
+            (out_w, (out_h - top_h - 4).max(120)).into(),
+        );
+        surface.with_pending_state(|state| {
+            state.geometry = positioner.get_unconstrained_geometry(target);
+            state.positioner = positioner;
+        });
+        if let Err(err) = self.popups.track_popup(popup_kind) {
             tracing::warn!(?err, "Failed to track XDG popup");
         }
         if let Err(err) = surface.send_configure() {
@@ -1172,6 +1193,18 @@ impl RageState {
         click.consumed
     }
 
+    fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<i32, Logical>)> {
+        for w in self.space.elements().rev() {
+            let Some(loc) = self.space.element_location(w) else {
+                continue;
+            };
+            if let Some((surf, s_loc)) = w.surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL) {
+                return Some((surf, s_loc + loc));
+            }
+        }
+        None
+    }
+
     /// Routes pointer motion uniformly across backends while isolating overlays, panels, and LockScreen.
     pub fn dispatch_pointer_motion(
         &mut self,
@@ -1219,10 +1252,7 @@ impl RageState {
             pointer.frame(self);
             return;
         }
-        let under = self.space.element_under(pos).and_then(|(w, loc)| {
-            w.surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL)
-                .map(|(s, s_loc)| (s, s_loc + loc))
-        });
+        let under = self.surface_under(pos);
         pointer.motion(
             self,
             under.map(|(s, l)| (s, l.to_f64())),
@@ -1271,7 +1301,7 @@ impl RageState {
             if is_right
                 && self.shell.overlay == crate::shell::ActiveOverlay::None
                 && !panels_hidden
-                && self.space.element_under(self.pointer_location).is_none()
+                && self.surface_under(self.pointer_location).is_none()
             {
                 self.shell.open_desktop_context_menu(
                     self.pointer_location.x as f32,
