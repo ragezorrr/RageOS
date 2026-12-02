@@ -276,6 +276,25 @@ fn spawn_theme_listener() -> mpsc::Receiver<ThemeSnapshot> {
 
 static FALLBACK_CLIPBOARD: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
 
+fn spawn_wl_copy(args: &'static [&'static str], payload: Vec<u8>) {
+    std::thread::spawn(move || {
+        use std::io::Write;
+        use std::process::{Command, Stdio};
+        if let Ok(mut child) = Command::new("wl-copy")
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                let _ = stdin.write_all(&payload);
+            }
+            let _ = child.wait();
+        }
+    });
+}
+
 /// Copies UTF-8 text to the Wayland clipboard (`wl-copy`), keeping an in-process fallback.
 pub fn clipboard_set(text: &str) {
     if let Ok(mut guard) = FALLBACK_CLIPBOARD
@@ -284,22 +303,21 @@ pub fn clipboard_set(text: &str) {
     {
         *guard = text.to_string();
     }
-    let payload = text.to_string();
-    std::thread::spawn(move || {
-        use std::io::Write;
-        use std::process::{Command, Stdio};
-        if let Ok(mut child) = Command::new("wl-copy")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(mut stdin) = child.stdin.take() {
-                let _ = stdin.write_all(payload.as_bytes());
-            }
-            let _ = child.wait();
-        }
-    });
+    spawn_wl_copy(&[], text.as_bytes().to_vec());
+}
+
+/// Copies raw PNG bytes to the Wayland clipboard (`wl-copy --type image/png`).
+pub fn clipboard_set_png_bytes(png_bytes: Vec<u8>) {
+    if !png_bytes.is_empty() {
+        spawn_wl_copy(&["--type", "image/png"], png_bytes);
+    }
+}
+
+/// Reads a PNG file and copies it to the Wayland clipboard (`image/png`).
+pub fn clipboard_set_png_file(path: &std::path::Path) {
+    if let Ok(bytes) = std::fs::read(path) {
+        clipboard_set_png_bytes(bytes);
+    }
 }
 
 /// Reads UTF-8 text from the Wayland clipboard (`wl-paste --no-newline`) with a non-hanging timeout,

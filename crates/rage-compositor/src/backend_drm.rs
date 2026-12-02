@@ -16,10 +16,7 @@ use input::Libinput;
 use rustix::fs::OFlags;
 use smithay::{
     backend::{
-        allocator::{
-            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
-            Fourcc,
-        },
+        allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
         drm::{
             compositor::DrmCompositor, exporter::gbm::GbmFramebufferExporter, DrmDevice,
             DrmDeviceFd, DrmEvent, DrmNode, NodeType,
@@ -32,9 +29,8 @@ use smithay::{
         },
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            gles::{GlesRenderer, GlesTexture},
-            utils::draw_render_elements,
-            Bind, ExportMem, Frame, ImportDma, Offscreen, Renderer,
+            gles::GlesRenderer,
+            ImportDma,
         },
         session::{libseat::LibSeatSession, Event as SessionEvent, Session},
         udev::{primary_gpu, UdevBackend, UdevEvent},
@@ -47,7 +43,7 @@ use smithay::{
         wayland_server::{Display, ListeningSocket},
     },
     render_elements,
-    utils::{Buffer as BufferCoord, DeviceFd, Rectangle, Size, Transform, SERIAL_COUNTER},
+    utils::{DeviceFd, Size, Transform, SERIAL_COUNTER},
     wayland::dmabuf::DmabufFeedbackBuilder,
 };
 use tracing::{info, warn};
@@ -665,65 +661,46 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
 
             if is_primary_target {
                 if let Some(pending) = pending_shot.take() {
-                    if pending.req.include_pointer {
-                        if let Some(cur) = cursor_elem.take() {
-                            elems.insert(cursor_insert_idx, cur);
-                        }
-                    }
                     let phys = surf.output.current_mode().map(|m| m.size).unwrap_or(out_sz);
-                    let buf_sz: Size<i32, BufferCoord> = Size::from((phys.w.max(1), phys.h.max(1)));
-                    let full_dmg = [Rectangle::from_size(phys)];
-                    let region = Rectangle::from_size(buf_sz);
-                    let phys_crop = pending.req.crop.map(|r| {
-                        let max_w = phys.w.max(1) as u32;
-                        let max_h = phys.h.max(1) as u32;
-                        let x = ((r.x as f64 * out_scale).round().max(0.0) as u32)
-                            .min(max_w.saturating_sub(1));
-                        let y = ((r.y as f64 * out_scale).round().max(0.0) as u32)
-                            .min(max_h.saturating_sub(1));
-                        let w = ((r.w as f64 * out_scale).round().max(1.0) as u32).min(max_w - x);
-                        let h = ((r.h as f64 * out_scale).round().max(1.0) as u32).min(max_h - y);
-                        (x, y, w, h)
-                    });
-                    let saved = Offscreen::<GlesTexture>::create_buffer(
-                        &mut gpu.renderer,
-                        Fourcc::Abgr8888,
-                        buf_sz,
-                    )
-                    .and_then(|mut shot_tex| {
-                        let mut target = gpu.renderer.bind(&mut shot_tex)?;
-                        {
-                            let mut frame =
-                                gpu.renderer.render(&mut target, phys, Transform::Normal)?;
-                            let _ = frame.clear(clear.into(), &full_dmg);
-                            let _ = draw_render_elements(&mut frame, out_scale, &elems, &full_dmg);
-                            let _ = frame.finish()?;
-                        }
-                        let mapping = gpu.renderer.copy_framebuffer(
-                            &target,
-                            region,
-                            Fourcc::Abgr8888,
-                        )?;
-                        let bytes = gpu.renderer.map_texture(&mapping)?;
-                        match rage_ui::save_rgba_png_cropped(
-                            Path::new(&pending.req.path),
-                            phys.w.max(1) as u32,
-                            phys.h.max(1) as u32,
-                            bytes,
-                            false,
-                            phys_crop,
-                        ) {
-                            Ok(()) => Ok(true),
-                            Err(err) => {
-                                warn!(path = %pending.req.path, %err, "Failed to save screenshot PNG");
-                                Ok(false)
+                    let saved = if let Some(wkey) = pending.req.target_window_key {
+                        rt.state
+                            .capture_isolated_window_screenshot(
+                                &mut gpu.renderer,
+                                &surf.output,
+                                phys,
+                                out_scale,
+                                wkey,
+                                &pending,
+                            )
+                            .unwrap_or_else(|| {
+                                crate::state::save_offscreen_elements(
+                                    &mut gpu.renderer,
+                                    phys,
+                                    out_scale,
+                                    clear,
+                                    &elems,
+                                    &pending.req.path,
+                                    pending.req.crop,
+                                    false,
+                                )
+                            })
+                    } else {
+                        if pending.req.include_pointer {
+                            if let Some(cur) = cursor_elem.take() {
+                                elems.insert(cursor_insert_idx, cur);
                             }
                         }
-                    })
-                    .unwrap_or_else(|err| {
-                        warn!(?err, "Offscreen DRM screenshot render failed");
-                        false
-                    });
+                        crate::state::save_offscreen_elements(
+                            &mut gpu.renderer,
+                            phys,
+                            out_scale,
+                            clear,
+                            &elems,
+                            &pending.req.path,
+                            pending.req.crop,
+                            false,
+                        )
+                    };
                     rt.state.finish_screenshot(pending, saved);
                 }
             }

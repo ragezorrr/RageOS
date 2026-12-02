@@ -1142,7 +1142,9 @@ impl RageState {
             focused_existing = self.focus_app_by_id(&app_id, serial);
         }
         if !focused_existing {
-            if let Some(exec) = click.launch_exec {
+            if let Some((cmd, args)) = click.launch_args {
+                crate::shell::spawn_app_with_args(&cmd, &args, socket_name);
+            } else if let Some(exec) = click.launch_exec {
                 crate::shell::spawn_app_command(&exec, socket_name);
             }
         }
@@ -1217,6 +1219,7 @@ impl RageState {
         if self.shell.overlay == crate::shell::ActiveOverlay::ScreenshotSelect {
             let hovered = self.space.element_under(pos).and_then(|(w, _)| {
                 let geo = self.space.element_geometry(w)?;
+                let wkey = crate::shell::shadow_window_key(w);
                 let (title, app_id) = window_title_and_app_id(w);
                 Some((
                     rage_ui::Rect::new(
@@ -1226,11 +1229,14 @@ impl RageState {
                         geo.size.h as f32,
                     ),
                     title.or(app_id),
+                    wkey,
                 ))
             });
             match hovered {
-                Some((rect, title)) => self.shell.update_screenshot_hovered_window(Some(rect), title),
-                None => self.shell.update_screenshot_hovered_window(None, None),
+                Some((rect, title, wkey)) => self
+                    .shell
+                    .update_screenshot_hovered_window(Some(rect), title, wkey),
+                None => self.shell.update_screenshot_hovered_window(None, None, None),
             }
         }
         let panels_hidden = self.has_fullscreen_window();

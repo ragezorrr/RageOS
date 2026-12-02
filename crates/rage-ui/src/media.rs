@@ -461,6 +461,25 @@ pub fn save_rgba_png_cropped(
     img.save(path).map_err(|e| e.to_string())
 }
 
+/// Encodes straight RGBA8888 pixel data into an in-memory PNG byte stream.
+pub fn encode_rgba_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if width == 0 || height == 0 || rgba.len() < expected {
+        return Err("invalid RGBA buffer dimensions".into());
+    }
+    let mut out = Vec::new();
+    let enc = image::codecs::png::PngEncoder::new(&mut out);
+    enc.write_image(&rgba[..expected], width, height, image::ExtendedColorType::Rgba8)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Reads `(width, height)` image dimensions without decoding full pixel buffers.
+pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    image::image_dimensions(path).ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,5 +520,14 @@ mod tests {
         assert_eq!(decoded.get_pixel(0, 0).0, [40, 100, 200, 255]);
         // Bottom-right of crop corresponds to source (2, 3)
         assert_eq!(decoded.get_pixel(1, 1).0, [80, 150, 200, 255]);
+    }
+
+    #[test]
+    fn encodes_rgba_to_in_memory_png_bytes() {
+        let rgba = [255u8, 0, 128, 255, 10, 20, 30, 255, 0, 0, 0, 0, 40, 50, 60, 255];
+        let encoded = encode_rgba_png(2, 2, &rgba).expect("encode png");
+        let decoded = image::load_from_memory(&encoded).expect("decode png").to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 128, 255]);
     }
 }

@@ -9,9 +9,7 @@ use smithay::{
         renderer::{
             damage::OutputDamageTracker,
             element::surface::WaylandSurfaceRenderElement,
-            gles::{GlesRenderer, GlesTexture},
-            utils::draw_render_elements,
-            Bind, ExportMem, Frame, Offscreen, Renderer,
+            gles::GlesRenderer,
         },
         winit::{self, WinitEvent},
     },
@@ -20,7 +18,7 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::wayland_server::{Display, ListeningSocket},
     render_elements,
-    utils::{Buffer as BufferCoord, Rectangle, Size, Transform, SERIAL_COUNTER},
+    utils::{Size, Transform, SERIAL_COUNTER},
     wayland::dmabuf::DmabufFeedbackBuilder,
 };
 use tracing::info;
@@ -306,105 +304,15 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
             let clear_color = state.theme.palette().desktop_fallback_bg.to_array();
             if let Some(pending) = state.take_screenshot_request() {
-                // Render screenshot via offscreen GlesTexture so wl_egl_window never loses its surface mid-frame.
-                let renderer = backend.renderer();
-                let shell_elems = if hide_shell {
-                    Vec::new()
-                } else {
-                    state.shell.render_elements(renderer, &state.theme)
-                };
-                let win_elems = if let Some(w) = cached_wins.as_ref() {
-                    let _ = w;
-                    space_render_elements(renderer, [&state.space], &output, 1.0_f32)?
-                } else {
-                    space_render_elements(renderer, [&state.space], &output, 1.0_f32)?
-                };
-                let win_shadows = if hide_shell {
-                    Vec::new()
-                } else {
-                    state.shell.window_shadow_elements(&state.space, &state.theme)
-                };
-                let mut elems: Vec<DesktopElements> =
-                    Vec::with_capacity(shell_elems.len() + win_elems.len() + win_shadows.len() + 3);
-                if let Some(nc) = state.shell.night_color_element() {
-                    elems.push(DesktopElements::Shell(nc));
-                }
-                if pending.req.include_pointer {
-                    if let Some(cur) = state.shell.cursor_element(
-                        renderer,
-                        state.pointer_location,
-                        &state.theme,
-                        &state.cursor_status,
-                        hide_shell,
-                        out_scale,
-                    ) {
-                        elems.push(DesktopElements::Shell(cur));
-                    }
-                }
-                elems.extend(shell_elems.into_iter().map(DesktopElements::Shell));
-                elems.extend(win_elems.into_iter().map(DesktopElements::Space));
-                elems.extend(
-                    win_shadows
-                        .into_iter()
-                        .map(|s| DesktopElements::Shell(ShellRenderElement::Glass(s))),
+                let saved = state.capture_scene_screenshot(
+                    backend.renderer(),
+                    &output,
+                    out_phys,
+                    out_scale,
+                    clear_color,
+                    hide_shell,
+                    &pending,
                 );
-                if let Some(wp) = state.shell.wallpaper_element(renderer) {
-                    elems.push(DesktopElements::Shell(wp));
-                }
-
-                let buf_sz: Size<i32, BufferCoord> =
-                    Size::from((out_phys.w.max(1), out_phys.h.max(1)));
-                let full_dmg = [Rectangle::from_size(out_phys)];
-                let region = Rectangle::from_size(buf_sz);
-                let phys_crop = pending.req.crop.map(|r| {
-                    let max_w = out_phys.w.max(1) as u32;
-                    let max_h = out_phys.h.max(1) as u32;
-                    let x = ((r.x as f64 * out_scale).round().max(0.0) as u32)
-                        .min(max_w.saturating_sub(1));
-                    let y = ((r.y as f64 * out_scale).round().max(0.0) as u32)
-                        .min(max_h.saturating_sub(1));
-                    let w = ((r.w as f64 * out_scale).round().max(1.0) as u32).min(max_w - x);
-                    let h = ((r.h as f64 * out_scale).round().max(1.0) as u32).min(max_h - y);
-                    (x, y, w, h)
-                });
-                let saved = Offscreen::<GlesTexture>::create_buffer(
-                    renderer,
-                    smithay::backend::allocator::Fourcc::Abgr8888,
-                    buf_sz,
-                )
-                .and_then(|mut shot_tex| {
-                    let mut target = renderer.bind(&mut shot_tex)?;
-                    {
-                        let mut frame = renderer.render(&mut target, out_phys, Transform::Normal)?;
-                        let _ = frame.clear(clear_color.into(), &full_dmg);
-                        let _ = draw_render_elements(&mut frame, out_scale, &elems, &full_dmg);
-                        let _ = frame.finish()?;
-                    }
-                    let mapping = renderer.copy_framebuffer(
-                        &target,
-                        region,
-                        smithay::backend::allocator::Fourcc::Abgr8888,
-                    )?;
-                    let bytes = renderer.map_texture(&mapping)?;
-                    match rage_ui::save_rgba_png_cropped(
-                        std::path::Path::new(&pending.req.path),
-                        out_phys.w.max(1) as u32,
-                        out_phys.h.max(1) as u32,
-                        bytes,
-                        false,
-                        phys_crop,
-                    ) {
-                        Ok(()) => Ok(true),
-                        Err(err) => {
-                            tracing::warn!(path = %pending.req.path, %err, "Failed to save screenshot PNG");
-                            Ok(false)
-                        }
-                    }
-                })
-                .unwrap_or_else(|err| {
-                    tracing::warn!(?err, "Offscreen winit screenshot render failed");
-                    false
-                });
                 state.finish_screenshot(pending, saved);
             }
 

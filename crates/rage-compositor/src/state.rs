@@ -150,6 +150,9 @@ pub struct ScreenshotRequest {
     pub path: String,
     pub crop: Option<rage_ui::Rect>,
     pub include_pointer: bool,
+    pub target_window_key: Option<u64>,
+    pub save_target: crate::shell::ScreenshotSaveTarget,
+    pub suppress_preview_card: bool,
 }
 
 /// Queued compositor screenshot job with optional synchronous D-Bus reply channel.
@@ -468,6 +471,9 @@ impl RageState {
                                 path,
                                 crop: None,
                                 include_pointer: true,
+                                target_window_key: None,
+                                save_target: crate::shell::ScreenshotSaveTarget::FileOnly,
+                                suppress_preview_card: true,
                             },
                             reply_tx: Some(reply_tx),
                         });
@@ -849,19 +855,32 @@ impl RageState {
         self.set_screenshot_status("pending", resolved_path.clone());
         self.hide_windows_for_screenshot(exclude_app_id);
 
+        let from_app = !exclude_app_id.is_empty();
+        let save_target = if from_app {
+            crate::shell::ScreenshotSaveTarget::FileOnly
+        } else {
+            crate::shell::ScreenshotSaveTarget::FileAndClipboard
+        };
+
         match mode {
             "region" => {
-                self.shell.begin_screenshot_select(
+                self.shell.begin_screenshot_select_configured(
                     crate::shell::ScreenshotSelectMode::Region,
                     resolved_path,
                     include_pointer,
+                    0,
+                    save_target,
+                    from_app,
                 );
             }
             "window" => {
-                self.shell.begin_screenshot_select(
+                self.shell.begin_screenshot_select_configured(
                     crate::shell::ScreenshotSelectMode::Window,
                     resolved_path,
                     include_pointer,
+                    0,
+                    save_target,
+                    from_app,
                 );
             }
             _ => {
@@ -870,6 +889,9 @@ impl RageState {
                         path: resolved_path,
                         crop: None,
                         include_pointer,
+                        target_window_key: None,
+                        save_target,
+                        suppress_preview_card: from_app,
                     },
                     reply_tx: None,
                 });
@@ -886,6 +908,9 @@ impl RageState {
                     path: done.path,
                     crop: done.crop,
                     include_pointer: done.include_pointer,
+                    target_window_key: done.target_window_key,
+                    save_target: done.save_target,
+                    suppress_preview_card: done.suppress_preview_card,
                 },
                 reply_tx: None,
             });
@@ -897,7 +922,7 @@ impl RageState {
         }
     }
 
-    /// Completes a framebuffer screenshot job, updating D-Bus status, restoring hidden windows, and showing OSD.
+    /// Completes a framebuffer screenshot job, updating D-Bus status, clipboard, preview card, and windows.
     pub fn finish_screenshot(&mut self, pending: PendingScreenshot, saved: bool) {
         self.set_screenshot_status(
             if saved { "saved" } else { "failed" },
@@ -909,8 +934,33 @@ impl RageState {
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         self.restore_windows_after_screenshot(serial);
         if saved {
-            self.shell
-                .show_osd(rage_ui::IconKind::Screenshot, "Screenshot Saved", None);
+            let path = std::path::PathBuf::from(&pending.req.path);
+            match pending.req.save_target {
+                crate::shell::ScreenshotSaveTarget::ClipboardOnly => {
+                    if let Ok(bytes) = std::fs::read(&path) {
+                        rage_ui::clipboard_set_png_bytes(bytes);
+                    }
+                    let _ = std::fs::remove_file(&path);
+                    if !pending.req.suppress_preview_card {
+                        self.shell.show_osd(
+                            rage_ui::IconKind::Screenshot,
+                            "Copied to Clipboard",
+                            None,
+                        );
+                    }
+                }
+                crate::shell::ScreenshotSaveTarget::FileAndClipboard => {
+                    rage_ui::clipboard_set_png_file(&path);
+                    if !pending.req.suppress_preview_card {
+                        self.shell.show_screenshot_preview(path, true);
+                    }
+                }
+                crate::shell::ScreenshotSaveTarget::FileOnly => {
+                    if !pending.req.suppress_preview_card {
+                        self.shell.show_screenshot_preview(path, false);
+                    }
+                }
+            }
         }
     }
 
@@ -1763,6 +1813,253 @@ fn spawn_polkit_sync() -> mpsc::Receiver<PolkitEvent> {
         });
     });
     rx
+}
+
+smithay::render_elements! {
+    pub ScreenshotElements<=smithay::backend::renderer::gles::GlesRenderer>;
+    Shell=crate::shell::ShellRenderElement,
+    Space=smithay::desktop::space::SpaceRenderElements<
+        smithay::backend::renderer::gles::GlesRenderer,
+        smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+            smithay::backend::renderer::gles::GlesRenderer,
+        >,
+    >,
+    Win=smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+        smithay::backend::renderer::gles::GlesRenderer,
+    >,
+}
+
+/// Renders an offscreen framebuffer from `elems` and writes a cropped (or full) PNG to `path`.
+#[allow(clippy::too_many_arguments)]
+pub fn save_offscreen_elements<E>(
+    renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+    out_phys: smithay::utils::Size<i32, smithay::utils::Physical>,
+    out_scale: f64,
+    clear_color: [f32; 4],
+    elems: &[E],
+    path: &str,
+    logical_crop: Option<rage_ui::Rect>,
+    transparent_bg: bool,
+) -> bool
+where
+    E: smithay::backend::renderer::element::RenderElement<
+        smithay::backend::renderer::gles::GlesRenderer,
+    >,
+{
+    use smithay::backend::allocator::Fourcc;
+    use smithay::backend::renderer::{
+        gles::GlesTexture, utils::draw_render_elements, Bind, ExportMem, Frame, Offscreen, Renderer,
+    };
+    use smithay::utils::{Buffer as BufferCoord, Rectangle, Size, Transform};
+
+    let buf_sz: Size<i32, BufferCoord> = Size::from((out_phys.w.max(1), out_phys.h.max(1)));
+    let full_dmg = [Rectangle::from_size(out_phys)];
+    let region = Rectangle::from_size(buf_sz);
+    let phys_crop = logical_crop.map(|r| {
+        let max_w = out_phys.w.max(1) as u32;
+        let max_h = out_phys.h.max(1) as u32;
+        let x = ((r.x as f64 * out_scale).round().max(0.0) as u32).min(max_w.saturating_sub(1));
+        let y = ((r.y as f64 * out_scale).round().max(0.0) as u32).min(max_h.saturating_sub(1));
+        let w = ((r.w as f64 * out_scale).round().max(1.0) as u32).min(max_w - x);
+        let h = ((r.h as f64 * out_scale).round().max(1.0) as u32).min(max_h - y);
+        (x, y, w, h)
+    });
+    Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, buf_sz)
+        .and_then(|mut shot_tex| {
+            let mut target = renderer.bind(&mut shot_tex)?;
+            {
+                let mut frame = renderer.render(&mut target, out_phys, Transform::Normal)?;
+                let _ = frame.clear(clear_color.into(), &full_dmg);
+                let _ = draw_render_elements(&mut frame, out_scale, elems, &full_dmg);
+                let _ = frame.finish()?;
+            }
+            let mapping = renderer.copy_framebuffer(&target, region, Fourcc::Abgr8888)?;
+            let bytes = renderer.map_texture(&mapping)?;
+            let unpremul_buf;
+            let src_bytes = if transparent_bg {
+                let mut tmp = bytes.to_vec();
+                for px in tmp.chunks_exact_mut(4) {
+                    let a = px[3];
+                    if a > 0 && a < 255 {
+                        let af = a as u16;
+                        px[0] = ((px[0] as u16 * 255) / af).min(255) as u8;
+                        px[1] = ((px[1] as u16 * 255) / af).min(255) as u8;
+                        px[2] = ((px[2] as u16 * 255) / af).min(255) as u8;
+                    }
+                }
+                unpremul_buf = tmp;
+                unpremul_buf.as_slice()
+            } else {
+                bytes
+            };
+            match rage_ui::save_rgba_png_cropped(
+                std::path::Path::new(path),
+                out_phys.w.max(1) as u32,
+                out_phys.h.max(1) as u32,
+                src_bytes,
+                false,
+                phys_crop,
+            ) {
+                Ok(()) => Ok(true),
+                Err(err) => {
+                    tracing::warn!(%path, %err, "Failed to save screenshot PNG");
+                    Ok(false)
+                }
+            }
+        })
+        .unwrap_or_else(|err| {
+            tracing::warn!(?err, "Offscreen screenshot render failed");
+            false
+        })
+}
+
+impl RageState {
+    /// Captures a single isolated window with rounded shadow over a transparent background.
+    pub fn capture_isolated_window_screenshot(
+        &mut self,
+        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+        output: &smithay::output::Output,
+        out_phys: smithay::utils::Size<i32, smithay::utils::Physical>,
+        out_scale: f64,
+        target_key: u64,
+        pending: &PendingScreenshot,
+    ) -> Option<bool> {
+        use smithay::backend::renderer::element::{
+            surface::WaylandSurfaceRenderElement, AsRenderElements,
+        };
+        use smithay::utils::Scale;
+
+        let out_geo = self.space.output_geometry(output)?;
+        let win = self
+            .space
+            .elements()
+            .find(|w| crate::shell::shadow_window_key(w) == Some(target_key))?
+            .clone();
+        let win_geo = self.space.element_geometry(&win)?;
+        let win_loc = self.space.element_location(&win)?;
+        let rel_render_loc = win_loc - win.geometry().loc - out_geo.loc;
+        let rel_win_geo = smithay::utils::Rectangle::new(win_geo.loc - out_geo.loc, win_geo.size);
+
+        let win_elems = AsRenderElements::<smithay::backend::renderer::gles::GlesRenderer>::render_elements::<
+            WaylandSurfaceRenderElement<smithay::backend::renderer::gles::GlesRenderer>,
+        >(
+            &win,
+            renderer,
+            rel_render_loc.to_physical_precise_round(out_scale),
+            Scale::from(out_scale),
+            1.0,
+        );
+        let shadow = self.shell.single_window_shadow_element(rel_win_geo, &self.theme);
+        let crop = shadow.as_ref().map(|(_, c)| *c).or(pending.req.crop);
+
+        let mut elems: Vec<ScreenshotElements> = Vec::with_capacity(win_elems.len() + 2);
+        if pending.req.include_pointer {
+            let rel_cursor = Point::from((
+                self.pointer_location.x - out_geo.loc.x as f64,
+                self.pointer_location.y - out_geo.loc.y as f64,
+            ));
+            if let Some(cur) = self.shell.cursor_element(
+                renderer,
+                rel_cursor,
+                &self.theme,
+                &self.cursor_status,
+                false,
+                out_scale,
+            ) {
+                elems.push(ScreenshotElements::Shell(cur));
+            }
+        }
+        elems.extend(win_elems.into_iter().map(ScreenshotElements::Win));
+        if let Some((sh, _)) = shadow {
+            elems.push(ScreenshotElements::Shell(crate::shell::ShellRenderElement::Glass(sh)));
+        }
+
+        Some(save_offscreen_elements(
+            renderer,
+            out_phys,
+            out_scale,
+            [0.0, 0.0, 0.0, 0.0],
+            &elems,
+            &pending.req.path,
+            crop,
+            true,
+        ))
+    }
+
+    /// Captures a pending screenshot (isolated single window when `target_window_key` is set, else full scene).
+    #[allow(clippy::too_many_arguments)]
+    pub fn capture_scene_screenshot(
+        &mut self,
+        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+        output: &smithay::output::Output,
+        out_phys: smithay::utils::Size<i32, smithay::utils::Physical>,
+        out_scale: f64,
+        clear_color: [f32; 4],
+        hide_shell: bool,
+        pending: &PendingScreenshot,
+    ) -> bool {
+        if let Some(wkey) = pending.req.target_window_key {
+            if let Some(ok) =
+                self.capture_isolated_window_screenshot(renderer, output, out_phys, out_scale, wkey, pending)
+            {
+                return ok;
+            }
+        }
+        let shell_elems = if hide_shell {
+            Vec::new()
+        } else {
+            self.shell.render_elements(renderer, &self.theme)
+        };
+        let win_elems = smithay::desktop::space::space_render_elements(renderer, [&self.space], output, 1.0_f32)
+            .unwrap_or_default();
+        let win_shadows = if hide_shell {
+            Vec::new()
+        } else {
+            self.shell.window_shadow_elements(&self.space, &self.theme)
+        };
+        let mut elems: Vec<ScreenshotElements> =
+            Vec::with_capacity(shell_elems.len() + win_elems.len() + win_shadows.len() + 3);
+        if let Some(nc) = self.shell.night_color_element() {
+            elems.push(ScreenshotElements::Shell(nc));
+        }
+        if pending.req.include_pointer {
+            let out_loc = self.space.output_geometry(output).map(|g| g.loc).unwrap_or_default();
+            let rel_cursor = Point::from((
+                self.pointer_location.x - out_loc.x as f64,
+                self.pointer_location.y - out_loc.y as f64,
+            ));
+            if let Some(cur) = self.shell.cursor_element(
+                renderer,
+                rel_cursor,
+                &self.theme,
+                &self.cursor_status,
+                hide_shell,
+                out_scale,
+            ) {
+                elems.push(ScreenshotElements::Shell(cur));
+            }
+        }
+        elems.extend(shell_elems.into_iter().map(ScreenshotElements::Shell));
+        elems.extend(win_elems.into_iter().map(ScreenshotElements::Space));
+        elems.extend(
+            win_shadows
+                .into_iter()
+                .map(|s| ScreenshotElements::Shell(crate::shell::ShellRenderElement::Glass(s))),
+        );
+        if let Some(wp) = self.shell.wallpaper_element(renderer) {
+            elems.push(ScreenshotElements::Shell(wp));
+        }
+        save_offscreen_elements(
+            renderer,
+            out_phys,
+            out_scale,
+            clear_color,
+            &elems,
+            &pending.req.path,
+            pending.req.crop,
+            false,
+        )
+    }
 }
 
 #[cfg(test)]

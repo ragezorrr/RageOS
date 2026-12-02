@@ -1298,6 +1298,136 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draws an anti-aliased arrow from `(x0, y0)` to `(x1, y1)` with a sharp triangular head.
+    pub fn draw_arrow(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: Color,
+    ) {
+        let dx = x1 - x0;
+        let dy = y1 - y0;
+        let len = (dx * dx + dy * dy).sqrt();
+        if len < 1.0 || color.a <= 0.001 {
+            return;
+        }
+        let ux = dx / len;
+        let uy = dy / len;
+        let nx = -uy;
+        let ny = ux;
+        let head_len = (thickness * 3.8).clamp(9.0, len * 0.45);
+        let head_half_w = head_len * 0.56;
+        let shaft_end_x = x1 - ux * (head_len * 0.65);
+        let shaft_end_y = y1 - uy * (head_len * 0.65);
+        self.draw_line(x0, y0, shaft_end_x, shaft_end_y, thickness, color);
+
+        let tip = (x1, y1);
+        let base_c = (x1 - ux * head_len, y1 - uy * head_len);
+        let p_l = (base_c.0 + nx * head_half_w, base_c.1 + ny * head_half_w);
+        let p_r = (base_c.0 - nx * head_half_w, base_c.1 - ny * head_half_w);
+        let min_x = (tip.0.min(p_l.0).min(p_r.0).floor() as i32 - 1).max(self.clip.0);
+        let min_y = (tip.1.min(p_l.1).min(p_r.1).floor() as i32 - 1).max(self.clip.1);
+        let max_x = (tip.0.max(p_l.0).max(p_r.0).ceil() as i32 + 1).min(self.clip.2 - 1);
+        let max_y = (tip.1.max(p_l.1).max(p_r.1).ceil() as i32 + 1).min(self.clip.3 - 1);
+        for py in min_y..=max_y {
+            for px in min_x..=max_x {
+                let d = sd_triangle((px as f32 + 0.5, py as f32 + 0.5), tip, p_l, p_r);
+                if d < 0.75 {
+                    self.blend_pixel(px, py, color, (0.75 - d).clamp(0.0, 1.0));
+                }
+            }
+        }
+    }
+
+    /// Applies two-pass separable blur in-place inside `(x, y, w, h)` for privacy redaction.
+    pub fn box_blur_region(&mut self, x: f32, y: f32, w: f32, h: f32, radius: usize) {
+        if w <= 0.0 || h <= 0.0 || radius == 0 || self.width <= 0 || self.height <= 0 {
+            return;
+        }
+        let x0 = (x.floor() as i32).max(self.clip.0).max(0);
+        let y0 = (y.floor() as i32).max(self.clip.1).max(0);
+        let x1 = ((x + w).ceil() as i32).min(self.clip.2).min(self.width);
+        let y1 = ((y + h).ceil() as i32).min(self.clip.3).min(self.height);
+        let rw = (x1 - x0).max(0) as usize;
+        let rh = (y1 - y0).max(0) as usize;
+        if rw == 0 || rh == 0 {
+            return;
+        }
+        let mut rgb = vec![0.0_f32; rw * rh * 3];
+        for row in 0..rh {
+            let py = y0 + row as i32;
+            for col in 0..rw {
+                let px = x0 + col as i32;
+                let s = ((py * self.width + px) * 4) as usize;
+                let d = (row * rw + col) * 3;
+                rgb[d] = self.pixels[s + 2] as f32 / 255.0;
+                rgb[d + 1] = self.pixels[s + 1] as f32 / 255.0;
+                rgb[d + 2] = self.pixels[s] as f32 / 255.0;
+            }
+        }
+        box_blur_rgb_separable(&mut rgb, rw, rh, radius);
+        box_blur_rgb_separable(&mut rgb, rw, rh, radius);
+        for row in 0..rh {
+            let py = y0 + row as i32;
+            for col in 0..rw {
+                let px = x0 + col as i32;
+                let s = (row * rw + col) * 3;
+                let d = ((py * self.width + px) * 4) as usize;
+                self.pixels[d] = to_u8(rgb[s + 2]);
+                self.pixels[d + 1] = to_u8(rgb[s + 1]);
+                self.pixels[d + 2] = to_u8(rgb[s]);
+            }
+        }
+    }
+
+    /// Pixelates `(x, y, w, h)` using `block_size x block_size` mosaic tiles.
+    pub fn pixelate_region(&mut self, x: f32, y: f32, w: f32, h: f32, block_size: i32) {
+        let bs = block_size.max(2);
+        let x0 = (x.floor() as i32).max(self.clip.0).max(0);
+        let y0 = (y.floor() as i32).max(self.clip.1).max(0);
+        let x1 = ((x + w).ceil() as i32).min(self.clip.2).min(self.width);
+        let y1 = ((y + h).ceil() as i32).min(self.clip.3).min(self.height);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let mut by = y0;
+        while by < y1 {
+            let be_y = (by + bs).min(y1);
+            let mut bx = x0;
+            while bx < x1 {
+                let be_x = (bx + bs).min(x1);
+                let (mut sr, mut sg, mut sb, mut sa, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                for py in by..be_y {
+                    for px in bx..be_x {
+                        let i = ((py * self.width + px) * 4) as usize;
+                        sb += self.pixels[i] as u32;
+                        sg += self.pixels[i + 1] as u32;
+                        sr += self.pixels[i + 2] as u32;
+                        sa += self.pixels[i + 3] as u32;
+                        n += 1;
+                    }
+                }
+                if n > 0 {
+                    let (b, g, r, a) = ((sb / n) as u8, (sg / n) as u8, (sr / n) as u8, (sa / n) as u8);
+                    for py in by..be_y {
+                        for px in bx..be_x {
+                            let i = ((py * self.width + px) * 4) as usize;
+                            self.pixels[i] = b;
+                            self.pixels[i + 1] = g;
+                            self.pixels[i + 2] = r;
+                            self.pixels[i + 3] = a;
+                        }
+                    }
+                }
+                bx += bs;
+            }
+            by += bs;
+        }
+    }
+
     /// Draws a solid unified rounded battery capsule with level fill, terminal nub,
     /// and a crisp transparent-cutout diagonal charging bolt.
     #[allow(clippy::too_many_arguments)]
@@ -2357,5 +2487,26 @@ mod tests {
         }
         assert!(px_a(&partial, 12, 12) > 200, "left filled part should be opaque");
         assert!(px_a(&partial, 26, 12) < 120, "right unfilled track should stay translucent");
+    }
+
+    #[test]
+    fn arrow_and_redaction_helpers_modify_expected_pixels() {
+        let mut buf = vec![0u8; 48 * 48 * 4];
+        {
+            let mut c = Canvas::new(48, 48, &mut buf);
+            c.fill_rounded_rect(0.0, 0.0, 24.0, 48.0, 0.0, Color::from_rgb_hex(0x000000));
+            c.fill_rounded_rect(24.0, 0.0, 24.0, 48.0, 0.0, Color::from_rgb_hex(0xFFFFFF));
+            c.box_blur_region(16.0, 12.0, 16.0, 24.0, 3);
+            c.pixelate_region(18.0, 36.0, 12.0, 10.0, 6);
+            c.draw_arrow(6.0, 6.0, 42.0, 6.0, 2.5, Color::from_rgb_hex(0xFF3B30));
+        }
+        // Blurred seam blends black/white smoothly into mid-grey
+        let seam_r = buf[(20 * 48 + 23) * 4 + 2];
+        assert!(seam_r > 20 && seam_r < 235, "expected blurred transition, got {seam_r}");
+        // Arrow shaft at (20, 6) and arrowhead body at (38, 6) turn red
+        let shaft_i = (6 * 48 + 20) * 4;
+        assert!(buf[shaft_i + 2] > 200 && buf[shaft_i] < 80);
+        let head_i = (6 * 48 + 38) * 4;
+        assert!(buf[head_i + 2] > 200 && buf[head_i] < 80);
     }
 }
