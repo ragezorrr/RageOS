@@ -2008,7 +2008,7 @@ impl RageState {
         let shell_elems = if hide_shell {
             Vec::new()
         } else {
-            self.shell.render_elements(renderer, &self.theme)
+            self.shell.render_elements(renderer, &self.theme, out_scale)
         };
         let win_elems = smithay::desktop::space::space_render_elements(renderer, [&self.space], output, 1.0_f32)
             .unwrap_or_default();

@@ -21,6 +21,53 @@ use rage_ui::{
 const MAX_SCROLLBACK: usize = 600;
 const DEFAULT_COLS: usize = 80;
 const DEFAULT_ROWS: usize = 24;
+const DEFAULT_WIN_W: f32 = 780.0;
+const DEFAULT_WIN_H: f32 = 480.0;
+
+fn row_is_blank(row: &[TermCell]) -> bool {
+    row.iter()
+        .all(|c| c.ch == ' ' && c.bg.is_none() && !c.inverse)
+}
+
+fn line_height_for_font(font_size: f32) -> f32 {
+    (font_size * 1.42).round().max(14.0)
+}
+
+fn grid_dims_for_viewport(
+    width: f32,
+    height: f32,
+    titlebar_height: f32,
+    cell_w: f32,
+    line_h: f32,
+) -> (u16, u16) {
+    let top = titlebar_height + 1.0;
+    let rows = (((height - top - 20.0).max(60.0)) / line_h) as u16;
+    let cols = (((width - 28.0).max(160.0)) / cell_w) as u16;
+    (cols.max(20), rows.max(4))
+}
+
+/// Computes terminal scrollbar track and thumb geometry when scrollback is non-empty.
+fn scrollbar_geometry(
+    width: f32,
+    height: f32,
+    top: f32,
+    vis_rows: usize,
+    sb_len: usize,
+    scroll_back: usize,
+) -> Option<(f32, f32, f32, f32, f32)> {
+    if sb_len == 0 {
+        return None;
+    }
+    let term_h = (height - top).max(1.0);
+    let sb_y = top + 10.0;
+    let sb_h = (term_h - 20.0).max(20.0);
+    let total = sb_len + vis_rows.max(1);
+    let vis = (vis_rows as f32 / total as f32).clamp(0.12, 1.0);
+    let thumb_h = (sb_h * vis).max(24.0);
+    let ratio = 1.0 - (scroll_back.min(sb_len) as f32 / sb_len as f32);
+    let thumb_y = sb_y + (sb_h - thumb_h) * ratio;
+    Some((width - 8.0, sb_y, sb_h, thumb_y, thumb_h))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 enum EscState {
@@ -164,9 +211,16 @@ impl TermBuffer {
         }
         while self.grid.len() > rows {
             if !self.in_alt_screen {
-                let top = self.grid.remove(0);
-                self.push_scrollback(top);
-                self.cursor_row = self.cursor_row.saturating_sub(1);
+                // Trim unused blank rows below the cursor before pushing history into scrollback.
+                if self.grid.len() - 1 > self.cursor_row
+                    && self.grid.last().is_some_and(|r| row_is_blank(r))
+                {
+                    self.grid.pop();
+                } else {
+                    let top = self.grid.remove(0);
+                    self.push_scrollback(top);
+                    self.cursor_row = self.cursor_row.saturating_sub(1);
+                }
             } else {
                 self.grid.pop();
             }
@@ -619,7 +673,7 @@ impl TermBuffer {
     }
 }
 
-fn spawn_pty_shell() -> Option<(File, File, libc::pid_t)> {
+fn spawn_pty_shell(cols: u16, rows: u16) -> Option<(File, File, libc::pid_t)> {
     // Prepare all heap allocations and C strings BEFORE fork() so child only calls async-signal-safe libc APIs.
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
     let c_shell = CString::new(shell).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
@@ -628,13 +682,19 @@ fn spawn_pty_shell() -> Option<(File, File, libc::pid_t)> {
 
     let mut master: RawFd = -1;
     let mut slave: RawFd = -1;
+    let mut initial_ws = libc::winsize {
+        ws_row: rows.max(4),
+        ws_col: cols.max(20),
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
     let rc = unsafe {
         libc::openpty(
             &mut master,
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            std::ptr::null_mut(),
+            &mut initial_ws,
         )
     };
     if rc != 0 {
@@ -731,10 +791,12 @@ impl Drop for TermTab {
 }
 
 impl TermTab {
-    fn spawn(idx: usize) -> Self {
-        let buffer = Arc::new(Mutex::new(TermBuffer::default()));
+    fn spawn(idx: usize, cols: u16, rows: u16) -> Self {
+        let cols = cols.max(20);
+        let rows = rows.max(4);
+        let buffer = Arc::new(Mutex::new(TermBuffer::new(cols as usize, rows as usize)));
         let dirty = Arc::new(AtomicBool::new(true));
-        let pty = spawn_pty_shell();
+        let pty = spawn_pty_shell(cols, rows);
         let (pty_writer, child_pid) = if let Some((mut reader, writer, pid)) = pty {
             let buf_ref = buffer.clone();
             let dirty_ref = dirty.clone();
@@ -767,7 +829,7 @@ impl TermTab {
             dirty,
             pty_writer,
             child_pid,
-            last_dims: (0, 0),
+            last_dims: (cols, rows),
             scroll_back: 0,
         }
     }
@@ -780,6 +842,7 @@ impl TermTab {
         if let Ok(mut guard) = self.buffer.lock() {
             guard.resize(cols as usize, rows as usize);
         }
+        self.clamp_scroll_back();
         if let Some(w) = &self.pty_writer {
             let ws = libc::winsize {
                 ws_row: rows,
@@ -791,6 +854,23 @@ impl TermTab {
                 libc::ioctl(w.as_raw_fd(), libc::TIOCSWINSZ, &ws);
             }
         }
+    }
+
+    fn max_scrollback(&self) -> usize {
+        if let Ok(guard) = self.buffer.lock() {
+            if guard.in_alt_screen {
+                0
+            } else {
+                guard.scrollback.len().min(MAX_SCROLLBACK)
+            }
+        } else {
+            0
+        }
+    }
+
+    fn clamp_scroll_back(&mut self) {
+        let max_sb = self.max_scrollback();
+        self.scroll_back = self.scroll_back.min(max_sb);
     }
 
     fn write_pty(&mut self, data: &[u8]) {
@@ -911,26 +991,42 @@ struct TerminalApp {
     user_overrode_palette: bool,
     font_size: f32,
     measured_cell_w: f32,
+    current_dims: (u16, u16),
     context_menu: Option<(f32, f32)>,
     selection: Option<((usize, usize), (usize, usize))>,
     selecting: bool,
+    scrollbar_dragging: bool,
 }
 
 impl TerminalApp {
     fn new() -> Self {
         let mut theme = RageTheme::default();
         theme.mode = ThemeMode::Dark;
+        let font_size = 13.5_f32;
+        let mut fonts = FontCache::new();
+        let sampled_w = fonts.measure_width_mono("MMMMMMMMMM", font_size) / 10.0;
+        let measured_cell_w = if sampled_w > 1.0 { sampled_w } else { font_size * 0.61 };
+        let line_h = line_height_for_font(font_size);
+        let init_dims = grid_dims_for_viewport(
+            DEFAULT_WIN_W,
+            DEFAULT_WIN_H,
+            theme.geometry.titlebar_height,
+            measured_cell_w.max(6.5),
+            line_h,
+        );
         Self {
             theme,
-            tabs: vec![TermTab::spawn(1)],
+            tabs: vec![TermTab::spawn(1, init_dims.0, init_dims.1)],
             active_tab: 0,
             palette_idx: 0,
             user_overrode_palette: false,
-            font_size: 13.5,
-            measured_cell_w: 13.5 * 0.61,
+            font_size,
+            measured_cell_w,
+            current_dims: init_dims,
             context_menu: None,
             selection: None,
             selecting: false,
+            scrollbar_dragging: false,
         }
     }
 
@@ -940,8 +1036,39 @@ impl TerminalApp {
 
     fn cell_metrics(&self) -> (f32, f32) {
         let cell_w = self.measured_cell_w.max(6.5);
-        let line_h = (self.font_size * 1.42).round().max(14.0);
+        let line_h = line_height_for_font(self.font_size);
         (cell_w, line_h)
+    }
+
+    fn update_scroll_from_pointer(&mut self, py: f32, width: f32, height: f32) -> bool {
+        let top = self.theme.geometry.titlebar_height + 1.0;
+        let Some(tab) = self.tabs.get_mut(self.active_tab) else {
+            return false;
+        };
+        let (vis_rows, sb_len, in_alt) = if let Ok(g) = tab.buffer.lock() {
+            (g.rows, g.scrollback.len().min(MAX_SCROLLBACK), g.in_alt_screen)
+        } else {
+            return false;
+        };
+        if in_alt || sb_len == 0 {
+            tab.scroll_back = 0;
+            return false;
+        }
+        let Some((_, sb_y, sb_h, _, thumb_h)) =
+            scrollbar_geometry(width, height, top, vis_rows, sb_len, tab.scroll_back)
+        else {
+            return false;
+        };
+        let travel = (sb_h - thumb_h).max(1.0);
+        let ratio = ((py - thumb_h * 0.5 - sb_y) / travel).clamp(0.0, 1.0);
+        let next = ((1.0 - ratio) * sb_len as f32).round() as usize;
+        let clamped = next.min(sb_len);
+        if clamped != tab.scroll_back {
+            tab.scroll_back = clamped;
+            true
+        } else {
+            false
+        }
     }
 
     fn sync_palette_theme(&mut self) {
@@ -954,10 +1081,12 @@ impl TerminalApp {
 
     fn new_tab(&mut self) {
         let next_idx = self.tabs.len() + 1;
-        self.tabs.push(TermTab::spawn(next_idx));
+        let (cols, rows) = self.current_dims;
+        self.tabs.push(TermTab::spawn(next_idx, cols, rows));
         self.active_tab = self.tabs.len() - 1;
         self.selection = None;
         self.selecting = false;
+        self.scrollbar_dragging = false;
     }
 
     fn close_active_tab(&mut self) {
@@ -1081,12 +1210,17 @@ impl RageApp for TerminalApp {
     }
 
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
-        let top = ctx.titlebar_height + 1.0;
         let (cell_w, line_h) = self.cell_metrics();
-        let rows = (((ctx.height - top - 20.0).max(60.0)) / line_h) as u16;
-        let cols = (((ctx.width - 28.0).max(160.0)) / cell_w) as u16;
+        let (cols, rows) = grid_dims_for_viewport(
+            ctx.width,
+            ctx.height,
+            ctx.titlebar_height,
+            cell_w,
+            line_h,
+        );
+        self.current_dims = (cols, rows);
         if let Some(tab) = self.current_tab_mut() {
-            tab.sync_pty_winsize(cols.max(20), rows.max(4));
+            tab.sync_pty_winsize(cols, rows);
         }
 
         let tab_x = ctx.titlebar_left_inset + 6.0;
@@ -1183,7 +1317,8 @@ impl RageApp for TerminalApp {
         let pad_y = top + 10.0;
         let mut ch_buf = [0u8; 4];
         let norm_sel = self.selection.map(|(a, b)| normalize_selection(a, b));
-        let cursor_visible = tab.scroll_back == 0 || in_alt;
+        let effective_sb = if in_alt { 0 } else { tab.scroll_back.min(sb_len) };
+        let cursor_visible = effective_sb == 0 || in_alt;
         let max_col = rows_snap.first().map(|r| r.len().saturating_sub(1)).unwrap_or(0);
         let cur_r = cursor_pos.0.min(rows_snap.len().saturating_sub(1));
         let cur_c = cursor_pos.1.min(max_col);
@@ -1224,32 +1359,43 @@ impl RageApp for TerminalApp {
             }
         }
 
-        if !in_alt && sb_len > 0 {
-            let total = sb_len + rows_snap.len();
-            let vis = (rows_snap.len() as f32 / total as f32).clamp(0.12, 1.0);
-            let ratio = 1.0 - (tab.scroll_back.min(sb_len) as f32 / sb_len as f32);
-            let sb_h = (term_h - 20.0).max(20.0);
-            let thumb_h = (sb_h * vis).max(24.0);
-            let thumb_y = top + 10.0 + (sb_h - thumb_h) * ratio;
-            canvas.fill_rounded_rect(
-                width - 8.0,
-                thumb_y,
-                4.0,
-                thumb_h,
-                2.0,
-                def_fg.with_alpha(0.35),
-            );
+        if !in_alt {
+            if let Some((thumb_x, _, _, thumb_y, thumb_h)) =
+                scrollbar_geometry(width, height, top, rows_snap.len(), sb_len, tab.scroll_back)
+            {
+                canvas.fill_rounded_rect(
+                    thumb_x,
+                    thumb_y,
+                    4.0,
+                    thumb_h,
+                    2.0,
+                    def_fg.with_alpha(0.35),
+                );
+            }
         }
         canvas.restore_clip(term_clip);
     }
 
-    fn on_viewport_press(&mut self, px: f32, py: f32, button: u32, _w: f32, _h: f32) -> bool {
+    fn on_viewport_press(&mut self, px: f32, py: f32, button: u32, w: f32, h: f32) -> bool {
         if button == 0x111 {
             self.context_menu = Some((px, py));
             return true;
         }
         if button == 0x110 {
             self.context_menu = None;
+            let top = self.theme.geometry.titlebar_height + 1.0;
+            let has_scrollbar = self
+                .tabs
+                .get(self.active_tab)
+                .and_then(|t| t.buffer.lock().ok().map(|g| !g.in_alt_screen && !g.scrollback.is_empty()))
+                .unwrap_or(false);
+            if has_scrollbar && px >= (w - 16.0).max(0.0) && py >= top {
+                self.scrollbar_dragging = true;
+                self.selection = None;
+                self.selecting = false;
+                let _ = self.update_scroll_from_pointer(py, w, h);
+                return true;
+            }
             let cell = self.viewport_pos_to_cell(px, py);
             self.selection = Some((cell, cell));
             self.selecting = true;
@@ -1258,7 +1404,10 @@ impl RageApp for TerminalApp {
         false
     }
 
-    fn on_viewport_motion(&mut self, px: f32, py: f32, _w: f32, _h: f32) -> bool {
+    fn on_viewport_motion(&mut self, px: f32, py: f32, w: f32, h: f32) -> bool {
+        if self.scrollbar_dragging {
+            return self.update_scroll_from_pointer(py, w, h);
+        }
         if !self.selecting {
             return false;
         }
@@ -1274,6 +1423,10 @@ impl RageApp for TerminalApp {
     }
 
     fn on_viewport_release(&mut self, _px: f32, _py: f32, button: u32, _w: f32, _h: f32) -> bool {
+        if button == 0x110 && self.scrollbar_dragging {
+            self.scrollbar_dragging = false;
+            return true;
+        }
         if button == 0x110 && self.selecting {
             self.selecting = false;
             if self.selection.is_some_and(|(a, b)| a == b) {
@@ -1286,10 +1439,11 @@ impl RageApp for TerminalApp {
 
     fn on_scroll(&mut self, delta_y: f64) {
         if let Some(tab) = self.current_tab_mut() {
+            let max_sb = tab.max_scrollback();
             if delta_y < 0.0 {
-                tab.scroll_back = (tab.scroll_back + 3).min(MAX_SCROLLBACK);
+                tab.scroll_back = (tab.scroll_back + 3).min(max_sb);
             } else if delta_y > 0.0 {
-                tab.scroll_back = tab.scroll_back.saturating_sub(3);
+                tab.scroll_back = tab.scroll_back.saturating_sub(3).min(max_sb);
             }
         }
     }
@@ -1428,7 +1582,7 @@ impl RageApp for TerminalApp {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    run_app(TerminalApp::new(), 780, 480)
+    run_app(TerminalApp::new(), DEFAULT_WIN_W as u32, DEFAULT_WIN_H as u32)
 }
 
 #[cfg(test)]
@@ -1464,5 +1618,41 @@ mod tests {
             extract_selected_text_from_rows(&buf.grid, (0, 6), (1, 2)),
             "test\nall"
         );
+    }
+
+    #[test]
+    fn resize_shrink_trims_trailing_blanks_without_spurious_scrollback() {
+        let mut buf = TermBuffer::new(80, 24);
+        buf.push_bytes(b"[user@host ~]$ ");
+        buf.resize(91, 22);
+        assert_eq!(buf.rows, 22);
+        assert!(buf.scrollback.is_empty());
+        assert_eq!(buf.cursor_row, 0);
+        assert_eq!(buf.plain_lines()[0], "[user@host ~]$");
+
+        // When non-blank lines reach below target height, top lines do move to scrollback.
+        for i in 0..22 {
+            buf.push_bytes(format!("\r\nline {i}").as_bytes());
+        }
+        buf.resize(91, 10);
+        assert_eq!(buf.rows, 10);
+        assert!(!buf.scrollback.is_empty());
+    }
+
+    #[test]
+    fn empty_scrollback_keeps_scroll_offset_zero() {
+        let tab = TermTab {
+            title: "Shell 1".into(),
+            buffer: Arc::new(Mutex::new(TermBuffer::new(80, 22))),
+            dirty: Arc::new(AtomicBool::new(false)),
+            pty_writer: None,
+            child_pid: None,
+            last_dims: (80, 22),
+            scroll_back: 5,
+        };
+        let mut tab = tab;
+        assert_eq!(tab.max_scrollback(), 0);
+        tab.clamp_scroll_back();
+        assert_eq!(tab.scroll_back, 0);
     }
 }

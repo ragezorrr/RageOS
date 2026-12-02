@@ -618,7 +618,7 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                 continue;
             };
             let shell_elems = if surf.is_primary && !hide_shell {
-                rt.state.shell.render_elements(&mut gpu.renderer, &rt.state.theme)
+                rt.state.shell.render_elements(&mut gpu.renderer, &rt.state.theme, out_scale)
             } else {
                 Vec::new()
             };
@@ -974,5 +974,6 @@ fn apply_drm_display_prefs(rt: &mut DrmRuntime, mode_req: Option<(i32, i32)>) {
             }
         }
     }
+    rt.state.sync_fractional_scales();
     rt.state.shell.mark_backdrop_dirty();
 }

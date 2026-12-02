@@ -18,7 +18,7 @@ use smithay::{
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::wayland_server::{Display, ListeningSocket},
     render_elements,
-    utils::{Size, Transform, SERIAL_COUNTER},
+    utils::{Transform, SERIAL_COUNTER},
     wayland::dmabuf::DmabufFeedbackBuilder,
 };
 use tracing::info;
@@ -83,6 +83,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         crate::xwayland::XWaylandRuntime::spawn(&mut state)
     };
 
+    backend.window().set_cursor_visible(false);
     let initial_size = backend.window_size();
     let mode = Mode {
         size: initial_size,
@@ -98,11 +99,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         },
     );
     let _global = output.create_global::<RageState>(&dh);
-    output.change_current_state(Some(mode), Some(Transform::Flipped180), None, Some((0, 0).into()));
+    let init_scale = state.display_scale();
+    output.change_current_state(
+        Some(mode),
+        Some(Transform::Flipped180),
+        Some(Scale::Fractional(init_scale)),
+        Some((0, 0).into()),
+    );
     output.set_preferred(mode);
     state.space.map_output(&output, (0, 0));
 
-    let logical_size: Size<i32, _> = (initial_size.w, initial_size.h).into();
+    let logical_size = crate::state::scaled_logical_size(initial_size.w, initial_size.h, init_scale);
     state.shell.sync_theme_and_size(&state.theme, logical_size);
 
     let xkb_cfg = XkbConfig {
@@ -131,6 +138,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let phys = output.current_mode().map(|m| m.size).unwrap_or(initial_size);
             let logical = crate::state::scaled_logical_size(phys.w, phys.h, scale);
             state.shell.sync_theme_and_size(&state.theme, logical);
+            state.sync_fractional_scales();
             force_render = true;
         }
         let _ = state.take_display_mode_request();
@@ -321,7 +329,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 let shell_elems = if hide_shell {
                     Vec::new()
                 } else {
-                    state.shell.render_elements(renderer, &state.theme)
+                    state.shell.render_elements(renderer, &state.theme, out_scale)
                 };
                 let win_elems = match cached_wins {
                     Some(w) => w,
@@ -334,9 +342,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 };
 
                 let mut elements: Vec<DesktopElements> =
-                    Vec::with_capacity(shell_elems.len() + win_elems.len() + win_shadows.len() + 2);
+                    Vec::with_capacity(shell_elems.len() + win_elems.len() + win_shadows.len() + 3);
                 if let Some(nc) = state.shell.night_color_element() {
                     elements.push(DesktopElements::Shell(nc));
+                }
+                if let Some(cur) = state.shell.cursor_element(
+                    renderer,
+                    state.pointer_location,
+                    &state.theme,
+                    &state.cursor_status,
+                    hide_shell,
+                    out_scale,
+                ) {
+                    elements.push(DesktopElements::Shell(cur));
                 }
                 elements.extend(shell_elems.into_iter().map(DesktopElements::Shell));
                 elements.extend(win_elems.into_iter().map(DesktopElements::Space));

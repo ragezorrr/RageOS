@@ -6469,9 +6469,12 @@ impl ShellState {
         &mut self,
         renderer: &mut GlesRenderer,
         theme: &RageTheme,
+        output_scale: f64,
     ) -> Vec<ShellRenderElement> {
         self.tick_clock();
         self.refresh_ui_buffers(theme);
+        let scale = output_scale.max(0.5);
+        let phys_pt = |x: f64, y: f64| Point::from((x * scale, y * scale));
 
         let palette = theme.palette();
         let is_dark = matches!(theme.mode, ThemeMode::Dark);
@@ -6513,7 +6516,7 @@ impl ShellState {
             if let Some((rect, buf)) = &self.overlay_ui_buf {
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    Point::from((rect.x as f64, rect.y as f64)),
+                    phys_pt(rect.x as f64, rect.y as f64),
                     buf,
                     None,
                     None,
@@ -6569,7 +6572,7 @@ impl ShellState {
             if let Some((rect, buf)) = &self.overlay_ui_buf {
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    Point::from((rect.x as f64, rect.y as f64)),
+                    phys_pt(rect.x as f64, rect.y as f64),
                     buf,
                     None,
                     None,
@@ -6589,7 +6592,7 @@ impl ShellState {
             );
             if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                Point::from((menu_rect_i.loc.x as f64, menu_rect_i.loc.y as f64)),
+                phys_pt(menu_rect_i.loc.x as f64, menu_rect_i.loc.y as f64),
                 buf,
                 None,
                 None,
@@ -6625,7 +6628,7 @@ impl ShellState {
             );
             if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                 renderer,
-                Point::from((rect.x as f64, rect.y as f64)),
+                phys_pt(rect.x as f64, rect.y as f64),
                 buf,
                 None,
                 None,
@@ -6671,7 +6674,7 @@ impl ShellState {
                 );
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    Point::from((rect.x as f64, rect.y as f64)),
+                    phys_pt(rect.x as f64, rect.y as f64),
                     buf,
                     None,
                     None,
@@ -6726,7 +6729,7 @@ impl ShellState {
                 );
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    Point::from((rect.x as f64, rect.y as f64)),
+                    phys_pt(rect.x as f64, rect.y as f64),
                     buf,
                     None,
                     None,
@@ -6818,10 +6821,10 @@ impl ShellState {
             if let Some(buf) = &self.dock_ui_buf {
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    Point::from((
+                    phys_pt(
                         (self.layout.dock.loc.x - DOCK_HORIZ_OVERHANG) as f64,
                         (self.layout.dock.loc.y - DOCK_TOOLTIP_HEADROOM) as f64,
-                    )),
+                    ),
                     buf,
                     None,
                     None,
@@ -6889,7 +6892,7 @@ impl ShellState {
             if let Some((rect, buf)) = &self.overlay_ui_buf {
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
-                    Point::from((rect.x as f64, rect.y as f64)),
+                    phys_pt(rect.x as f64, rect.y as f64),
                     buf,
                     None,
                     None,

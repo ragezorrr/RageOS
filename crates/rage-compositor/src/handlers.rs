@@ -28,7 +28,10 @@ use smithay::{
     utils::{Logical, Point, Rectangle, Serial},
     wayland::{
         buffer::BufferHandler,
-        compositor::{with_states, CompositorClientState, CompositorHandler, CompositorState},
+        compositor::{
+            with_states, with_surface_tree_downward, CompositorClientState, CompositorHandler,
+            CompositorState, TraversalAction,
+        },
         fractional_scale::{self, FractionalScaleHandler},
         idle_inhibit::IdleInhibitHandler,
         output::OutputHandler,
@@ -601,11 +604,40 @@ impl WlrLayerShellHandler for RageState {
 
 impl FractionalScaleHandler for RageState {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
+        let scale = self.display_scale();
         with_states(&surface, |states| {
             fractional_scale::with_fractional_scale(states, |fs| {
-                fs.set_preferred_scale(1.0);
+                fs.set_preferred_scale(scale);
             });
         });
+    }
+}
+
+impl RageState {
+    /// Propagates the active display fractional scale to all mapped toplevels, subsurfaces, and popups.
+    pub fn sync_fractional_scales(&self) {
+        let scale = self.display_scale();
+        let update_tree = |root: &WlSurface| {
+            with_surface_tree_downward(
+                root,
+                (),
+                |_, _, _| TraversalAction::DoChildren(()),
+                |_, states, _| {
+                    fractional_scale::with_fractional_scale(states, |fs| {
+                        fs.set_preferred_scale(scale);
+                    });
+                },
+                |_, _, _| true,
+            );
+        };
+        for w in self.space.elements() {
+            if let Some(surf) = w.wl_surface() {
+                update_tree(&surf);
+                for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(&surf) {
+                    update_tree(popup.wl_surface());
+                }
+            }
+        }
     }
 }
 
@@ -1200,8 +1232,12 @@ impl RageState {
             let Some(loc) = self.space.element_location(w) else {
                 continue;
             };
-            if let Some((surf, s_loc)) = w.surface_under(pos - loc.to_f64(), WindowSurfaceType::ALL) {
-                return Some((surf, s_loc + loc));
+            // Space renders elements at `loc - w.geometry().loc`; hit-testing must use the same render origin.
+            let render_loc = loc - w.geometry().loc;
+            if let Some((surf, s_loc)) =
+                w.surface_under(pos - render_loc.to_f64(), WindowSurfaceType::ALL)
+            {
+                return Some((surf, s_loc + render_loc));
             }
         }
         None
@@ -1318,6 +1354,20 @@ impl RageState {
             }
             self.shell_pointer_capture = false;
             self.focus_window_at_pointer(serial);
+            if !pointer.is_grabbed() {
+                let under = self.surface_under(self.pointer_location);
+                if under.as_ref().map(|(s, _)| s) != pointer.current_focus().as_ref() {
+                    pointer.motion(
+                        self,
+                        under.map(|(s, l)| (s, l.to_f64())),
+                        &MotionEvent {
+                            location: self.pointer_location,
+                            serial,
+                            time,
+                        },
+                    );
+                }
+            }
         } else if state == ButtonState::Released {
             self.shell.handle_pointer_release();
             self.flush_screenshot_selection(serial);
@@ -2670,5 +2720,180 @@ mod tests {
             !pkts_noop.iter().any(|(obj, op, _)| (*obj == 7 || *obj == 10) && *op == 0),
             "unexpected configure on already-active window: {pkts_noop:?}"
         );
+    }
+
+    #[test]
+    fn surface_under_accounts_for_nonzero_window_geometry_origin() {
+        use std::io::Write;
+        use std::os::unix::{
+            io::AsRawFd,
+            net::{SocketAddr, UnixStream},
+        };
+        use smithay::reexports::wayland_server::Display;
+
+        fn push_msg(buf: &mut Vec<u8>, obj: u32, opcode: u16, words: &[u32]) {
+            let size = ((2 + words.len()) * 4) as u32;
+            buf.extend_from_slice(&obj.to_ne_bytes());
+            buf.extend_from_slice(&((size << 16) | opcode as u32).to_ne_bytes());
+            for w in words {
+                buf.extend_from_slice(&w.to_ne_bytes());
+            }
+        }
+
+        fn push_bind(buf: &mut Vec<u8>, registry: u32, name: u32, iface: &str, ver: u32, new_id: u32) {
+            let bytes = iface.as_bytes();
+            let str_len = (bytes.len() + 1) as u32;
+            let pad_words = ((str_len as usize) + 3) / 4;
+            let size = ((2 + 4 + pad_words) * 4) as u32;
+            buf.extend_from_slice(&registry.to_ne_bytes());
+            buf.extend_from_slice(&((size << 16) | 0).to_ne_bytes());
+            buf.extend_from_slice(&name.to_ne_bytes());
+            buf.extend_from_slice(&str_len.to_ne_bytes());
+            let mut sbuf = vec![0u8; pad_words * 4];
+            sbuf[..bytes.len()].copy_from_slice(bytes);
+            buf.extend_from_slice(&sbuf);
+            buf.extend_from_slice(&ver.to_ne_bytes());
+            buf.extend_from_slice(&new_id.to_ne_bytes());
+        }
+
+        fn send_with_fd(sock: &UnixStream, data: &[u8], fd: std::os::unix::io::RawFd) {
+            let iov = [std::io::IoSlice::new(data)];
+            let mut cbuf = [0u8; unsafe { libc::CMSG_SPACE(std::mem::size_of::<std::os::unix::io::RawFd>() as u32) } as usize];
+            let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+            msg.msg_iov = iov.as_ptr() as *mut _;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cbuf.as_mut_ptr() as *mut _;
+            msg.msg_controllen = cbuf.len() as _;
+            unsafe {
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<std::os::unix::io::RawFd>() as u32) as _;
+                std::ptr::copy_nonoverlapping(
+                    &fd,
+                    libc::CMSG_DATA(cmsg) as *mut std::os::unix::io::RawFd,
+                    1,
+                );
+                assert!(libc::sendmsg(sock.as_raw_fd(), &msg, 0) > 0);
+            }
+        }
+
+        fn read_packets(sock: &mut UnixStream) -> Vec<(u32, u16, Vec<u8>)> {
+            use std::io::Read;
+            sock.set_nonblocking(true).unwrap();
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                match sock.read(&mut chunk) {
+                    Ok(0) => break,
+                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(e) => panic!("read error: {e}"),
+                }
+            }
+            let mut packets = Vec::new();
+            let mut off = 0;
+            while off + 8 <= raw.len() {
+                let obj = u32::from_ne_bytes(raw[off..off + 4].try_into().unwrap());
+                let meta = u32::from_ne_bytes(raw[off + 4..off + 8].try_into().unwrap());
+                let size = (meta >> 16) as usize;
+                let opcode = (meta & 0xFFFF) as u16;
+                packets.push((obj, opcode, raw[off + 8..off + size].to_vec()));
+                off += size;
+            }
+            packets
+        }
+        let _ = std::mem::size_of::<SocketAddr>();
+
+        let mut display: Display<RageState> = Display::new().unwrap();
+        let mut state = RageState::new(display.handle(), "test-seat");
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        display
+            .handle()
+            .insert_client(server_sock, RageState::client_state_default())
+            .unwrap();
+
+        let mut req = Vec::new();
+        push_msg(&mut req, 1, 1, &[2]); // get_registry(2)
+        push_msg(&mut req, 1, 0, &[3]); // sync(3)
+        client_sock.write_all(&req).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+
+        let mut comp = None;
+        let mut xdg = None;
+        let mut shm = None;
+        for (obj, op, payload) in read_packets(&mut client_sock) {
+            if obj == 2 && op == 0 && payload.len() >= 12 {
+                let name = u32::from_ne_bytes(payload[0..4].try_into().unwrap());
+                let slen = u32::from_ne_bytes(payload[4..8].try_into().unwrap()) as usize;
+                let iface = std::str::from_utf8(&payload[8..8 + slen - 1]).unwrap();
+                let ver_off = 8 + ((slen + 3) & !3);
+                let ver = u32::from_ne_bytes(payload[ver_off..ver_off + 4].try_into().unwrap());
+                match iface {
+                    "wl_compositor" => comp = Some((name, ver.min(5))),
+                    "xdg_wm_base" => xdg = Some((name, ver.min(6))),
+                    "wl_shm" => shm = Some((name, ver.min(1))),
+                    _ => {}
+                }
+            }
+        }
+        let (cn, cv) = comp.unwrap();
+        let (xn, xv) = xdg.unwrap();
+        let (sn, sv) = shm.unwrap();
+
+        req.clear();
+        push_bind(&mut req, 2, cn, "wl_compositor", cv, 4);
+        push_bind(&mut req, 2, xn, "xdg_wm_base", xv, 5);
+        push_bind(&mut req, 2, sn, "wl_shm", sv, 6);
+        push_msg(&mut req, 4, 0, &[7]); // create_surface(7)
+        push_msg(&mut req, 5, 2, &[8, 7]); // get_xdg_surface(8, 7)
+        push_msg(&mut req, 8, 1, &[9]); // get_toplevel(9)
+        push_msg(&mut req, 7, 6, &[]); // commit()
+        client_sock.write_all(&req).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+
+        let mut cfg_serial = None;
+        for (obj, op, payload) in read_packets(&mut client_sock) {
+            if obj == 8 && op == 0 && payload.len() >= 4 {
+                cfg_serial = Some(u32::from_ne_bytes(payload[0..4].try_into().unwrap()));
+            }
+        }
+        let serial = cfg_serial.unwrap();
+
+        // Create memfd-backed 200x120 shm buffer so surface has an active buffer & input region.
+        let fd = unsafe { libc::memfd_create(c"rage-test-shm".as_ptr(), 0) };
+        assert!(fd >= 0);
+        let shm_size = 200 * 120 * 4;
+        assert_eq!(unsafe { libc::ftruncate(fd, shm_size) }, 0);
+        req.clear();
+        // wl_shm.create_pool(10, fd, shm_size) -> opcode 0
+        push_msg(&mut req, 6, 0, &[10, shm_size as u32]);
+        send_with_fd(&client_sock, &req, fd);
+        unsafe { libc::close(fd) };
+
+        req.clear();
+        // wl_shm_pool.create_buffer(11, offset=0, w=200, h=120, stride=800, format=0(argb8888)) -> opcode 0
+        push_msg(&mut req, 10, 0, &[11, 0, 200, 120, 800, 0]);
+        push_msg(&mut req, 8, 4, &[serial]); // ack_configure
+        push_msg(&mut req, 8, 3, &[24, 18, 150, 90]); // set_window_geometry(24, 18, 150, 90)
+        push_msg(&mut req, 7, 1, &[11, 0, 0]); // attach(11, 0, 0)
+        push_msg(&mut req, 7, 6, &[]); // commit()
+        client_sock.write_all(&req).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+
+        let win = state.space.elements().last().unwrap().clone();
+        state.space.map_element(win.clone(), (100, 100), false);
+        state.space.refresh();
+
+        // Surface renders at render_loc = (100 - 24, 100 - 18) = (76, 82).
+        // Clicking in the CSD shadow margin (80, 86) must hit the surface with origin (76, 82),
+        // whereas old buggy code missed x < 100 / y < 100 completely!
+        let (hit_surf, origin) = state
+            .surface_under(Point::from((80.0, 86.0)))
+            .expect("surface_under must hit CSD margin at render_loc");
+        assert_eq!(hit_surf, win.wl_surface().unwrap().as_ref().clone());
+        assert_eq!(origin, Point::from((76, 82)));
     }
 }

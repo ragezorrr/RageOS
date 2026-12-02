@@ -21,7 +21,7 @@ use smithay::{
         },
     },
     input::pointer::CursorIcon,
-    utils::{Logical, Point, Transform},
+    utils::{Logical, Physical, Point, Transform},
 };
 
 const CURSOR_LOGICAL_PX: i32 = 24;
@@ -144,6 +144,16 @@ pub struct CursorTheme {
     sprites: HashMap<(CursorShape, i32), CursorSprite>,
 }
 
+/// Converts logical pointer location + logical hotspot into physical buffer origin for `MemoryRenderBufferRenderElement`.
+pub fn physical_cursor_origin(
+    loc: Point<f64, Logical>,
+    hotspot: (f64, f64),
+    output_scale: f64,
+) -> Point<f64, Physical> {
+    let s = output_scale.max(0.5);
+    Point::from(((loc.x - hotspot.0) * s, (loc.y - hotspot.1) * s))
+}
+
 impl CursorTheme {
     pub fn new() -> Self {
         let mut theme = Self {
@@ -166,7 +176,7 @@ impl CursorTheme {
         &self.sprites[&(shape, scale)]
     }
 
-    /// Creates a positioned Smithay render element offset by the sprite's exact logical hotspot.
+    /// Creates a positioned Smithay render element offset by the sprite's exact scaled hotspot.
     pub fn render_element(
         &mut self,
         renderer: &mut GlesRenderer,
@@ -175,7 +185,7 @@ impl CursorTheme {
         output_scale: f64,
     ) -> Option<MemoryRenderBufferRenderElement<GlesRenderer>> {
         let sprite = self.sprite(shape, output_scale);
-        let draw_pos = Point::from((loc.x - sprite.hotspot.0, loc.y - sprite.hotspot.1));
+        let draw_pos = physical_cursor_origin(loc, sprite.hotspot, output_scale);
         MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             draw_pos,
@@ -292,6 +302,19 @@ mod tests {
             let (hx, hy) = shape.hotspot();
             assert!((0.0..CURSOR_LOGICAL_PX as f64).contains(&hx));
             assert!((0.0..CURSOR_LOGICAL_PX as f64).contains(&hy));
+        }
+    }
+
+    #[test]
+    fn physical_cursor_origin_aligns_hotspot_across_output_scales() {
+        let hotspot = CursorShape::Default.hotspot();
+        let loc = Point::from((640.0, 360.0));
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let origin = physical_cursor_origin(loc, hotspot, scale);
+            let phys_tip_x = origin.x + hotspot.0 * scale;
+            let phys_tip_y = origin.y + hotspot.1 * scale;
+            assert!((phys_tip_x - loc.x * scale).abs() < 1e-6);
+            assert!((phys_tip_y - loc.y * scale).abs() < 1e-6);
         }
     }
 }
