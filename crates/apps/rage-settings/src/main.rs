@@ -25,15 +25,16 @@ use rage_sys::{
     },
 };
 use rage_theme::{
-    is_notif_app_muted, load_effective_silent_notif_apps_from, load_muted_notif_apps,
-    normalize_notif_app_key, notif_sound_rules_path, save_muted_notif_apps,
-    save_silent_notif_apps, AccentPreset, Color, DockStyle, RageTheme, ThemeMode,
-    WindowButtonsSide,
+    custom_wallpapers_dir, import_custom_wallpaper, is_notif_app_muted,
+    is_supported_wallpaper_path, list_custom_wallpapers, load_effective_silent_notif_apps_from,
+    load_muted_notif_apps, normalize_notif_app_key, notif_sound_rules_path,
+    save_muted_notif_apps, save_silent_notif_apps, AccentPreset, Color, DockStyle, RageTheme,
+    ThemeMode, WindowButtonsSide,
 };
 use rage_ui::{
     apply_theme_snapshot, draw_glyph_icon, load_image_file, resolve_asset_path, run_app,
-    ActionValue, Canvas, FontCache, IconKind, KeyInput, Keysym, PremulImage, RageApp, Rect,
-    UiContext, UiInteraction, Widget, WidgetAction,
+    spawn_open_file_picker, ActionValue, Canvas, FontCache, IconKind, KeyInput, Keysym,
+    PremulImage, RageApp, Rect, UiContext, UiInteraction, Widget, WidgetAction,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -202,11 +203,41 @@ const WALLPAPER_FILES: [&str; 12] = [
     "wallpaper-11.jpg",
 ];
 
+fn build_wallpaper_entries(active_path: &str) -> Vec<String> {
+    let mut entries: Vec<String> = list_custom_wallpapers()
+        .into_iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect();
+    let active = std::path::Path::new(active_path);
+    if active.is_absolute()
+        && active.is_file()
+        && is_supported_wallpaper_path(active)
+        && !entries.iter().any(|e| e == active_path)
+    {
+        entries.insert(0, active_path.to_string());
+    }
+    for builtin in WALLPAPER_FILES {
+        entries.push((*builtin).to_string());
+    }
+    entries
+}
+
+fn removable_custom_wallpaper_path(wp: &str) -> Option<PathBuf> {
+    let custom_dir = custom_wallpapers_dir()?;
+    let canon_dir = std::fs::canonicalize(custom_dir).ok()?;
+    let canon_wp = std::fs::canonicalize(wp).ok()?;
+    if canon_wp.is_file() && canon_wp.parent().is_some_and(|p| p == canon_dir) {
+        Some(canon_wp)
+    } else {
+        None
+    }
+}
+
 enum BgUpdate {
     SystemProbe(bool, bool, f64),
     Volume(f32, bool),
     Avatar(Option<PremulImage>),
-    WallpaperThumbs(Vec<Option<PremulImage>>),
+    WallpaperThumbs(Vec<String>, Vec<Option<PremulImage>>),
     Wifi(Vec<(bool, String, String, String)>),
     Bluetooth(Vec<(String, String, bool)>),
     Net(Vec<(String, String, String)>),
@@ -286,8 +317,10 @@ struct SettingsApp {
     selected_wallpaper: usize,
     wp_fill_idx: usize,
     wp_fill_open: bool,
+    wp_entries: Vec<String>,
     wp_thumbs: Vec<Option<PremulImage>>,
     wp_thumbs_loaded: bool,
+    wp_picker_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
 
     volume: f32,
     muted: bool,
@@ -509,8 +542,10 @@ impl Default for SettingsApp {
             selected_wallpaper: 0,
             wp_fill_idx: 0,
             wp_fill_open: false,
+            wp_entries: build_wallpaper_entries("default.jpg"),
             wp_thumbs: Vec::new(),
             wp_thumbs_loaded: false,
+            wp_picker_rx: None,
             volume: 0.65,
             muted: false,
             mic_level: 0.80,
@@ -969,6 +1004,20 @@ impl SettingsApp {
             .collect()
     }
 
+    fn reload_wallpaper_entries(&mut self) {
+        self.wp_entries = build_wallpaper_entries(&self.theme.wallpaper_path);
+        self.selected_wallpaper = self
+            .wp_entries
+            .iter()
+            .position(|e| {
+                e == &self.theme.wallpaper_path
+                    || (self.theme.wallpaper_path == "default.jpg" && e == "wallpaper-1.jpg")
+            })
+            .unwrap_or(0);
+        self.wp_thumbs_loaded = false;
+        self.maybe_load_wallpaper_thumbs_async();
+    }
+
     fn maybe_load_wallpaper_thumbs_async(&mut self) {
         if self.wp_thumbs_loaded {
             return;
@@ -982,15 +1031,16 @@ impl SettingsApp {
         self.wp_thumbs_loaded = true;
         self.bg_pending += 1;
         let tx = self.bg_tx.clone();
+        let entries = self.wp_entries.clone();
         std::thread::spawn(move || {
-            let thumbs = WALLPAPER_FILES
+            let thumbs = entries
                 .iter()
                 .map(|file| {
                     let path = resolve_asset_path("wallpapers", file)?;
                     load_image_file(&path, 160, 100, true)
                 })
                 .collect();
-            let _ = tx.send(BgUpdate::WallpaperThumbs(thumbs));
+            let _ = tx.send(BgUpdate::WallpaperThumbs(entries, thumbs));
         });
     }
 
@@ -1017,8 +1067,10 @@ impl SettingsApp {
                         self.user_avatar = img;
                     }
                 }
-                BgUpdate::WallpaperThumbs(thumbs) => {
-                    self.wp_thumbs = thumbs;
+                BgUpdate::WallpaperThumbs(entries, thumbs) => {
+                    if entries == self.wp_entries {
+                        self.wp_thumbs = thumbs;
+                    }
                 }
                 BgUpdate::Wifi(rows) => self.wifi_networks = rows,
                 BgUpdate::Bluetooth(rows) => self.bt_devices = rows,
@@ -1075,12 +1127,56 @@ impl SettingsApp {
         changed
     }
 
+    fn wallpaper_header_layout(&self, x: f32, card_y: f32, w: f32) -> (Option<Rect>, Rect, Rect, f32) {
+        let gap = 8.0;
+        let has_remove = removable_custom_wallpaper_path(&self.theme.wallpaper_path).is_some();
+        let base_fill = 116.0;
+        let base_pick = 130.0;
+        let base_rem = 72.0;
+        let gaps = if has_remove { gap * 2.0 } else { gap };
+        let controls_w = base_fill + base_pick + if has_remove { base_rem } else { 0.0 } + gaps;
+
+        if w >= controls_w + 184.0 {
+            let row_y = card_y + 14.0;
+            let fill_x = x + w - 16.0 - base_fill;
+            let pick_x = fill_x - gap - base_pick;
+            let remove_rect = has_remove
+                .then(|| Rect::new(pick_x - gap - base_rem, row_y, base_rem, 28.0));
+            (
+                remove_rect,
+                Rect::new(pick_x, row_y, base_pick, 28.0),
+                Rect::new(fill_x, row_y, base_fill, 28.0),
+                card_y + 62.0,
+            )
+        } else {
+            let row_y = card_y + 44.0;
+            let avail = (w - 32.0).max(180.0);
+            let sum_base = base_pick + base_fill + if has_remove { base_rem } else { 0.0 };
+            let scale = ((avail - gaps) / sum_base).min(1.0);
+            let pick_w = (base_pick * scale).round();
+            let rem_w = (base_rem * scale).round();
+            let fill_w = (base_fill * scale).round();
+            let mut cx = x + 16.0;
+            let pick_rect = Rect::new(cx, row_y, pick_w, 28.0);
+            cx += pick_w + gap;
+            let remove_rect = if has_remove {
+                let r = Rect::new(cx, row_y, rem_w, 28.0);
+                cx += rem_w + gap;
+                Some(r)
+            } else {
+                None
+            };
+            let fill_rect = Rect::new(cx, row_y, fill_w, 28.0);
+            (remove_rect, pick_rect, fill_rect, card_y + 88.0)
+        }
+    }
+
     fn wallpaper_thumb_rects(&self, x: f32, y: f32, w: f32) -> Vec<Rect> {
         let gap = 12.0;
         let cols = if w >= 520.0 { 4 } else { 3 };
         let thumb_w = ((w - gap * (cols - 1) as f32) / cols as f32).clamp(110.0, 164.0);
         let thumb_h = (thumb_w * 0.625).round();
-        (0..WALLPAPER_FILES.len())
+        (0..self.wp_entries.len())
             .map(|i| {
                 let r = i / cols;
                 let c = i % cols;
@@ -1842,25 +1938,51 @@ impl SettingsApp {
             }
             6 => {
                 // Wallpaper (live image thumbnails rendered cleanly in paint_overlay!)
-                let thumbs = self.wallpaper_thumb_rects(x + 16.0, card_y + 62.0, w - 32.0);
-                let grid_bottom = thumbs.last().map(|r| r.y + r.h).unwrap_or(card_y + 300.0);
+                let (remove_rect, pick_rect, fill_rect, grid_y) =
+                    self.wallpaper_header_layout(x, card_y, w);
+                let thumbs = self.wallpaper_thumb_rects(x + 16.0, grid_y, w - 32.0);
+                let grid_bottom = thumbs.last().map(|r| r.y + r.h).unwrap_or(grid_y + 240.0);
+                let mut children = vec![
+                    Widget::Label {
+                        rect: Rect::new(x + 16.0, card_y + 18.0, 170.0, 20.0),
+                        text: "Desktop Wallpaper".into(),
+                        size: 13.5,
+                        secondary: false,
+                    },
+                    Widget::GlassButton {
+                        rect: pick_rect,
+                        id: "wp_pick".into(),
+                        label: "Choose Image...".into(),
+                        tint: Some(self.theme.palette().accent),
+                        icon: Some(IconKind::Wallpaper),
+                        destructive: false,
+                        loading: false,
+                    },
+                    Widget::ComboBox {
+                        rect: fill_rect,
+                        id: "wp_fill".into(),
+                        options: vec!["Fill".into(), "Fit".into(), "Stretch".into(), "Center".into()],
+                        selected: self.wp_fill_idx,
+                        expanded: self.wp_fill_open,
+                    },
+                ];
+                if let Some(rem_rect) = remove_rect {
+                    children.insert(
+                        1,
+                        Widget::GlassButton {
+                            rect: rem_rect,
+                            id: "wp_remove".into(),
+                            label: "Remove".into(),
+                            tint: None,
+                            icon: None,
+                            destructive: true,
+                            loading: false,
+                        },
+                    );
+                }
                 out.push(Widget::Card {
                     rect: Rect::new(x, card_y, w, (grid_bottom - card_y) + 20.0),
-                    children: vec![
-                        Widget::Label {
-                            rect: Rect::new(x + 16.0, card_y + 18.0, 200.0, 20.0),
-                            text: "Desktop Wallpaper".into(),
-                            size: 13.5,
-                            secondary: false,
-                        },
-                        Widget::ComboBox {
-                            rect: Rect::new(x + w - 156.0, card_y + 14.0, 140.0, 28.0),
-                            id: "wp_fill".into(),
-                            options: vec!["Fill".into(), "Fit".into(), "Stretch".into(), "Center".into()],
-                            selected: self.wp_fill_idx,
-                            expanded: self.wp_fill_open,
-                        },
-                    ],
+                    children,
                 });
             }
             7 => {
@@ -2456,11 +2578,30 @@ impl RageApp for SettingsApp {
     }
 
     fn has_pending_background(&self) -> bool {
-        self.bg_pending > 0
+        self.bg_pending > 0 || self.wp_picker_rx.is_some()
     }
 
     fn poll_background(&mut self) -> bool {
-        self.drain_bg_updates()
+        let mut changed = self.drain_bg_updates();
+        if let Some(rx) = self.wp_picker_rx.take() {
+            match rx.try_recv() {
+                Ok(Some(chosen)) => {
+                    if chosen.is_file() && is_supported_wallpaper_path(&chosen) {
+                        let stored = import_custom_wallpaper(&chosen).unwrap_or(chosen);
+                        let wp_str = stored.to_string_lossy().into_owned();
+                        self.theme.wallpaper_path = wp_str.clone();
+                        push_theme_str("SetWallpaper", &wp_str);
+                        self.reload_wallpaper_entries();
+                        changed = true;
+                    }
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.wp_picker_rx = Some(rx);
+                }
+            }
+        }
+        changed
     }
 
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
@@ -2678,7 +2819,8 @@ impl RageApp for SettingsApp {
 
         // Live Wallpaper JPEG thumbnails inside Wallpaper tab
         if self.tab == 6 && self.subpage.is_none() {
-            let rects = self.wallpaper_thumb_rects(content_x + 16.0, card_y + 62.0, content_w - 32.0);
+            let (_, _, _, grid_y) = self.wallpaper_header_layout(content_x, card_y, content_w);
+            let rects = self.wallpaper_thumb_rects(content_x + 16.0, grid_y, content_w - 32.0);
             for (i, r) in rects.iter().enumerate() {
                 if r.y + r.h < min_y {
                     continue;
@@ -2688,8 +2830,15 @@ impl RageApp for SettingsApp {
                 } else {
                     canvas.fill_continuous_rect(r.x, r.y, r.w, r.h, 10.0, palette.alt_surface_bg);
                 }
-                let selected = self.selected_wallpaper == i
-                    || WALLPAPER_FILES.get(i).is_some_and(|f| self.theme.wallpaper_path == *f);
+                let is_match = |entry: &str| {
+                    entry == self.theme.wallpaper_path
+                        || (self.theme.wallpaper_path == "default.jpg" && entry == "wallpaper-1.jpg")
+                };
+                let has_theme_match = self.wp_entries.iter().any(|e| is_match(e));
+                let selected = self
+                    .wp_entries
+                    .get(i)
+                    .is_some_and(|f| is_match(f) || (!has_theme_match && self.selected_wallpaper == i));
                 let hov = r.contains(ui.pointer_x, ui.pointer_y) && ui.pointer_y >= min_y;
                 if selected {
                     canvas.stroke_continuous_rect(
@@ -2793,13 +2942,14 @@ impl RageApp for SettingsApp {
 
         if self.tab == 6 && self.subpage.is_none() {
             let card_y = top - self.content_scroll;
-            let rects = self.wallpaper_thumb_rects(content_x + 16.0, card_y + 62.0, content_w - 32.0);
+            let (_, _, _, grid_y) = self.wallpaper_header_layout(content_x, card_y, content_w);
+            let rects = self.wallpaper_thumb_rects(content_x + 16.0, grid_y, content_w - 32.0);
             for (idx, r) in rects.iter().enumerate() {
                 if r.contains(px, py) {
                     self.selected_wallpaper = idx;
-                    if let Some(file) = WALLPAPER_FILES.get(idx) {
-                        self.theme.wallpaper_path = (*file).to_string();
-                        push_theme_str("SetWallpaper", file);
+                    if let Some(file) = self.wp_entries.get(idx).cloned() {
+                        self.theme.wallpaper_path = file.clone();
+                        push_theme_str("SetWallpaper", &file);
                     }
                     return true;
                 }
@@ -3106,8 +3256,11 @@ impl RageApp for SettingsApp {
             }
             ("wp_fill", ActionValue::Bool(open)) => self.wp_fill_open = open,
             ("wp_fill", ActionValue::Index(i)) => {
-                self.wp_fill_idx = i;
+                let idx = i.min(3);
+                self.wp_fill_idx = idx;
+                self.theme.prefs.wallpaper_fill = idx as u8;
                 self.wp_fill_open = false;
+                push_theme_u8("SetWallpaperFill", idx as u8);
             }
             ("volume", ActionValue::Float(v)) => {
                 self.volume = v;
@@ -3215,6 +3368,24 @@ impl RageApp for SettingsApp {
                 });
             }
             ("kbd_layout", ActionValue::Index(i)) => self.kbd_layout_idx = i,
+            ("wp_pick", ActionValue::Trigger) => {
+                let pic_dir = std::env::var_os("HOME")
+                    .map(|h| PathBuf::from(h).join("Pictures"))
+                    .filter(|p| p.is_dir());
+                self.wp_picker_rx = Some(spawn_open_file_picker(
+                    pic_dir.as_deref(),
+                    Some("png,jpg,jpeg,webp,svg"),
+                    Some("Choose Wallpaper"),
+                ));
+            }
+            ("wp_remove", ActionValue::Trigger) => {
+                if let Some(path) = removable_custom_wallpaper_path(&self.theme.wallpaper_path) {
+                    let _ = std::fs::remove_file(path);
+                    self.theme.wallpaper_path = "wallpaper-1.jpg".into();
+                    push_theme_str("SetWallpaper", "wallpaper-1.jpg");
+                    self.reload_wallpaper_entries();
+                }
+            }
             ("dim_timeout", ActionValue::Bool(open)) => self.dim_open = open,
             ("dim_timeout", ActionValue::Index(i)) => {
                 self.dim_idx = i;
@@ -3273,7 +3444,11 @@ impl RageApp for SettingsApp {
     }
 
     fn on_theme_sync(&mut self, snap: ThemeSnapshot) {
+        let prev_wp = self.theme.wallpaper_path.clone();
         apply_theme_snapshot(&mut self.theme, &snap);
+        if self.theme.wallpaper_path != prev_wp {
+            self.reload_wallpaper_entries();
+        }
         self.dock_auto_hide = snap.dock_auto_hide;
         self.dock_magnify = snap.dock_magnify;
         if snap.dock_icon_size >= 36 {
@@ -3300,6 +3475,7 @@ impl RageApp for SettingsApp {
             150..=200 => 2,
             _ => 0,
         };
+        self.wp_fill_idx = snap.wallpaper_fill.min(3) as usize;
     }
 }
 
@@ -3373,8 +3549,10 @@ mod tests {
             selected_wallpaper: 0,
             wp_fill_idx: 0,
             wp_fill_open: false,
+            wp_entries: WALLPAPER_FILES.iter().map(|s| (*s).to_string()).collect(),
             wp_thumbs: vec![],
             wp_thumbs_loaded: true,
+            wp_picker_rx: None,
             volume: 0.5,
             muted: false,
             mic_level: 0.7,

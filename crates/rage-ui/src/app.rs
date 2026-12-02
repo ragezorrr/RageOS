@@ -245,6 +245,7 @@ pub fn apply_theme_snapshot(theme: &mut RageTheme, snap: &ThemeSnapshot) {
     theme.prefs.tap_to_click = snap.tap_to_click;
     theme.prefs.pointer_speed = snap.pointer_speed.clamp(0, 100);
     theme.prefs.display_scale_pct = snap.display_scale_pct.clamp(100, 200);
+    theme.prefs.wallpaper_fill = snap.wallpaper_fill.min(3);
 }
 
 fn spawn_theme_listener() -> mpsc::Receiver<ThemeSnapshot> {
@@ -545,6 +546,23 @@ pub fn spawn_save_file_picker(
         args.push(t.into());
     }
     spawn_file_picker_cmd(args)
+}
+
+/// Applies a desktop wallpaper (built-in asset name or absolute image path) via `org.rageos.Theme.SetWallpaper`.
+pub fn set_desktop_wallpaper(path: &str) {
+    let wp = path.trim().to_string();
+    if wp.is_empty() {
+        return;
+    }
+    std::thread::spawn(move || {
+        let _ = futures_lite::future::block_on(async move {
+            let conn = zbus::Connection::session().await?;
+            let proxy =
+                zbus::Proxy::new(&conn, THEME_SERVICE, THEME_PATH, "org.rageos.Theme").await?;
+            let _: () = proxy.call("SetWallpaper", &(wp,)).await?;
+            Ok::<(), zbus::Error>(())
+        });
+    });
 }
 
 /// Maps Cyrillic keysyms to their QWERTY Latin equivalents when `Ctrl` is held so shortcuts

@@ -13,8 +13,8 @@ pub use animation::{AnimatedValue, AnimationState, Easing};
 pub use app::{
     apply_theme_snapshot, clipboard_get, clipboard_get_file_uris, clipboard_set,
     clipboard_set_file_uris, clipboard_set_png_bytes, clipboard_set_png_file, decode_file_uri_list,
-    encode_file_uri_list, run_app, spawn_open_file_picker, spawn_save_file_picker, KeyInput,
-    RageApp, UiContext,
+    encode_file_uri_list, run_app, set_desktop_wallpaper, spawn_open_file_picker,
+    spawn_save_file_picker, KeyInput, RageApp, UiContext,
 };
 pub use auth_ui::{render_auth_screen, AuthClickAction, AuthHitRegions, AuthModel};
 pub use canvas::{Canvas, FontCache};
@@ -24,8 +24,8 @@ pub use icons::{
 };
 pub use media::{
     encode_rgba_png, image_dimensions, invalidate_missing_icons, load_cached_icon,
-    load_cached_icon_arc, load_image_file, render_svg_bytes, resolve_asset_path, save_rgba_png,
-    save_rgba_png_cropped, PremulImage,
+    load_cached_icon_arc, load_image_file, load_wallpaper_file, render_svg_bytes,
+    resolve_asset_path, save_rgba_png, save_rgba_png_cropped, PremulImage,
 };
 pub use rage_proto::ThemeSnapshot;
 pub use smithay_client_toolkit::seat::keyboard::Keysym;

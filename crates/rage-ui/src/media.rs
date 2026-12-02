@@ -8,7 +8,7 @@ use std::{
 };
 
 use image::imageops::FilterType;
-use rage_theme::Color;
+use rage_theme::{Color, WallpaperFill};
 use resvg::{tiny_skia, usvg};
 
 /// Premultiplied ARGB8888 (`[B, G, R, A]`) rasterized image buffer.
@@ -154,6 +154,10 @@ pub fn load_image_file(
         dyn_img.to_rgba8()
     };
 
+    rgba_to_premul_bgra(rgba)
+}
+
+fn rgba_to_premul_bgra(rgba: image::RgbaImage) -> Option<PremulImage> {
     let w = rgba.width() as i32;
     let h = rgba.height() as i32;
     let raw = rgba.into_raw();
@@ -179,6 +183,130 @@ pub fn load_image_file(
         height: h,
         data,
     })
+}
+
+fn fill_premul_canvas(width: i32, height: i32, bg: Color) -> Vec<u8> {
+    let r = (bg.r.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let g = (bg.g.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let b = (bg.b.clamp(0.0, 1.0) * 255.0).round() as u8;
+    let mut data = Vec::with_capacity((width as usize) * (height as usize) * 4);
+    for _ in 0..(width as usize * height as usize) {
+        data.push(b);
+        data.push(g);
+        data.push(r);
+        data.push(255);
+    }
+    data
+}
+
+fn composite_premul_centered(fg: &PremulImage, target_w: i32, target_h: i32, bg: Color) -> PremulImage {
+    let mut dst = fill_premul_canvas(target_w, target_h, bg);
+    let ox = (target_w - fg.width) / 2;
+    let oy = (target_h - fg.height) / 2;
+    let copy_x0 = ox.max(0);
+    let copy_y0 = oy.max(0);
+    let copy_x1 = (ox + fg.width).min(target_w);
+    let copy_y1 = (oy + fg.height).min(target_h);
+    for y in copy_y0..copy_y1 {
+        let sy = y - oy;
+        for x in copy_x0..copy_x1 {
+            let sx = x - ox;
+            let si = ((sy * fg.width + sx) * 4) as usize;
+            let di = ((y * target_w + x) * 4) as usize;
+            let sa = fg.data[si + 3];
+            if sa == 255 {
+                dst[di..di + 4].copy_from_slice(&fg.data[si..si + 4]);
+            } else if sa > 0 {
+                let inv = 1.0 - sa as f32 / 255.0;
+                for c in 0..3 {
+                    dst[di + c] =
+                        (fg.data[si + c] as f32 + dst[di + c] as f32 * inv).round().clamp(0.0, 255.0) as u8;
+                }
+                dst[di + 3] = 255;
+            }
+        }
+    }
+    PremulImage {
+        width: target_w,
+        height: target_h,
+        data: dst,
+    }
+}
+
+/// Loads a desktop/greeter wallpaper according to `WallpaperFill` (`Fill`, `Fit`, `Stretch`, `Center`),
+/// filling any letterbox/pillarbox area with `bg`.
+pub fn load_wallpaper_file(
+    path: &Path,
+    target_w: i32,
+    target_h: i32,
+    fill: WallpaperFill,
+    bg: Color,
+) -> Option<PremulImage> {
+    if !path.exists() || target_w <= 0 || target_h <= 0 {
+        return None;
+    }
+    if fill == WallpaperFill::Fill {
+        return load_image_file(path, target_w, target_h, true);
+    }
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
+        let bytes = fs::read(path).ok()?;
+        let tree = usvg::Tree::from_data(&bytes, &usvg::Options::default()).ok()?;
+        let svg_sz = tree.size();
+        let src_w = svg_sz.width().max(1.0);
+        let src_h = svg_sz.height().max(1.0);
+        let (rw, rh) = match fill {
+            WallpaperFill::Stretch => (target_w, target_h),
+            WallpaperFill::Fit => {
+                let s = (target_w as f32 / src_w).min(target_h as f32 / src_h);
+                (
+                    (src_w * s).round().max(1.0) as i32,
+                    (src_h * s).round().max(1.0) as i32,
+                )
+            }
+            WallpaperFill::Center => (src_w.round().max(1.0) as i32, src_h.round().max(1.0) as i32),
+            WallpaperFill::Fill => unreachable!(),
+        };
+        let rendered = render_svg_bytes(&bytes, rw, rh, None)?;
+        return Some(composite_premul_centered(&rendered, target_w, target_h, bg));
+    }
+
+    let dyn_img = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .decode()
+        .ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let src_w = rgba.width() as i32;
+    let src_h = rgba.height() as i32;
+    if src_w <= 0 || src_h <= 0 {
+        return None;
+    }
+
+    let fg_rgba = match fill {
+        WallpaperFill::Stretch => {
+            if src_w == target_w && src_h == target_h {
+                rgba
+            } else {
+                image::imageops::resize(&rgba, target_w as u32, target_h as u32, FilterType::Triangle)
+            }
+        }
+        WallpaperFill::Fit => {
+            let s = (target_w as f32 / src_w as f32).min(target_h as f32 / src_h as f32);
+            let sw = (src_w as f32 * s).round().max(1.0) as u32;
+            let sh = (src_h as f32 * s).round().max(1.0) as u32;
+            if sw == rgba.width() && sh == rgba.height() {
+                rgba
+            } else {
+                image::imageops::resize(&rgba, sw, sh, FilterType::Triangle)
+            }
+        }
+        WallpaperFill::Center => rgba,
+        WallpaperFill::Fill => unreachable!(),
+    };
+
+    let fg = rgba_to_premul_bgra(fg_rgba)?;
+    Some(composite_premul_centered(&fg, target_w, target_h, bg))
 }
 
 /// Resolves asset files (wallpapers, avatars, icon themes) across local dev workspace and `/usr/share`.
@@ -538,5 +666,39 @@ mod tests {
         let decoded = image::load_from_memory(&encoded).expect("decode png").to_rgba8();
         assert_eq!(decoded.dimensions(), (2, 2));
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 128, 255]);
+    }
+
+    #[test]
+    fn loads_wallpaper_in_fill_fit_stretch_and_center_modes() {
+        let mut rgba = Vec::with_capacity(8 * 4 * 4);
+        for _ in 0..(8 * 4) {
+            rgba.extend_from_slice(&[240, 80, 20, 255]);
+        }
+        let path = std::env::temp_dir().join("rageos-wp-modes-test.png");
+        save_rgba_png(&path, 8, 4, &rgba, false).expect("save test wallpaper");
+        let bg = Color::from_rgb_hex(0x102030);
+
+        // Fill & Stretch produce exact target dimensions filled by image
+        let filled = load_wallpaper_file(&path, 16, 16, WallpaperFill::Fill, bg).unwrap();
+        let stretched = load_wallpaper_file(&path, 16, 16, WallpaperFill::Stretch, bg).unwrap();
+        assert_eq!((filled.width, filled.height), (16, 16));
+        assert_eq!((stretched.width, stretched.height), (16, 16));
+        assert_eq!(&stretched.data[0..4], &[20, 80, 240, 255]);
+
+        // Fit 8x4 into 16x16 scales cleanly to 16x8 centered vertically with letterbox bg at top/bottom
+        let fitted = load_wallpaper_file(&path, 16, 16, WallpaperFill::Fit, bg).unwrap();
+        assert_eq!((fitted.width, fitted.height), (16, 16));
+        assert_eq!(&fitted.data[0..4], &[0x30, 0x20, 0x10, 255]);
+        let center_idx = (8 * 16 + 8) * 4;
+        assert_eq!(&fitted.data[center_idx..center_idx + 4], &[20, 80, 240, 255]);
+
+        // Center keeps native 8x4 unscaled inside 16x16, padded with bg at (0, 0) and (2, 8)
+        let centered = load_wallpaper_file(&path, 16, 16, WallpaperFill::Center, bg).unwrap();
+        assert_eq!((centered.width, centered.height), (16, 16));
+        let edge_idx = (8 * 16 + 2) * 4;
+        assert_eq!(&centered.data[edge_idx..edge_idx + 4], &[0x30, 0x20, 0x10, 255]);
+        assert_eq!(&centered.data[center_idx..center_idx + 4], &[20, 80, 240, 255]);
+
+        let _ = fs::remove_file(&path);
     }
 }

@@ -295,6 +295,27 @@ impl Default for ShellMetrics {
     }
 }
 
+/// Desktop wallpaper scaling / framing mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WallpaperFill {
+    #[default]
+    Fill = 0,
+    Fit = 1,
+    Stretch = 2,
+    Center = 3,
+}
+
+impl WallpaperFill {
+    pub fn from_index(idx: u8) -> Self {
+        match idx {
+            1 => Self::Fit,
+            2 => Self::Stretch,
+            3 => Self::Center,
+            _ => Self::Fill,
+        }
+    }
+}
+
 /// Desktop behavior preferences synchronized between Settings, Daemons, and Compositor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DesktopPrefs {
@@ -318,6 +339,8 @@ pub struct DesktopPrefs {
     pub tap_to_click: bool,
     pub pointer_speed: u8,
     pub display_scale_pct: u16,
+    /// `0` = Fill, `1` = Fit, `2` = Stretch, `3` = Center.
+    pub wallpaper_fill: u8,
 }
 
 impl Default for DesktopPrefs {
@@ -341,6 +364,7 @@ impl Default for DesktopPrefs {
             tap_to_click: true,
             pointer_speed: 50,
             display_scale_pct: 100,
+            wallpaper_fill: 0,
         }
     }
 }
@@ -396,7 +420,7 @@ pub fn theme_config_path() -> Option<std::path::PathBuf> {
 /// Serializes `RageTheme` into the canonical key=value `theme.conf` format.
 pub fn serialize_theme_conf(theme: &RageTheme) -> String {
     format!(
-        "dark_mode={}\naccent={}\ndock_floating={}\ndock_auto_hide={}\ndock_magnify={}\ndock_icon_size={}\nbuttons_left={}\ncolored_window_controls={}\nwallpaper={}\nshow_battery={}\nshow_battery_pct={}\nshow_input_name={}\nshow_wifi={}\nshow_search={}\nclock_24h={}\ndnd_enabled={}\nnotif_banners={}\nnotif_lockscreen={}\nnotif_lockscreen_mode={}\nnotif_duration_secs={}\nnotif_sound={}\nnight_color={}\nreduce_transparency={}\nnatural_scroll={}\ntap_to_click={}\npointer_speed={}\ndisplay_scale_pct={}\n",
+        "dark_mode={}\naccent={}\ndock_floating={}\ndock_auto_hide={}\ndock_magnify={}\ndock_icon_size={}\nbuttons_left={}\ncolored_window_controls={}\nwallpaper={}\nwallpaper_fill={}\nshow_battery={}\nshow_battery_pct={}\nshow_input_name={}\nshow_wifi={}\nshow_search={}\nclock_24h={}\ndnd_enabled={}\nnotif_banners={}\nnotif_lockscreen={}\nnotif_lockscreen_mode={}\nnotif_duration_secs={}\nnotif_sound={}\nnight_color={}\nreduce_transparency={}\nnatural_scroll={}\ntap_to_click={}\npointer_speed={}\ndisplay_scale_pct={}\n",
         matches!(theme.mode, ThemeMode::Dark),
         theme.accent as u8,
         matches!(theme.shell.dock_style, DockStyle::Floating),
@@ -406,6 +430,7 @@ pub fn serialize_theme_conf(theme: &RageTheme) -> String {
         matches!(theme.shell.buttons_side, WindowButtonsSide::Left),
         theme.geometry.colored_window_controls,
         theme.wallpaper_path,
+        theme.prefs.wallpaper_fill.min(3),
         theme.prefs.show_battery,
         theme.prefs.show_battery_pct,
         theme.prefs.show_input_name,
@@ -507,6 +532,11 @@ pub fn parse_theme_conf(raw: &str) -> RageTheme {
             "display_scale_pct" => {
                 if let Ok(pct) = val.parse::<u16>() {
                     theme.prefs.display_scale_pct = pct.clamp(100, 200);
+                }
+            }
+            "wallpaper_fill" => {
+                if let Ok(m) = val.parse::<u8>() {
+                    theme.prefs.wallpaper_fill = m.min(3);
                 }
             }
             _ => {}
@@ -690,6 +720,125 @@ pub fn is_notif_app_muted(muted: &[String], desktop_entry: &str, app_name: &str)
     })
 }
 
+/// Returns the user directory storing imported custom wallpapers (`~/.local/share/rageos/wallpapers`).
+pub fn custom_wallpapers_dir() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_DATA_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share"))
+        })?;
+    Some(base.join("rageos").join("wallpapers"))
+}
+
+/// Returns `true` when `path` has a supported wallpaper image extension (`png`, `jpg`, `jpeg`, `webp`, `svg`).
+pub fn is_supported_wallpaper_path(path: &std::path::Path) -> bool {
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "webp" | "svg")
+}
+
+/// Lists custom wallpaper image files in `dir`, ordered newest-first.
+pub fn list_custom_wallpapers_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut items: Vec<(u64, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if !p.is_file() || !is_supported_wallpaper_path(&p) {
+                return None;
+            }
+            let mtime = e
+                .metadata()
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Some((mtime, p))
+        })
+        .collect();
+    items.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    items.into_iter().map(|(_, p)| p).collect()
+}
+
+/// Lists imported custom wallpapers from `~/.local/share/rageos/wallpapers`.
+pub fn list_custom_wallpapers() -> Vec<std::path::PathBuf> {
+    custom_wallpapers_dir()
+        .map(|d| list_custom_wallpapers_in(&d))
+        .unwrap_or_default()
+}
+
+/// Imports a user-selected image into `dir` so custom wallpapers persist even if the source is moved/deleted.
+pub fn import_custom_wallpaper_to(
+    dir: &std::path::Path,
+    src: &std::path::Path,
+) -> std::io::Result<std::path::PathBuf> {
+    if !src.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "wallpaper image not found",
+        ));
+    }
+    if !is_supported_wallpaper_path(src) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "unsupported wallpaper format",
+        ));
+    }
+    std::fs::create_dir_all(dir)?;
+    let canon_dir = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let canon_src = std::fs::canonicalize(src).unwrap_or_else(|_| src.to_path_buf());
+    if canon_src.parent().is_some_and(|p| p == canon_dir) {
+        return Ok(canon_src);
+    }
+    let stem = src
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("wallpaper");
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("png")
+        .to_ascii_lowercase();
+    let src_len = std::fs::metadata(src)?.len();
+    for idx in 0..1000u32 {
+        let name = if idx == 0 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-{idx}.{ext}")
+        };
+        let candidate = canon_dir.join(name);
+        if candidate.exists() {
+            if std::fs::metadata(&candidate)
+                .map(|m| m.len() == src_len)
+                .unwrap_or(false)
+                && std::fs::read(&candidate).ok() == std::fs::read(src).ok()
+            {
+                return Ok(candidate);
+            }
+            continue;
+        }
+        std::fs::copy(src, &candidate)?;
+        return Ok(candidate);
+    }
+    Err(std::io::Error::other("could not allocate custom wallpaper filename"))
+}
+
+/// Imports a user-selected image into `~/.local/share/rageos/wallpapers`.
+pub fn import_custom_wallpaper(src: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
+    let dir = custom_wallpapers_dir().ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::NotFound, "home directory unavailable")
+    })?;
+    import_custom_wallpaper_to(&dir, src)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -770,5 +919,57 @@ mod tests {
         assert_eq!((spacing.small, spacing.medium, spacing.large), (6.0, 9.0, 12.0));
 
         let _ = load_greeter_theme();
+    }
+
+    #[test]
+    fn imports_lists_and_deduplicates_custom_wallpapers() {
+        let base = std::env::temp_dir().join("rage_theme_custom_wp_test");
+        let _ = std::fs::remove_dir_all(&base);
+        let src_dir = base.join("src");
+        let wp_dir = base.join("wallpapers");
+        std::fs::create_dir_all(&src_dir).unwrap();
+
+        let img1 = src_dir.join("sunset.png");
+        let img2 = src_dir.join("sunset_copy.png");
+        let bad = src_dir.join("notes.txt");
+        std::fs::write(&img1, b"png-bytes-1").unwrap();
+        std::fs::write(&img2, b"png-bytes-1").unwrap();
+        std::fs::write(&bad, b"text").unwrap();
+
+        assert!(is_supported_wallpaper_path(&img1));
+        assert!(!is_supported_wallpaper_path(&bad));
+        assert!(import_custom_wallpaper_to(&wp_dir, &bad).is_err());
+
+        let dst1 = import_custom_wallpaper_to(&wp_dir, &img1).unwrap();
+        assert!(dst1.is_file());
+        // Importing an already-imported file is a no-op
+        assert_eq!(import_custom_wallpaper_to(&wp_dir, &dst1).unwrap(), dst1);
+
+        let listed = list_custom_wallpapers_in(&wp_dir);
+        assert_eq!(listed, vec![dst1.clone()]);
+
+        // Importing a second image creates a distinct file in wp_dir
+        let img3 = src_dir.join("sunset.png");
+        std::fs::write(&img3, b"png-bytes-2-different").unwrap();
+        let dst2 = import_custom_wallpaper_to(&wp_dir, &img3).unwrap();
+        assert_ne!(dst2, dst1);
+        assert_eq!(list_custom_wallpapers_in(&wp_dir).len(), 2);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn wallpaper_fill_roundtrips_and_clamps_in_theme_conf() {
+        for mode in 0..=3_u8 {
+            let mut theme = RageTheme::default();
+            theme.prefs.wallpaper_fill = mode;
+            let raw = serialize_theme_conf(&theme);
+            let parsed = parse_theme_conf(&raw);
+            assert_eq!(parsed.prefs.wallpaper_fill, mode);
+            assert_eq!(WallpaperFill::from_index(parsed.prefs.wallpaper_fill) as u8, mode);
+        }
+        let clamped = parse_theme_conf("wallpaper_fill=99\n");
+        assert_eq!(clamped.prefs.wallpaper_fill, 3);
+        assert_eq!(WallpaperFill::from_index(99), WallpaperFill::Fill);
     }
 }

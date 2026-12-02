@@ -2689,6 +2689,9 @@ impl FilesApp {
                 if is_archive {
                     items.push(("Extract Here".into(), false));
                 }
+                if !item.is_dir && rage_theme::is_supported_wallpaper_path(&item.path) {
+                    items.push(("Set as Wallpaper".into(), false));
+                }
             }
             items.push(("Open in Terminal".into(), false));
             if is_dir_single {
@@ -4120,6 +4123,16 @@ impl RageApp for FilesApp {
                     "Extract Here" => {
                         if let Some(item) = self.selected_item().cloned() {
                             self.start_extract(item.path);
+                        }
+                    }
+                    "Set as Wallpaper" => {
+                        if let Some(item) = self.selected_item().cloned() {
+                            if rage_theme::is_supported_wallpaper_path(&item.path) {
+                                let stored = rage_theme::import_custom_wallpaper(&item.path)
+                                    .unwrap_or_else(|_| item.path.clone());
+                                rage_ui::set_desktop_wallpaper(&stored.to_string_lossy());
+                                self.status = format!("Wallpaper set to {}", item.name);
+                            }
                         }
                     }
                     "Open in Terminal" => {

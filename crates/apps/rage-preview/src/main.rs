@@ -366,6 +366,14 @@ impl RageApp for PreviewApp {
                     } else {
                         ctx_menu_disabled("Copy File Path")
                     },
+                    if self
+                        .current_path()
+                        .is_some_and(|p| rage_theme::is_supported_wallpaper_path(p))
+                    {
+                        ("Set as Wallpaper".into(), false)
+                    } else {
+                        ctx_menu_disabled("Set as Wallpaper")
+                    },
                 ],
             });
         }
@@ -496,6 +504,16 @@ impl RageApp for PreviewApp {
                     9 => {
                         if let Some(p) = self.current_path() {
                             clipboard_set(&p.display().to_string());
+                        }
+                    }
+                    10 => {
+                        if let Some(p) = self
+                            .current_path()
+                            .filter(|p| rage_theme::is_supported_wallpaper_path(p))
+                        {
+                            let stored = rage_theme::import_custom_wallpaper(p)
+                                .unwrap_or_else(|_| p.to_path_buf());
+                            rage_ui::set_desktop_wallpaper(&stored.to_string_lossy());
                         }
                     }
                     _ => {}

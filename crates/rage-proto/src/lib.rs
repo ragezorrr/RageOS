@@ -103,6 +103,7 @@ pub struct ThemeSnapshot {
     pub tap_to_click: bool,
     pub pointer_speed: u8,
     pub display_scale_pct: u16,
+    pub wallpaper_fill: u8,
 }
 
 impl From<&rage_theme::RageTheme> for ThemeSnapshot {
@@ -135,6 +136,7 @@ impl From<&rage_theme::RageTheme> for ThemeSnapshot {
             tap_to_click: theme.prefs.tap_to_click,
             pointer_speed: theme.prefs.pointer_speed,
             display_scale_pct: theme.prefs.display_scale_pct,
+            wallpaper_fill: theme.prefs.wallpaper_fill.min(3),
         }
     }
 }

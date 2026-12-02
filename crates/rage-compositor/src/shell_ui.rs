@@ -180,16 +180,16 @@ impl TopBarRegions {
     }
 }
 
-/// Optional 96px top protective scrim preventing bright wallpaper areas from washing out white bar ink.
+/// Optional 96px top protective scrim preventing bright/dark wallpaper areas from washing out bar ink.
 pub fn render_topbar_scrim(width: i32, top_light_fg: bool) -> MemoryRenderBuffer {
     let w = width.max(1);
     let h = 96;
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     const STOPS: [f32; 6] = [1.0, 0.896, 0.648, 0.352, 0.104, 0.0];
     let (rgb, max_a) = if top_light_fg {
-        ((0u8, 0u8, 0u8), 0.36_f32)
+        ((0u8, 0u8, 0u8), 0.34_f32)
     } else {
-        ((255u8, 255u8, 255u8), 0.44_f32)
+        ((255u8, 255u8, 255u8), 0.36_f32)
     };
     for y in 0..h {
         let t = (y as f32 / (h - 1) as f32) * 5.0;
@@ -777,6 +777,7 @@ pub fn compute_dock_mag_layout(
 
 /// Rasterizes Dock squircle icons with smooth raised-cosine magnification, bounce lift,
 /// `4x4` running dots, divider, and bubble tooltip with bottom triangle arrow.
+#[allow(clippy::too_many_arguments)]
 pub fn render_dock_buffer(
     layout: &ShellLayout,
     theme: &RageTheme,
@@ -788,6 +789,7 @@ pub fn render_dock_buffer(
     pressed_idx: Option<usize>,
     bounce_lifts: &[f32],
     dock_hidden_offset: f32,
+    dock_light_fg: bool,
 ) -> MemoryRenderBuffer {
     let w = layout.dock.size.w.max(1) + DOCK_HORIZ_OVERHANG * 2;
     let h = layout.dock.size.h.max(1) + DOCK_TOOLTIP_HEADROOM;
@@ -819,10 +821,10 @@ pub fn render_dock_buffer(
         if slot.is_divider {
             let div_h = ((layout.dock.size.h as f32) * 44.0 / 86.0).round();
             let div_y = DOCK_TOOLTIP_HEADROOM as f32 + (layout.dock.size.h as f32 - div_h) * 0.5 + dock_hidden_offset;
-            let div_col = if matches!(theme.mode, ThemeMode::Dark) {
-                Color::from_rgba8(255, 255, 255, 84)
+            let div_col = if dock_light_fg {
+                Color::from_rgba8(255, 255, 255, 115)
             } else {
-                Color::from_rgba8(28, 32, 40, 68)
+                Color::from_rgba8(28, 32, 40, 82)
             };
             canvas.fill_rounded_rect(cx - 0.5, div_y, 1.0, div_h, 0.5, div_col);
             continue;
@@ -877,12 +879,12 @@ pub fn render_dock_buffer(
         if slot.running && dock_hidden_offset < 18.0 {
             let dot_y = DOCK_TOOLTIP_HEADROOM as f32 + layout.dock.size.h as f32 - 6.5 + dock_hidden_offset;
             if dot_y < h as f32 - 2.0 {
-                let dot_col = if matches!(theme.mode, ThemeMode::Dark) {
-                    Color::from_rgba8(255, 255, 255, 215)
+                if dock_light_fg {
+                    canvas.fill_circle(cx, dot_y, 2.8, Color::from_rgba8(0, 0, 0, 52));
+                    canvas.fill_circle(cx, dot_y, 2.1, Color::from_rgba8(255, 255, 255, 232));
                 } else {
-                    Color::from_rgba8(32, 34, 42, 200)
-                };
-                canvas.fill_circle(cx, dot_y, 2.1, dot_col);
+                    canvas.fill_circle(cx, dot_y, 2.1, Color::from_rgba8(32, 34, 42, 210));
+                }
             }
         }
     }

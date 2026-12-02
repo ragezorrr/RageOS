@@ -22,10 +22,10 @@ use rage_sys::{
     trash::{empty_trash, list_trash},
 };
 use rage_proto::NotificationRecord;
-use rage_theme::{DockStyle, RageTheme, ThemeMode};
+use rage_theme::{Color, DockStyle, RageTheme, ThemeMode, WallpaperFill};
 use rage_ui::{
-    clipboard_set_png_file, image_dimensions, load_image_file, resolve_asset_path, AuthModel,
-    FontCache, IconKind, PremulImage, Rect, UiInteraction,
+    clipboard_set_png_file, image_dimensions, load_image_file, load_wallpaper_file,
+    resolve_asset_path, AuthModel, FontCache, IconKind, PremulImage, Rect, UiInteraction,
 };
 use smithay::{
     backend::{
@@ -599,6 +599,7 @@ pub struct ShellModel {
     pub wifi_networks: Vec<WifiNetworkEntry>,
     pub top_light_fg: bool,
     pub top_gradient: bool,
+    pub dock_light_fg: bool,
     pub wifi_enabled: bool,
     pub wifi_connected: bool,
     pub ethernet_connected: bool,
@@ -653,6 +654,7 @@ impl Default for ShellModel {
             wifi_networks: Vec::new(),
             top_light_fg: true,
             top_gradient: true,
+            dock_light_fg: false,
             wifi_enabled: true,
             wifi_connected: net.wifi_connected,
             ethernet_connected: net.ethernet_connected,
@@ -989,7 +991,7 @@ pub struct ShellState {
     screenshot_preview_id: Id,
     wallpaper_elem: Option<PixelShaderElement>,
     wallpaper_buf: Option<MemoryRenderBuffer>,
-    wallpaper_loaded_key: (String, Size<i32, Logical>, bool),
+    wallpaper_loaded_key: (String, Size<i32, Logical>, bool, u8, u16, bool, bool),
     topbar_scrim_buf: Option<MemoryRenderBuffer>,
     user_avatar: Option<PremulImage>,
     dock_shadow_elem: Option<PixelShaderElement>,
@@ -1552,7 +1554,7 @@ impl ShellState {
             screenshot_preview_id: Id::new(),
             wallpaper_elem: None,
             wallpaper_buf: None,
-            wallpaper_loaded_key: (String::new(), Size::from((0, 0)), false),
+            wallpaper_loaded_key: (String::new(), Size::from((0, 0)), false, 0, 100, false, true),
             topbar_scrim_buf: None,
             user_avatar,
             dock_shadow_elem: None,
@@ -4288,28 +4290,65 @@ impl ShellState {
 
     fn ensure_wallpaper_loaded(&mut self, theme: &RageTheme) {
         let is_dark = matches!(theme.mode, ThemeMode::Dark);
-        let key = (theme.wallpaper_path.clone(), self.output_size, is_dark);
+        let fill_idx = theme.prefs.wallpaper_fill.min(3);
+        let scale_pct = theme.prefs.display_scale_pct.clamp(100, 200);
+        let floating = matches!(theme.shell.dock_style, DockStyle::Floating);
+        let reduce_transparency = theme.prefs.reduce_transparency;
+        let key = (
+            theme.wallpaper_path.clone(),
+            self.output_size,
+            is_dark,
+            fill_idx,
+            scale_pct,
+            reduce_transparency,
+            floating,
+        );
         if self.wallpaper_loaded_key == key {
             return;
         }
         self.wallpaper_loaded_key = key;
         self.wallpaper_buf = None;
         self.topbar_scrim_buf = None;
+        self.mark_backdrop_dirty();
+        self.topbar_dirty = true;
+        self.dock_dirty = true;
+        self.ui_dirty = true;
+
+        let scale = scale_pct as f64 / 100.0;
+        let phys_w = ((self.output_size.w.max(1) as f64) * scale).round().max(1.0) as i32;
+        let phys_h = ((self.output_size.h.max(1) as f64) * scale).round().max(1.0) as i32;
+        let letterbox_bg = if is_dark {
+            Color::from_rgb_hex(0x0D0E12)
+        } else {
+            Color::from_rgb_hex(0x14151A)
+        };
+        let fill = WallpaperFill::from_index(fill_idx);
+
         if let Some(path) = resolve_asset_path("wallpapers", &theme.wallpaper_path) {
-            if let Some(img) = load_image_file(
-                &path,
-                self.output_size.w.max(1),
-                self.output_size.h.max(1),
-                true,
-            ) {
-                let (light_fg, gradient) = analyze_wallpaper_top_strip(&img, theme.shell.topbar_height);
-                self.model.top_gradient = gradient;
-                if gradient {
-                    self.model.top_light_fg = light_fg;
-                    self.topbar_scrim_buf = Some(render_topbar_scrim(self.output_size.w, light_fg));
-                } else {
+            if let Some(img) = load_wallpaper_file(&path, phys_w, phys_h, fill, letterbox_bg) {
+                let strip_h_phys =
+                    ((theme.shell.topbar_height as f64) * scale).round().max(1.0) as i32;
+                let dock_h_phys =
+                    ((theme.shell.dock_height as f64) * scale).round().max(1.0) as i32;
+                if reduce_transparency {
                     self.model.top_light_fg = is_dark;
+                    self.model.top_gradient = false;
+                } else {
+                    let (light_fg, gradient) = analyze_wallpaper_top_strip(&img, strip_h_phys);
+                    self.model.top_light_fg = light_fg;
+                    self.model.top_gradient = gradient;
+                    if gradient {
+                        self.topbar_scrim_buf =
+                            Some(render_topbar_scrim(self.output_size.w, light_fg));
+                    }
                 }
+                self.model.dock_light_fg = analyze_wallpaper_dock_strip(
+                    &img,
+                    dock_h_phys,
+                    is_dark,
+                    floating,
+                    reduce_transparency,
+                );
                 self.wallpaper_buf = Some(MemoryRenderBuffer::from_slice(
                     &img.data,
                     Fourcc::Argb8888,
@@ -4318,11 +4357,12 @@ impl ShellState {
                     Transform::Normal,
                     None,
                 ));
+                return;
             }
-        } else {
-            self.model.top_light_fg = is_dark;
-            self.model.top_gradient = false;
         }
+        self.model.top_light_fg = is_dark;
+        self.model.top_gradient = false;
+        self.model.dock_light_fg = is_dark;
     }
 
     pub fn sync_theme_and_size(&mut self, theme: &RageTheme, output_size: Size<i32, Logical>) {
@@ -4539,7 +4579,7 @@ impl ShellState {
                 buf,
                 None,
                 None,
-                None,
+                Some(self.output_size),
                 Kind::Unspecified,
             ) {
                 return Some(ShellRenderElement::Ui(elem));
@@ -7691,6 +7731,7 @@ impl ShellState {
                 self.dock_pressed_idx,
                 &bounce_lifts,
                 self.dock_hide_offset,
+                self.model.dock_light_fg,
             ));
             self.dock_dirty = false;
         }
@@ -8351,7 +8392,7 @@ impl ShellState {
                     scrim,
                     None,
                     None,
-                    None,
+                    Some(Size::from((self.output_size.w.max(1), 96))),
                     Kind::Unspecified,
                 ) {
                     out.push(ShellRenderElement::Ui(elem));
@@ -8948,10 +8989,17 @@ fn dock_slot_key(slot: &DockSlot) -> Option<String> {
 fn analyze_wallpaper_top_strip(img: &PremulImage, strip_h: i32) -> (bool, bool) {
     let w = img.width.max(1);
     let h = strip_h.clamp(1, img.height.max(1));
-    let mut lum_sum = 0.0_f64;
-    let mut lum_count = 0_u64;
+    let left_end = (w as f64 * 0.40).round() as i32;
+    let right_start = (w as f64 * 0.60).round() as i32;
+
+    let mut all_sum = 0.0_f64;
+    let mut all_cnt = 0_u64;
+    let mut left_sum = 0.0_f64;
+    let mut left_cnt = 0_u64;
+    let mut right_sum = 0.0_f64;
+    let mut right_cnt = 0_u64;
     let mut detail_sum = 0.0_f64;
-    let mut detail_count = 0_u64;
+    let mut detail_cnt = 0_u64;
 
     let luma_at = |x: i32, y: i32| -> f64 {
         let idx = ((y * img.width + x) * 4) as usize;
@@ -8964,25 +9012,80 @@ fn analyze_wallpaper_top_strip(img: &PremulImage, strip_h: i32) -> (bool, bool) 
     for y in (0..h).step_by(2) {
         for x in (0..w).step_by(4) {
             let l = luma_at(x, y);
-            lum_sum += l;
-            lum_count += 1;
+            all_sum += l;
+            all_cnt += 1;
+            if x < left_end {
+                left_sum += l;
+                left_cnt += 1;
+            } else if x >= right_start {
+                right_sum += l;
+                right_cnt += 1;
+            }
             if x + 4 < w && y + 2 < h {
                 let d = (l - luma_at(x + 4, y)).abs() + (l - luma_at(x, y + 2)).abs();
                 detail_sum += d * 0.5;
-                detail_count += 1;
+                detail_cnt += 1;
             }
         }
     }
 
-    let avg_lum = if lum_count > 0 { lum_sum / lum_count as f64 } else { 0.0 };
-    let avg_detail = if detail_count > 0 {
-        detail_sum / detail_count as f64
+    let all_lum = if all_cnt > 0 { all_sum / all_cnt as f64 } else { 0.0 };
+    let left_lum = if left_cnt > 0 { left_sum / left_cnt as f64 } else { all_lum };
+    let right_lum = if right_cnt > 0 { right_sum / right_cnt as f64 } else { all_lum };
+    let zone_cnt = left_cnt + right_cnt;
+    let zones_lum = if zone_cnt > 0 {
+        (left_sum + right_sum) / zone_cnt as f64
+    } else {
+        all_lum
+    };
+    let min_zone_lum = left_lum.min(right_lum);
+    let contrast_span = (left_lum - right_lum).abs();
+    let avg_detail = if detail_cnt > 0 {
+        detail_sum / detail_cnt as f64
     } else {
         0.0
     };
-    let light_fg = avg_lum < 165.0 || avg_detail > 14.0;
-    let gradient = avg_detail > 8.0 || (avg_lum > 110.0 && avg_lum < 195.0);
-    (light_fg, gradient)
+    let light_fg = zones_lum < 155.0
+        || min_zone_lum < 115.0
+        || avg_detail > 12.0
+        || (contrast_span > 70.0 && zones_lum < 185.0);
+    (light_fg, true)
+}
+
+fn analyze_wallpaper_dock_strip(
+    img: &PremulImage,
+    dock_h_phys: i32,
+    is_dark: bool,
+    floating: bool,
+    reduce_transparency: bool,
+) -> bool {
+    if reduce_transparency || !floating {
+        return is_dark;
+    }
+    if is_dark {
+        return true;
+    }
+    let w = img.width.max(1);
+    let h = img.height.max(1);
+    let x0 = (w / 4).clamp(0, w - 1);
+    let x1 = ((3 * w) / 4).max(x0 + 1).min(w);
+    let y0 = (h - dock_h_phys - 16).clamp(0, h - 1);
+
+    let mut lum_sum = 0.0_f64;
+    let mut lum_cnt = 0_u64;
+    for y in (y0..h).step_by(2) {
+        for x in (x0..x1).step_by(4) {
+            let idx = ((y * w + x) * 4) as usize;
+            if let Some(px) = img.data.get(idx..idx + 4) {
+                let l = 0.2126 * px[2] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[0] as f64;
+                lum_sum += l;
+                lum_cnt += 1;
+            }
+        }
+    }
+    let avg_lum = if lum_cnt > 0 { lum_sum / lum_cnt as f64 } else { 255.0 };
+    let effective_lum = avg_lum * 0.90 + 255.0 * 0.10;
+    effective_lum < 155.0
 }
 
 fn resolve_user_avatar_path() -> Option<String> {
@@ -10744,6 +10847,42 @@ mod tests {
             }
             let _ = rage_ui::save_rgba_png(std::path::Path::new(&path), 1280, 800, &pixels, false);
         }
+    }
+
+    #[test]
+    fn analyzes_topbar_and_dock_contrast_from_wallpaper_regions() {
+        let mk_img = |w: i32, h: i32, fill_fn: &dyn Fn(i32, i32) -> [u8; 3]| -> PremulImage {
+            let mut data = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let rgb = fill_fn(x, y);
+                    data.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
+                }
+            }
+            PremulImage { width: w, height: h, data }
+        };
+
+        // 1. Dark smooth top & dark bottom -> white fg for both topbar & floating light dock
+        let dark_smooth = mk_img(100, 100, &|_, _| [20, 40, 70]);
+        assert_eq!(analyze_wallpaper_top_strip(&dark_smooth, 32), (true, true));
+        assert!(analyze_wallpaper_dock_strip(&dark_smooth, 68, false, true, false));
+        assert!(!analyze_wallpaper_dock_strip(&dark_smooth, 68, false, false, false));
+        assert!(!analyze_wallpaper_dock_strip(&dark_smooth, 68, false, true, true));
+
+        // 2. Bright center + dark corners in top strip -> left/right corner sampling picks white fg
+        let split_top = mk_img(100, 100, &|x, _| {
+            if (38..62).contains(&x) {
+                [255, 220, 120]
+            } else {
+                [25, 45, 75]
+            }
+        });
+        assert_eq!(analyze_wallpaper_top_strip(&split_top, 32), (true, true));
+
+        // 3. Uniformly bright smooth wallpaper -> dark ink for both topbar & dock
+        let bright_smooth = mk_img(100, 100, &|_, _| [240, 244, 248]);
+        assert_eq!(analyze_wallpaper_top_strip(&bright_smooth, 32), (false, true));
+        assert!(!analyze_wallpaper_dock_strip(&bright_smooth, 68, false, true, false));
     }
 }
 

@@ -395,6 +395,7 @@ impl RageState {
                 tap_to_click: snap.tap_to_click,
                 pointer_speed: snap.pointer_speed,
                 display_scale_pct: snap.display_scale_pct,
+                wallpaper_fill: snap.wallpaper_fill.min(3),
             };
             if (snap.natural_scroll, snap.tap_to_click, snap.pointer_speed) != prev_input {
                 self.input_prefs_dirty = true;

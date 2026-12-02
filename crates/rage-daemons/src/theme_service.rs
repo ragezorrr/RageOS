@@ -323,6 +323,15 @@ impl ThemeService {
             .await
     }
 
+    async fn set_wallpaper_fill(
+        &self,
+        mode: u8,
+        #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.update_and_emit(&ctxt, |g| g.prefs.wallpaper_fill = mode.min(3))
+            .await
+    }
+
     #[zbus(signal)]
     async fn theme_changed(ctxt: &SignalEmitter<'_>, snapshot: ThemeSnapshot) -> zbus::Result<()>;
 }
@@ -412,6 +421,7 @@ mod tests {
         theme.prefs.night_color = true;
         theme.prefs.pointer_speed = 72;
         theme.prefs.display_scale_pct = 125;
+        theme.prefs.wallpaper_fill = 2;
 
         let encoded = serialize_theme_conf(&theme);
         let decoded = parse_theme_conf(&encoded);
@@ -424,5 +434,6 @@ mod tests {
         assert!(decoded.prefs.night_color);
         assert_eq!(decoded.prefs.pointer_speed, 72);
         assert_eq!(decoded.prefs.display_scale_pct, 125);
+        assert_eq!(decoded.prefs.wallpaper_fill, 2);
     }
 }

@@ -11,9 +11,9 @@ use rage_sys::system_info::{
     current_date_and_time, current_username, is_wifi_connected, list_local_users,
     read_battery_status,
 };
-use rage_theme::{load_greeter_theme, Color, RageTheme};
+use rage_theme::{load_greeter_theme, Color, RageTheme, ThemeMode, WallpaperFill};
 use rage_ui::{
-    apply_theme_snapshot, load_image_file, render_auth_screen, resolve_asset_path, run_app,
+    apply_theme_snapshot, load_wallpaper_file, render_auth_screen, resolve_asset_path, run_app,
     AuthClickAction, AuthHitRegions, AuthModel, Canvas, FontCache, KeyInput, PremulImage, RageApp,
     ThemeSnapshot, UiContext, UiInteraction, Widget, WidgetAction,
 };
@@ -66,8 +66,14 @@ impl GreeterApp {
             return;
         }
         self.cached_size = (w, h);
+        let bg = if matches!(self.theme.mode, ThemeMode::Dark) {
+            Color::from_rgb_hex(0x0D0E12)
+        } else {
+            Color::from_rgb_hex(0x14151A)
+        };
+        let fill = WallpaperFill::from_index(self.theme.prefs.wallpaper_fill);
         self.wallpaper = resolve_asset_path("wallpapers", &self.theme.wallpaper_path)
-            .and_then(|p| load_image_file(&p, w.max(1), h.max(1), true));
+            .and_then(|p| load_wallpaper_file(&p, w.max(1), h.max(1), fill, bg));
     }
 
     fn attempt_login(&mut self) {
@@ -115,8 +121,9 @@ impl RageApp for GreeterApp {
 
     fn on_theme_sync(&mut self, snap: ThemeSnapshot) {
         let prev_wp = self.theme.wallpaper_path.clone();
+        let prev_fill = self.theme.prefs.wallpaper_fill;
         apply_theme_snapshot(&mut self.theme, &snap);
-        if self.theme.wallpaper_path != prev_wp {
+        if self.theme.wallpaper_path != prev_wp || self.theme.prefs.wallpaper_fill != prev_fill {
             self.cached_size = (0, 0);
         }
     }
