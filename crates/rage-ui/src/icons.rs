@@ -229,6 +229,8 @@ impl IconKind {
             | Self::Store
             | Self::Stopwatch
             | Self::Timer
+            | Self::Battery
+            | Self::BatteryCharging
             | Self::Clear => &[],
             _ => self.xdg_names(),
         }
@@ -658,9 +660,19 @@ pub fn draw_glyph_icon(
             }
         }
         IconKind::Battery | IconKind::BatteryCharging => {
-            canvas.stroke_rounded_rect(cx - r * 0.85, cy - r * 0.45, r * 1.55, r * 0.9, 2.5, 1.3, color);
-            canvas.fill_rounded_rect(cx - r * 0.65, cy - r * 0.25, r * 1.1, r * 0.5, 1.2, color);
-            canvas.fill_rounded_rect(cx + r * 0.74, cy - r * 0.2, r * 0.18, r * 0.4, 0.8, color);
+            let bw = r * 1.88;
+            let bh = r * 0.98;
+            canvas.draw_battery_glyph(
+                cx - bw * 0.54,
+                cy - bh * 0.5,
+                bw,
+                bh,
+                1.0,
+                matches!(kind, IconKind::BatteryCharging),
+                color.with_alpha(color.a * 0.52),
+                color.with_alpha(color.a * 0.36),
+                color,
+            );
         }
         IconKind::DarkMode => {
             canvas.fill_circle(cx, cy, r * 0.68, color);

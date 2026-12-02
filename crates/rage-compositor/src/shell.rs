@@ -7455,23 +7455,14 @@ mod tests {
         assert!(!shell.model.show_battery_pct);
         assert!(!theme.prefs.show_battery_pct);
 
-        // Exercise TopBar rasterizer with capsule fill states, charging bolt, %, Ethernet, DND, and hover
+        // Exercise TopBar rasterizer and verify monochrome AC-full cutout bolt vs low-battery red
         shell.model.show_battery_pct = true;
-        shell.model.battery_charging = true;
-        let (_buf_chg, _) = render_topbar_buffer(
-            &shell.layout,
-            &theme,
-            &mut shell.fonts,
-            &shell.model,
-            ActiveOverlay::ControlCenter,
-            None,
-            None,
-            reg_pct.batt_icon.x + 6.0,
-            12.0,
-        );
+        shell.model.top_light_fg = true;
+        shell.model.battery_pct = 100;
         shell.model.battery_charging = false;
-        shell.model.battery_pct = 15;
-        let (_buf_low, _) = render_topbar_buffer(
+        shell.model.battery_ac_online = true;
+        shell.model.power_profile = "balanced".into();
+        let (ac_px, reg_ac) = crate::shell_ui::rasterize_topbar_pixels(
             &shell.layout,
             &theme,
             &mut shell.fonts,
@@ -7482,6 +7473,47 @@ mod tests {
             0.0,
             0.0,
         );
+        let top_w = shell.layout.topbar.size.w;
+        let rx0 = (reg_ac.batt_icon.x.floor() as i32).max(0);
+        let rx1 = ((reg_ac.batt_icon.x + reg_ac.batt_icon.w).ceil() as i32).min(top_w);
+        let mut has_green_cast = false;
+        for py in 0..shell.layout.topbar.size.h {
+            for px in rx0..rx1 {
+                let i = ((py * top_w + px) * 4) as usize;
+                let (b, g, r, a) = (ac_px[i], ac_px[i + 1], ac_px[i + 2], ac_px[i + 3]);
+                if a > 20 && g > r.saturating_add(20) && g > b.saturating_add(20) {
+                    has_green_cast = true;
+                }
+            }
+        }
+        assert!(!has_green_cast, "AC/full battery capsule must remain monochrome without green tint");
+
+        shell.model.battery_ac_online = false;
+        shell.model.battery_pct = 15;
+        let (low_px, reg_low) = crate::shell_ui::rasterize_topbar_pixels(
+            &shell.layout,
+            &theme,
+            &mut shell.fonts,
+            &shell.model,
+            ActiveOverlay::None,
+            None,
+            None,
+            0.0,
+            0.0,
+        );
+        let lx0 = (reg_low.batt_icon.x.floor() as i32).max(0);
+        let lx1 = ((reg_low.batt_icon.x + reg_low.batt_icon.w).ceil() as i32).min(top_w);
+        let mut has_red = false;
+        for py in 0..shell.layout.topbar.size.h {
+            for px in lx0..lx1 {
+                let i = ((py * top_w + px) * 4) as usize;
+                let (b, g, r, a) = (low_px[i], low_px[i + 1], low_px[i + 2], low_px[i + 3]);
+                if a > 80 && r > g.saturating_add(80) && r > b.saturating_add(80) {
+                    has_red = true;
+                }
+            }
+        }
+        assert!(has_red, "discharging <=20% battery should highlight in red");
     }
 
     #[test]

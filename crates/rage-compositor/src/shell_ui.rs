@@ -234,7 +234,7 @@ fn draw_topbar_overflow_chevrons(
     draw_pair(canvas, 0.0, fg);
 }
 
-/// Draws the pill-shaped battery capsule with dynamic fill %, state color, charging bolt, and optional `%`.
+/// Draws the monochrome capsule battery with inset charge bar, terminal nub, and cutout bolt.
 fn draw_topbar_battery_capsule(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -246,41 +246,26 @@ fn draw_topbar_battery_capsule(
     shadow: Option<Color>,
 ) {
     let pct = model.battery_pct.min(100);
-    let bw = 21.0_f32;
-    let bh = 11.4_f32;
+    let bw = 21.5_f32;
+    let bh = 11.5_f32;
     let cap_y = (cy - bh * 0.5).round();
     let cap_x = if model.show_battery_pct {
         let pct_str = format!("{pct}%");
         let pct_w = fonts.measure_width_tabular(&pct_str, 11.5, false);
-        let tx = r.x + 6.0;
+        let tx = r.x + 5.5;
         if let Some(sh) = shadow {
             canvas.draw_text_tabular(fonts, &pct_str, tx, baseline + 1.0, 11.5, sh, false);
         }
         canvas.draw_text_tabular(fonts, &pct_str, tx, baseline, 11.5, fg, false);
-        (tx + pct_w + 4.5).round()
+        (tx + pct_w + 4.0).round()
     } else {
         (r.x + (r.w - (bw + 2.3)) * 0.5).round()
     };
 
-    let low_discharging = !model.battery_charging && pct <= 20;
+    let on_power = model.battery_charging || model.battery_ac_online;
+    let low_discharging = !on_power && pct <= 20;
     let power_saver = model.power_profile.eq_ignore_ascii_case("power-saver");
-    let rad = 3.5_f32;
-    let track_col = if low_discharging {
-        Color::from_rgba8(255, 59, 48, 92)
-    } else {
-        fg.with_alpha(fg.a * 0.36)
-    };
-    let tip_col = fg.with_alpha(fg.a * 0.48);
 
-    canvas.fill_rounded_rect(cap_x + bw + 0.9, cy - 2.1, 1.5, 4.2, 0.75, tip_col);
-
-    let fill_w = if pct == 0 {
-        0.0
-    } else if pct >= 99 {
-        bw
-    } else {
-        (bw * (pct as f32 / 100.0)).clamp(3.2, bw)
-    };
     let fill_col = if low_discharging {
         Color::from_rgb_hex(0xFF3B30)
     } else if power_saver {
@@ -289,61 +274,31 @@ fn draw_topbar_battery_capsule(
         } else {
             Color::from_rgb_hex(0xD99B00)
         }
-    } else if model.battery_charging {
-        if model.top_light_fg {
-            Color::from_rgb_hex(0x30D158)
-        } else {
-            Color::from_rgb_hex(0x248A3D)
-        }
     } else {
         fg
     };
-
-    if fill_w >= bw {
-        canvas.fill_continuous_rect(cap_x, cap_y, bw, bh, rad, fill_col);
+    let shell_col = if low_discharging {
+        fill_col.with_alpha(0.55)
     } else {
-        if fill_w > 0.0 {
-            canvas.fill_rect_clipped_rounded(
-                cap_x,
-                cap_y,
-                fill_w,
-                bh,
-                cap_x,
-                cap_y,
-                bw,
-                bh,
-                rad,
-                true,
-                fill_col,
-            );
-        }
-        if bw - fill_w > 0.0 {
-            canvas.fill_rect_clipped_rounded(
-                cap_x + fill_w,
-                cap_y,
-                bw - fill_w,
-                bh,
-                cap_x,
-                cap_y,
-                bw,
-                bh,
-                rad,
-                true,
-                track_col,
-            );
-        }
-    }
+        fg.with_alpha(fg.a * 0.52)
+    };
+    let track_col = if low_discharging {
+        Color::from_rgba8(255, 59, 48, 92)
+    } else {
+        fg.with_alpha(fg.a * 0.36)
+    };
 
-    if model.battery_charging {
-        let bx = cap_x + bw * 0.5;
-        let by = cap_y + bh * 0.5;
-        let halo = Color::from_rgba8(0, 0, 0, 145);
-        let bolt = Color::from_rgb_hex(0xFFFFFF);
-        canvas.fill_triangle((bx + 1.0, by - 4.6), (bx - 2.8, by + 0.7), (bx + 0.4, by + 0.7), halo);
-        canvas.fill_triangle((bx - 1.0, by + 4.6), (bx + 2.8, by - 0.7), (bx - 0.4, by - 0.7), halo);
-        canvas.fill_triangle((bx + 0.7, by - 3.9), (bx - 2.2, by + 0.35), (bx + 0.3, by + 0.35), bolt);
-        canvas.fill_triangle((bx - 0.7, by + 3.9), (bx + 2.2, by - 0.35), (bx - 0.3, by - 0.35), bolt);
-    }
+    canvas.draw_battery_glyph(
+        cap_x,
+        cap_y,
+        bw,
+        bh,
+        pct as f32 / 100.0,
+        on_power,
+        shell_col,
+        track_col,
+        fill_col,
+    );
 }
 
 /// Rasterizes the 32px TopBar with adaptive foreground contrast, user avatar, Global Menu,
@@ -360,6 +315,36 @@ pub fn render_topbar_buffer(
     pointer_x: f32,
     pointer_y: f32,
 ) -> (MemoryRenderBuffer, TopBarRegions) {
+    let w = layout.topbar.size.w.max(1);
+    let h = layout.topbar.size.h.max(1);
+    let (pixels, reg) = rasterize_topbar_pixels(
+        layout,
+        theme,
+        fonts,
+        model,
+        overlay,
+        open_menu,
+        user_avatar,
+        pointer_x,
+        pointer_y,
+    );
+    let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+    (buf, reg)
+}
+
+/// Rasterizes the 32px TopBar into a premultiplied ARGB8888 byte buffer alongside hitboxes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rasterize_topbar_pixels(
+    layout: &ShellLayout,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+    model: &ShellModel,
+    overlay: ActiveOverlay,
+    open_menu: Option<&PopupMenu>,
+    user_avatar: Option<&PremulImage>,
+    pointer_x: f32,
+    pointer_y: f32,
+) -> (Vec<u8>, TopBarRegions) {
     let w = layout.topbar.size.w.max(1);
     let h = layout.topbar.size.h.max(1);
     let mut pixels = vec![0u8; (w * h * 4) as usize];
@@ -581,8 +566,7 @@ pub fn render_topbar_buffer(
         );
     }
 
-    let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
-    (buf, reg)
+    (pixels, reg)
 }
 
 /// Computed hitboxes and dynamic glass expansion for magnified Dock slots (desktop logical coords).

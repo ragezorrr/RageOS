@@ -224,6 +224,22 @@ pub struct BatteryInfo {
     pub status: String,
 }
 
+/// Classifies raw sysfs battery status (`"Charging"`, `"Full"`, `"Not charging"`, `"Discharging"`)
+/// into `(is_actively_charging, display_status)`.
+pub fn classify_power_status(status_trimmed: &str, pct: u8, mains_online: bool) -> (bool, String) {
+    let charging = status_trimmed == "Charging";
+    let status = if status_trimmed.is_empty() {
+        if mains_online { "Plugged In" } else { "Unknown" }.to_string()
+    } else if status_trimmed == "Full" || (mains_online && status_trimmed == "Not charging" && pct >= 99) {
+        "Fully Charged".to_string()
+    } else if mains_online && status_trimmed == "Not charging" {
+        "Plugged In".to_string()
+    } else {
+        status_trimmed.to_string()
+    };
+    (charging, status)
+}
+
 /// Reads primary battery capacity percentage (`0..=100`), status string, and AC/charging flags.
 pub fn read_battery_info() -> BatteryInfo {
     let Ok(entries) = fs::read_dir("/sys/class/power_supply") else {
@@ -236,8 +252,8 @@ pub fn read_battery_info() -> BatteryInfo {
         };
     };
     let mut mains_online = false;
-    let mut primary: Option<(u8, bool, String)> = None;
-    let mut fallback: Option<(u8, bool, String)> = None;
+    let mut primary: Option<(u8, String)> = None;
+    let mut fallback: Option<(u8, String)> = None;
     for entry in entries.flatten() {
         let p = entry.path();
         let kind = fs::read_to_string(p.join("type")).unwrap_or_default();
@@ -263,29 +279,19 @@ pub fn read_battery_info() -> BatteryInfo {
             .unwrap_or(100)
             .min(100);
         let status_raw = fs::read_to_string(p.join("status")).unwrap_or_default();
-        let status_trimmed = status_raw.trim();
-        let status = if status_trimmed.is_empty() {
-            "Unknown".to_string()
-        } else {
-            status_trimmed.to_string()
-        };
-        let charging = matches!(status_trimmed, "Charging" | "Full");
+        let status_trimmed = status_raw.trim().to_string();
         let name = entry.file_name().to_string_lossy().to_string();
         if name.starts_with("BAT") {
-            primary = Some((pct, charging, status));
+            primary = Some((pct, status_trimmed));
         } else if fallback.is_none() {
-            fallback = Some((pct, charging, status));
+            fallback = Some((pct, status_trimmed));
         }
     }
-    if let Some((pct, batt_charging, mut status)) = primary.or(fallback) {
-        if mains_online && status == "Not charging" {
-            status = if pct >= 99 { "Fully Charged" } else { "Plugged In" }.into();
-        } else if status == "Full" {
-            status = "Fully Charged".into();
-        }
+    if let Some((pct, status_raw)) = primary.or(fallback) {
+        let (charging, status) = classify_power_status(&status_raw, pct, mains_online);
         BatteryInfo {
             percent: pct,
-            charging: batt_charging || mains_online,
+            charging,
             ac_online: mains_online,
             present: true,
             status,
@@ -293,7 +299,7 @@ pub fn read_battery_info() -> BatteryInfo {
     } else {
         BatteryInfo {
             percent: 100,
-            charging: mains_online,
+            charging: false,
             ac_online: mains_online,
             present: false,
             status: "AC Power".into(),
@@ -610,5 +616,25 @@ mod tests {
         );
         let passwd = "root:x:0:0::/root:/bin/bash\nanc:x:1000:1000::/home/anc:/bin/zsh\nnobody:x:65534:65534::/:/usr/bin/nologin\n";
         assert_eq!(parse_passwd_users(passwd), vec!["anc".to_string()]);
+    }
+
+    #[test]
+    fn classifies_full_ac_battery_as_not_actively_charging() {
+        assert_eq!(
+            classify_power_status("Charging", 74, true),
+            (true, "Charging".to_string())
+        );
+        assert_eq!(
+            classify_power_status("Full", 100, true),
+            (false, "Fully Charged".to_string())
+        );
+        assert_eq!(
+            classify_power_status("Not charging", 80, true),
+            (false, "Plugged In".to_string())
+        );
+        assert_eq!(
+            classify_power_status("Discharging", 64, false),
+            (false, "Discharging".to_string())
+        );
     }
 }

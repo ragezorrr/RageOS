@@ -1298,6 +1298,117 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    /// Draws a solid unified rounded battery capsule with level fill, terminal nub,
+    /// and a crisp transparent-cutout diagonal charging bolt.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_battery_glyph(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        fill_ratio: f32,
+        charging_bolt: bool,
+        shell_col: Color,
+        track_col: Color,
+        fill_col: Color,
+    ) {
+        if w <= 2.0 || h <= 2.0 {
+            return;
+        }
+        let half_w = w * 0.5;
+        let half_h = h * 0.5;
+        let cx = x + half_w;
+        let cy = y + half_h;
+        let rad = (h * 0.30).clamp(1.8, half_h);
+
+        let tip_gap = (w * 0.042).clamp(0.65, 1.1);
+        let tip_w = (w * 0.068).clamp(1.1, 1.8);
+        let tip_h = (h * 0.36).clamp(3.2, 5.2);
+        let tip_cx = x + w + tip_gap + tip_w * 0.5;
+
+        let ratio = fill_ratio.clamp(0.0, 1.0);
+        let fill_w = if ratio <= 0.001 {
+            0.0
+        } else if ratio >= 0.99 {
+            w
+        } else {
+            (w * ratio).clamp((h * 0.34).min(w), w)
+        };
+        let fill_x1 = x + fill_w;
+
+        let gap = (h * 0.135).clamp(1.25, 1.85);
+        let p_top = (cx + h * 0.13, cy - h * 0.54);
+        let p_left = (cx - h * 0.31, cy + h * 0.05);
+        let p_mid_r = (cx + h * 0.03, cy + h * 0.05);
+        let p_bot = (cx - h * 0.13, cy + h * 0.54);
+        let p_right = (cx + h * 0.31, cy - h * 0.05);
+        let p_mid_l = (cx - h * 0.03, cy - h * 0.05);
+
+        let pad_v = if charging_bolt { h * 0.62 + 1.5 } else { 1.5 };
+        let min_x = (x.floor() as i32 - 1).max(self.clip.0);
+        let max_x = ((x + w + tip_gap + tip_w).ceil() as i32 + 1).min(self.clip.2 - 1);
+        let min_y = ((cy - half_h.max(pad_v)).floor() as i32 - 1).max(self.clip.1);
+        let max_y = ((cy + half_h.max(pad_v)).ceil() as i32 + 1).min(self.clip.3 - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+
+        for py in min_y..=max_y {
+            let py_f = py as f32 + 0.5;
+            for px in min_x..=max_x {
+                let px_f = px as f32 + 0.5;
+                let (d_bolt, cut_mask) = if charging_bolt {
+                    let d = sd_triangle((px_f, py_f), p_top, p_left, p_mid_r)
+                        .min(sd_triangle((px_f, py_f), p_bot, p_right, p_mid_l));
+                    let mask = ((d - gap + 0.45) / 0.9).clamp(0.0, 1.0);
+                    (d, mask)
+                } else {
+                    (1e6_f32, 1.0_f32)
+                };
+
+                if cut_mask > 0.001 {
+                    let d_outer = superellipse_box_sdf(px_f - cx, py_f - cy, half_w, half_h, rad, false);
+                    let body_cov = (0.65 - d_outer).clamp(0.0, 1.0) * cut_mask;
+                    if body_cov > 0.002 {
+                        let bar_frac = if fill_w <= 0.0 {
+                            0.0
+                        } else {
+                            (fill_x1 - px_f + 0.5).clamp(0.0, 1.0)
+                        };
+                        let col = Color {
+                            r: track_col.r * (1.0 - bar_frac) + fill_col.r * bar_frac,
+                            g: track_col.g * (1.0 - bar_frac) + fill_col.g * bar_frac,
+                            b: track_col.b * (1.0 - bar_frac) + fill_col.b * bar_frac,
+                            a: track_col.a * (1.0 - bar_frac) + fill_col.a * bar_frac,
+                        };
+                        self.blend_pixel(px, py, col, body_cov);
+                    }
+
+                    let d_tip = superellipse_box_sdf(
+                        px_f - tip_cx,
+                        py_f - cy,
+                        tip_w * 0.5,
+                        tip_h * 0.5,
+                        tip_w * 0.5,
+                        false,
+                    );
+                    let tip_cov = (0.65 - d_tip).clamp(0.0, 1.0) * cut_mask;
+                    if tip_cov > 0.002 {
+                        self.blend_pixel(px, py, shell_col, tip_cov);
+                    }
+                }
+
+                if charging_bolt {
+                    let bolt_cov = (0.65 - d_bolt).clamp(0.0, 1.0);
+                    if bolt_cov > 0.002 {
+                        self.blend_pixel(px, py, fill_col, bolt_cov);
+                    }
+                }
+            }
+        }
+    }
+
     /// Blits a premultiplied ARGB8888 (`[B, G, R, A]`) image buffer onto this canvas with `opacity`.
     pub fn blit_premul_bgra(&mut self, dx: f32, dy: f32, dw: f32, dh: f32, img: &PremulImage, opacity: f32) {
         if img.width <= 0 || img.height <= 0 || dw <= 0.0 || dh <= 0.0 || opacity <= 0.001 {
@@ -1855,6 +1966,35 @@ fn edge_fn(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> f32 {
 }
 
 #[inline]
+fn sd_triangle(p: (f32, f32), p0: (f32, f32), p1: (f32, f32), p2: (f32, f32)) -> f32 {
+    let e0 = (p1.0 - p0.0, p1.1 - p0.1);
+    let e1 = (p2.0 - p1.0, p2.1 - p1.1);
+    let e2 = (p0.0 - p2.0, p0.1 - p2.1);
+    let v0 = (p.0 - p0.0, p.1 - p0.1);
+    let v1 = (p.0 - p1.0, p.1 - p1.1);
+    let v2 = (p.0 - p2.0, p.1 - p2.1);
+    let dot2 = |a: (f32, f32), b: (f32, f32)| a.0 * b.0 + a.1 * b.1;
+    let clamp01 = |t: f32| t.clamp(0.0, 1.0);
+    let pq0 = {
+        let t = clamp01(dot2(v0, e0) / dot2(e0, e0).max(1e-6));
+        (v0.0 - e0.0 * t, v0.1 - e0.1 * t)
+    };
+    let pq1 = {
+        let t = clamp01(dot2(v1, e1) / dot2(e1, e1).max(1e-6));
+        (v1.0 - e1.0 * t, v1.1 - e1.1 * t)
+    };
+    let pq2 = {
+        let t = clamp01(dot2(v2, e2) / dot2(e2, e2).max(1e-6));
+        (v2.0 - e2.0 * t, v2.1 - e2.1 * t)
+    };
+    let s = (e0.0 * e2.1 - e0.1 * e2.0).signum();
+    let d0 = (dot2(pq0, pq0), s * (v0.0 * e0.1 - v0.1 * e0.0));
+    let d1 = (dot2(pq1, pq1), s * (v1.0 * e1.1 - v1.1 * e1.0));
+    let d2 = (dot2(pq2, pq2), s * (v2.0 * e2.1 - v2.1 * e2.0));
+    -d0.0.min(d1.0).min(d2.0).sqrt() * d0.1.min(d1.1).min(d2.1).signum()
+}
+
+#[inline]
 fn superellipse_box_sdf(
     px: f32,
     py: f32,
@@ -2189,5 +2329,33 @@ mod tests {
         let elided = fonts.elide_text("ОченьДлинноеНазваниеОкна", 40.0, 14.0, true);
         assert!(elided.ends_with('…'));
         assert!(elided.chars().count() < "ОченьДлинноеНазваниеОкна".chars().count());
+    }
+
+    #[test]
+    fn battery_glyph_renders_cutout_gap_around_bolt_and_proportional_fill() {
+        let mut full_bolt = vec![0u8; 40 * 24 * 4];
+        {
+            let mut c = Canvas::new(40, 24, &mut full_bolt);
+            let white = Color::from_rgb_hex(0xFFFFFF);
+            c.draw_battery_glyph(8.0, 6.0, 22.0, 11.5, 1.0, true, white.with_alpha(0.55), white.with_alpha(0.15), white);
+        }
+        let px_a = |buf: &[u8], x: i32, y: i32| buf[((y * 40 + x) * 4 + 3) as usize];
+        // Left & right interior pill + top/bottom edge remain solid opaque white with zero inner gap
+        assert!(px_a(&full_bolt, 12, 12) > 200);
+        assert!(px_a(&full_bolt, 12, 7) > 220, "100% capsule must be solid right to top edge");
+        assert!(px_a(&full_bolt, 26, 12) > 200);
+        // Center bolt body has high opacity while top/bottom cutout notch nearby drops alpha cleanly
+        assert!(px_a(&full_bolt, 19, 12) > 150);
+        let notch_row = (16..24).map(|x| px_a(&full_bolt, x, 6)).min().unwrap();
+        assert!(notch_row < 60, "expected cutout gap along top rim around bolt, got min alpha {notch_row}");
+
+        let mut partial = vec![0u8; 40 * 24 * 4];
+        {
+            let mut c = Canvas::new(40, 24, &mut partial);
+            let white = Color::from_rgb_hex(0xFFFFFF);
+            c.draw_battery_glyph(8.0, 6.0, 22.0, 11.5, 0.3, false, white.with_alpha(0.55), white.with_alpha(0.36), white);
+        }
+        assert!(px_a(&partial, 12, 12) > 200, "left filled part should be opaque");
+        assert!(px_a(&partial, 26, 12) < 120, "right unfilled track should stay translucent");
     }
 }
