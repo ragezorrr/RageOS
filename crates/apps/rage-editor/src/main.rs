@@ -1,11 +1,16 @@
 //! RageOS Code & Plain Text Editor (`rage-editor`) with syntax highlighting, gutter, and cursor editing.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::mpsc::{self, TryRecvError},
+};
 
 use rage_theme::{Color, RageTheme, ThemeMode};
 use rage_ui::{
-    apply_theme_snapshot, run_app, ActionValue, Canvas, FontCache, KeyInput, Keysym, RageApp,
-    Rect, ThemeSnapshot, UiContext, UiInteraction, Widget, WidgetAction,
+    apply_theme_snapshot, run_app, spawn_open_file_picker, spawn_save_file_picker, ActionValue,
+    Canvas, FontCache, KeyInput, Keysym, RageApp, Rect, ThemeSnapshot, UiContext, UiInteraction,
+    Widget, WidgetAction,
 };
 
 #[derive(Clone)]
@@ -210,6 +215,17 @@ impl EditorBuffer {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditorPickerKind {
+    Open,
+    SaveAs,
+}
+
+struct PendingPicker {
+    kind: EditorPickerKind,
+    rx: mpsc::Receiver<Option<PathBuf>>,
+}
+
 struct EditorApp {
     theme: RageTheme,
     file_path: Option<PathBuf>,
@@ -221,6 +237,7 @@ struct EditorApp {
     measured_char_w: f32,
     find_query: String,
     context_menu: Option<(f32, f32)>,
+    picker: Option<PendingPicker>,
 }
 
 impl EditorApp {
@@ -243,14 +260,24 @@ impl EditorApp {
             measured_char_w: 13.5 * 0.60,
             find_query: String::new(),
             context_menu: None,
+            picker: None,
         }
     }
 
-    fn save(&mut self) {
-        let target = self
-            .file_path
-            .clone()
-            .unwrap_or_else(|| std::env::temp_dir().join("rageos-note.txt"));
+    fn load_file(&mut self, path: PathBuf) {
+        match fs::read_to_string(&path) {
+            Ok(txt) => {
+                self.buffer = EditorBuffer::from_text(&txt);
+                self.file_path = Some(path.clone());
+                self.scroll_row = 0;
+                self.scroll_to_cursor = true;
+                self.status = path.display().to_string();
+            }
+            Err(err) => self.status = format!("Open error: {err}"),
+        }
+    }
+
+    fn save_to(&mut self, target: PathBuf) {
         match fs::write(&target, self.buffer.to_text()) {
             Ok(()) => {
                 self.buffer.dirty = false;
@@ -258,6 +285,36 @@ impl EditorApp {
                 self.status = format!("Saved {}", target.display());
             }
             Err(err) => self.status = format!("Save error: {err}"),
+        }
+    }
+
+    fn request_open_file(&mut self) {
+        let dir = self.file_path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+        self.picker = Some(PendingPicker {
+            kind: EditorPickerKind::Open,
+            rx: spawn_open_file_picker(dir.as_deref(), None, Some("Open File")),
+        });
+    }
+
+    fn request_save_as(&mut self) {
+        let dir = self.file_path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+        let default_name = self
+            .file_path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .unwrap_or("note.txt");
+        self.picker = Some(PendingPicker {
+            kind: EditorPickerKind::SaveAs,
+            rx: spawn_save_file_picker(dir.as_deref(), Some(default_name), Some("Save File As")),
+        });
+    }
+
+    fn save(&mut self) {
+        if let Some(target) = self.file_path.clone() {
+            self.save_to(target);
+        } else {
+            self.request_save_as();
         }
     }
 
@@ -324,21 +381,45 @@ impl RageApp for EditorApp {
         apply_theme_snapshot(&mut self.theme, &snap);
     }
 
+    fn has_pending_background(&self) -> bool {
+        self.picker.is_some()
+    }
+
+    fn poll_background(&mut self) -> bool {
+        let Some(p) = self.picker.take() else {
+            return false;
+        };
+        match p.rx.try_recv() {
+            Ok(Some(path)) => {
+                match p.kind {
+                    EditorPickerKind::Open => self.load_file(path),
+                    EditorPickerKind::SaveAs => self.save_to(path),
+                }
+                true
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => true,
+            Err(TryRecvError::Empty) => {
+                self.picker = Some(p);
+                false
+            }
+        }
+    }
+
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
         let top = ctx.titlebar_height + 8.0;
         let w = (ctx.width - 28.0).max(200.0);
         let zoom_pct = ((self.font_size / 13.5) * 100.0).round() as u32;
 
         let next_w = 56.0;
-        let find_x = (ctx.width - 14.0 - next_w - 6.0 - 150.0).max(326.0);
+        let find_x = (ctx.width - 14.0 - next_w - 6.0 - 150.0).max(372.0);
         let find_w = ((ctx.width - 14.0 - next_w - 6.0) - find_x).clamp(60.0, 160.0);
         let next_x = find_x + find_w + 6.0;
-        let show_undo = find_x > 316.0;
+        let show_undo = find_x > 362.0;
 
         let accent = self.theme.palette().accent;
         let mut widgets = vec![
             Widget::GlassButton {
-                rect: Rect::new(14.0, top, 62.0, 28.0),
+                rect: Rect::new(14.0, top, 52.0, 28.0),
                 id: "new".into(),
                 label: "New".into(),
                 tint: None,
@@ -347,7 +428,16 @@ impl RageApp for EditorApp {
                 loading: false,
             },
             Widget::GlassButton {
-                rect: Rect::new(82.0, top, 66.0, 28.0),
+                rect: Rect::new(72.0, top, 58.0, 28.0),
+                id: "open".into(),
+                label: "Open".into(),
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
+            },
+            Widget::GlassButton {
+                rect: Rect::new(136.0, top, 58.0, 28.0),
                 id: "save".into(),
                 label: "Save".into(),
                 tint: Some(accent),
@@ -356,7 +446,7 @@ impl RageApp for EditorApp {
                 loading: false,
             },
             Widget::Stepper {
-                rect: Rect::new(154.0, top, 68.0, 28.0),
+                rect: Rect::new(200.0, top, 68.0, 28.0),
                 id: "zoom_step".into(),
                 value: (self.font_size * 2.0).round() as i32,
                 min: 20,
@@ -365,7 +455,7 @@ impl RageApp for EditorApp {
         ];
         if show_undo {
             widgets.push(Widget::GlassButton {
-                rect: Rect::new(228.0, top, 42.0, 28.0),
+                rect: Rect::new(274.0, top, 42.0, 28.0),
                 id: "undo".into(),
                 label: "Undo".into(),
                 tint: None,
@@ -374,7 +464,7 @@ impl RageApp for EditorApp {
                 loading: false,
             });
             widgets.push(Widget::GlassButton {
-                rect: Rect::new(274.0, top, 42.0, 28.0),
+                rect: Rect::new(320.0, top, 42.0, 28.0),
                 id: "redo".into(),
                 label: "Redo".into(),
                 tint: None,
@@ -419,12 +509,14 @@ impl RageApp for EditorApp {
             },
         ]);
         if let Some((mx, my)) = self.context_menu {
-            let menu_w = 166.0;
+            let menu_w = 186.0;
             widgets.push(Widget::ContextMenu {
                 rect: Rect::new(mx, my, menu_w, 0.0),
                 id: "ed_ctx".into(),
                 items: vec![
+                    ("Open... (Ctrl+O)".into(), false),
                     ("Save (Ctrl+S)".into(), false),
+                    ("Save As... (Ctrl+Shift+S)".into(), false),
                     ("New File".into(), false),
                     ("---".into(), false),
                     ("Undo (Ctrl+Z)".into(), false),
@@ -545,11 +637,19 @@ impl RageApp for EditorApp {
         &mut self,
         sym: Keysym,
         ctrl: bool,
-        _shift: bool,
+        shift: bool,
         focused_input: Option<&str>,
     ) -> bool {
+        if ctrl && (sym == Keysym::o || sym == Keysym::O) {
+            self.request_open_file();
+            return true;
+        }
         if ctrl && (sym == Keysym::s || sym == Keysym::S) {
-            self.save();
+            if shift {
+                self.request_save_as();
+            } else {
+                self.save();
+            }
             return true;
         }
         if ctrl && (sym == Keysym::z || sym == Keysym::Z) {
@@ -669,17 +769,19 @@ impl RageApp for EditorApp {
             ("ed_ctx", ActionValue::Index(i)) => {
                 self.context_menu = None;
                 match i {
-                    0 => self.save(),
-                    1 => {
+                    0 => self.request_open_file(),
+                    1 => self.save(),
+                    2 => self.request_save_as(),
+                    3 => {
                         self.file_path = None;
                         self.buffer = EditorBuffer::default();
                         self.scroll_row = 0;
                         self.status = "Untitled".into();
                     }
-                    3 => {
+                    5 => {
                         self.buffer.undo();
                     }
-                    4 => {
+                    6 => {
                         self.buffer.redo();
                     }
                     _ => {}
@@ -691,6 +793,7 @@ impl RageApp for EditorApp {
                 self.scroll_row = 0;
                 self.status = "Untitled".into();
             }
+            ("open", ActionValue::Trigger) => self.request_open_file(),
             ("save", ActionValue::Trigger) => self.save(),
             ("undo", ActionValue::Trigger) => {
                 self.buffer.undo();

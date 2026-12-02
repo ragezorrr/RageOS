@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16">
+  <style>.ColorScheme-Text { color: #363636; }</style>
+  <g class="ColorScheme-Text" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round">
+    <rect x="1.5" y="2.4" width="13.0" height="9.2" rx="1.9" fill="currentColor" fill-opacity="0.12" stroke-width="1.4"/>
+    <line x1="4.4" y1="9.6" x2="11.6" y2="9.6" stroke-width="1.35" stroke-opacity="0.72"/>
+    <line x1="8.0" y1="11.8" x2="8.0" y2="14.0" stroke-width="1.4"/>
+    <line x1="5.0" y1="14.1" x2="11.0" y2="14.1" stroke-width="1.4"/>
+  </g>
+</svg>

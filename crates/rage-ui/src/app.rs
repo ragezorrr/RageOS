@@ -150,6 +150,8 @@ pub trait RageApp {
     }
     /// Notifies the application when the active XKB keyboard layout group changes.
     fn on_keyboard_layout(&mut self, _layout_idx: u32) {}
+    /// Notifies the application when `Ctrl` or `Shift` modifier state changes.
+    fn on_modifiers_changed(&mut self, _ctrl: bool, _shift: bool) {}
     /// Returns `true` when custom hover rendering depends on pointer coordinates outside widgets.
     fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
         false
@@ -277,6 +279,8 @@ fn spawn_theme_listener() -> mpsc::Receiver<ThemeSnapshot> {
 }
 
 static FALLBACK_CLIPBOARD: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
+static FALLBACK_URI_CLIPBOARD: std::sync::OnceLock<std::sync::Mutex<String>> =
+    std::sync::OnceLock::new();
 
 fn spawn_wl_copy(args: &'static [&'static str], payload: Vec<u8>) {
     std::thread::spawn(move || {
@@ -295,6 +299,39 @@ fn spawn_wl_copy(args: &'static [&'static str], payload: Vec<u8>) {
             let _ = child.wait();
         }
     });
+}
+
+fn run_wl_paste(args: &[&str]) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let mut child = Command::new("wl-paste")
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(120);
+    let mut exited = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(_)) = child.try_wait() {
+            exited = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    if !exited {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    let mut out = child.stdout.take()?;
+    let mut buf = String::new();
+    if out.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
+        Some(buf)
+    } else {
+        None
+    }
 }
 
 /// Copies UTF-8 text to the Wayland clipboard (`wl-copy`), keeping an in-process fallback.
@@ -325,38 +362,185 @@ pub fn clipboard_set_png_file(path: &std::path::Path) {
 /// Reads UTF-8 text from the Wayland clipboard (`wl-paste --no-newline`) with a non-hanging timeout,
 /// falling back to the in-process buffer if `wl-paste` is unavailable or stalls.
 pub fn clipboard_get() -> Option<String> {
-    use std::io::Read;
-    use std::process::{Command, Stdio};
-
-    if let Ok(mut child) = Command::new("wl-paste")
-        .arg("--no-newline")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    {
-        let deadline = Instant::now() + Duration::from_millis(120);
-        let mut exited = false;
-        while Instant::now() < deadline {
-            if let Ok(Some(_)) = child.try_wait() {
-                exited = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(4));
-        }
-        if !exited {
-            let _ = child.kill();
-            let _ = child.wait();
-        } else if let Some(mut out) = child.stdout.take() {
-            let mut buf = String::new();
-            if out.read_to_string(&mut buf).is_ok() && !buf.is_empty() {
-                return Some(buf);
-            }
-        }
+    if let Some(buf) = run_wl_paste(&["--no-newline"]) {
+        return Some(buf);
     }
     FALLBACK_CLIPBOARD
         .get()
         .and_then(|m| m.lock().ok().map(|g| g.clone()))
         .filter(|s| !s.is_empty())
+}
+
+/// Encodes local filesystem paths into a standard RFC 2483 `text/uri-list` payload.
+pub fn encode_file_uri_list(paths: &[std::path::PathBuf]) -> String {
+    let mut out = String::new();
+    for p in paths {
+        let raw = p.to_string_lossy();
+        out.push_str("file://");
+        for b in raw.as_bytes() {
+            let unreserved = b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'/');
+            if unreserved {
+                out.push(*b as char);
+            } else {
+                out.push('%');
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+/// Parses an RFC 2483 `text/uri-list` payload into local filesystem paths.
+pub fn decode_file_uri_list(raw: &str) -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let rest = if let Some(s) = trimmed.strip_prefix("file://localhost/") {
+            s
+        } else if let Some(s) = trimmed.strip_prefix("file://") {
+            s
+        } else {
+            continue;
+        };
+        let bytes = rest.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let (Some(hi), Some(lo)) = (
+                    (bytes[i + 1] as char).to_digit(16),
+                    (bytes[i + 2] as char).to_digit(16),
+                ) {
+                    decoded.push(((hi << 4) | lo) as u8);
+                    i += 3;
+                    continue;
+                }
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+        let path_str = String::from_utf8_lossy(&decoded);
+        let full = if trimmed.starts_with("file://localhost/") {
+            format!("/{path_str}")
+        } else {
+            path_str.into_owned()
+        };
+        if !full.is_empty() {
+            out.push(std::path::PathBuf::from(full));
+        }
+    }
+    out
+}
+
+/// Copies a list of filesystem paths to the Wayland clipboard as `text/uri-list`.
+pub fn clipboard_set_file_uris(paths: &[std::path::PathBuf]) {
+    let encoded = encode_file_uri_list(paths);
+    if let Ok(mut guard) = FALLBACK_URI_CLIPBOARD
+        .get_or_init(|| std::sync::Mutex::new(String::new()))
+        .lock()
+    {
+        *guard = encoded.clone();
+    }
+    if !encoded.is_empty() {
+        spawn_wl_copy(&["--type", "text/uri-list"], encoded.into_bytes());
+    }
+}
+
+/// Reads a `text/uri-list` payload from the Wayland clipboard (non-hanging timeout + fallback).
+pub fn clipboard_get_file_uris() -> Option<Vec<std::path::PathBuf>> {
+    if let Some(raw) = run_wl_paste(&["--type", "text/uri-list"]) {
+        let parsed = decode_file_uri_list(&raw);
+        if !parsed.is_empty() {
+            return Some(parsed);
+        }
+    }
+    FALLBACK_URI_CLIPBOARD
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| decode_file_uri_list(&g)))
+        .filter(|v| !v.is_empty())
+}
+
+fn resolve_rage_files_bin() -> std::path::PathBuf {
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let sibling = dir.join("rage-files");
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    std::path::PathBuf::from("rage-files")
+}
+
+fn spawn_file_picker_cmd(args: Vec<String>) -> mpsc::Receiver<Option<std::path::PathBuf>> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        use std::process::{Command, Stdio};
+        let bin = resolve_rage_files_bin();
+        let chosen = Command::new(bin)
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| {
+                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                (!s.is_empty()).then(|| std::path::PathBuf::from(s))
+            });
+        let _ = tx.send(chosen);
+    });
+    rx
+}
+
+/// Launches the native `rage-files` Open File dialog asynchronously and returns a receiver for the chosen path.
+pub fn spawn_open_file_picker(
+    dir: Option<&std::path::Path>,
+    filter_exts: Option<&str>,
+    title: Option<&str>,
+) -> mpsc::Receiver<Option<std::path::PathBuf>> {
+    let mut args = vec!["--pick-file".to_string()];
+    if let Some(d) = dir {
+        args.push("--dir".into());
+        args.push(d.to_string_lossy().into_owned());
+    }
+    if let Some(f) = filter_exts {
+        args.push("--filter".into());
+        args.push(f.into());
+    }
+    if let Some(t) = title {
+        args.push("--title".into());
+        args.push(t.into());
+    }
+    spawn_file_picker_cmd(args)
+}
+
+/// Launches the native `rage-files` Save File dialog asynchronously and returns a receiver for the target path.
+pub fn spawn_save_file_picker(
+    dir: Option<&std::path::Path>,
+    default_name: Option<&str>,
+    title: Option<&str>,
+) -> mpsc::Receiver<Option<std::path::PathBuf>> {
+    let mut args = vec!["--save-file".to_string()];
+    if let Some(d) = dir {
+        args.push("--dir".into());
+        args.push(d.to_string_lossy().into_owned());
+    }
+    if let Some(n) = default_name {
+        args.push("--name".into());
+        args.push(n.into());
+    }
+    if let Some(t) = title {
+        args.push("--title".into());
+        args.push(t.into());
+    }
+    spawn_file_picker_cmd(args)
 }
 
 /// Maps Cyrillic keysyms to their QWERTY Latin equivalents when `Ctrl` is held so shortcuts
@@ -1331,6 +1515,7 @@ impl<A: RageApp + 'static> KeyboardHandler for AppHost<A> {
     ) {
         self.ctrl_down = modifiers.ctrl;
         self.shift_down = modifiers.shift;
+        self.app.on_modifiers_changed(self.ctrl_down, self.shift_down);
         if self.keyboard_layout != layout {
             self.keyboard_layout = layout;
             self.app.on_keyboard_layout(layout);
@@ -1729,4 +1914,29 @@ fn has_active_spinner(widgets: &[Widget]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn file_uri_list_roundtrip_handles_spaces_and_unicode() {
+        let paths = vec![
+            PathBuf::from("/home/user/My Documents/отчёт 2026.pdf"),
+            PathBuf::from("/tmp/archive (1).zip"),
+        ];
+        let encoded = encode_file_uri_list(&paths);
+        assert!(encoded.contains("file:///home/user/My%20Documents/"));
+        let decoded = decode_file_uri_list(&format!("# comment\r\n{encoded}\r\nfile://localhost/var/log/a%20b.log\r\n"));
+        assert_eq!(
+            decoded,
+            vec![
+                paths[0].clone(),
+                paths[1].clone(),
+                PathBuf::from("/var/log/a b.log"),
+            ]
+        );
+    }
 }

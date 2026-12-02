@@ -1,12 +1,16 @@
 //! RageOS Image & Document Preview (`rage-preview`) using pure-Rust decoding, zoom, rotation, and gallery stepping.
 
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::mpsc::{self, TryRecvError},
+};
 
 use rage_theme::RageTheme;
 use rage_ui::{
     apply_theme_snapshot, clipboard_set, ctx_menu_disabled, load_image_file, resolve_asset_path,
-    run_app, ActionValue, Canvas, FontCache, Keysym, PremulImage, RageApp, Rect, ThemeSnapshot,
-    UiContext, UiInteraction, Widget, WidgetAction,
+    run_app, spawn_open_file_picker, ActionValue, Canvas, FontCache, Keysym, PremulImage, RageApp,
+    Rect, ThemeSnapshot, UiContext, UiInteraction, Widget, WidgetAction,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,6 +99,7 @@ struct PreviewApp {
     fit_mode: bool,
     rotation_steps: u8,
     ctx_menu: Option<(f32, f32)>,
+    picker_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
 }
 
 impl PreviewApp {
@@ -134,9 +139,44 @@ impl PreviewApp {
             fit_mode: true,
             rotation_steps: 0,
             ctx_menu: None,
+            picker_rx: None,
         };
         app.load_current();
         app
+    }
+
+    fn open_file(&mut self, path: PathBuf) {
+        let mut gallery = Vec::new();
+        let dir = if path.is_dir() {
+            path.as_path()
+        } else {
+            path.parent().unwrap_or(path.as_path())
+        };
+        if let Ok(entries) = fs::read_dir(dir) {
+            gallery = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|cand| cand.is_file() && is_image_ext(cand))
+                .collect();
+            gallery.sort();
+        }
+        if gallery.is_empty() && path.is_file() {
+            gallery.push(path.clone());
+        }
+        self.gallery_idx = gallery.iter().position(|g| g == &path).unwrap_or(0);
+        self.gallery = gallery;
+        self.zoom_pct = 100;
+        self.fit_mode = true;
+        self.load_current();
+    }
+
+    fn request_open_file(&mut self) {
+        let dir = self.current_path().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+        self.picker_rx = Some(spawn_open_file_picker(
+            dir.as_deref(),
+            Some("png,jpg,jpeg,webp,svg,bmp,ppm,pdf"),
+            Some("Open Image"),
+        ));
     }
 
     fn current_path(&self) -> Option<&PathBuf> {
@@ -200,6 +240,27 @@ impl RageApp for PreviewApp {
         apply_theme_snapshot(&mut self.theme, &snap);
     }
 
+    fn has_pending_background(&self) -> bool {
+        self.picker_rx.is_some()
+    }
+
+    fn poll_background(&mut self) -> bool {
+        let Some(rx) = self.picker_rx.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Some(path)) => {
+                self.open_file(path);
+                true
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => true,
+            Err(TryRecvError::Empty) => {
+                self.picker_rx = Some(rx);
+                false
+            }
+        }
+    }
+
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
         let top = ctx.titlebar_height + 8.0;
         let count_lbl = if self.gallery.is_empty() {
@@ -222,13 +283,22 @@ impl RageApp for PreviewApp {
                 can_forward: self.gallery.len() > 1,
             },
             Widget::Label {
-                rect: Rect::new(80.0, top + 4.0, 90.0, 20.0),
+                rect: Rect::new(80.0, top + 4.0, 82.0, 20.0),
                 text: count_lbl,
                 size: 12.5,
                 secondary: true,
             },
             Widget::GlassButton {
-                rect: Rect::new((ctx.width - 284.0).max(170.0), top, 60.0, 28.0),
+                rect: Rect::new(168.0, top, 56.0, 28.0),
+                id: "open".into(),
+                label: "Open".into(),
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
+            },
+            Widget::GlassButton {
+                rect: Rect::new((ctx.width - 284.0).max(232.0), top, 60.0, 28.0),
                 id: "fit".into(),
                 label: "Fit".into(),
                 tint: self.fit_mode.then_some(accent),
@@ -237,14 +307,14 @@ impl RageApp for PreviewApp {
                 loading: false,
             },
             Widget::Stepper {
-                rect: Rect::new((ctx.width - 216.0).max(236.0), top, 86.0, 28.0),
+                rect: Rect::new((ctx.width - 216.0).max(298.0), top, 86.0, 28.0),
                 id: "zoom_step".into(),
                 value: self.zoom_pct as i32,
                 min: 25,
                 max: 400,
             },
             Widget::GlassButton {
-                rect: Rect::new((ctx.width - 122.0).max(326.0), top, 108.0, 28.0),
+                rect: Rect::new((ctx.width - 122.0).max(388.0), top, 108.0, 28.0),
                 id: "rotate".into(),
                 label: "Rotate 90°".into(),
                 tint: None,
@@ -290,6 +360,7 @@ impl RageApp for PreviewApp {
                         ctx_menu_disabled("Next Image")
                     },
                     ("---".into(), false),
+                    ("Open Image... (Ctrl+O)".into(), false),
                     if has_path {
                         ("Copy File Path".into(), false)
                     } else {
@@ -370,7 +441,11 @@ impl RageApp for PreviewApp {
         self.ctx_menu.take().is_some()
     }
 
-    fn on_shortcut_key(&mut self, sym: Keysym, _ctrl: bool) -> bool {
+    fn on_shortcut_key(&mut self, sym: Keysym, ctrl: bool) -> bool {
+        if ctrl && (sym == Keysym::o || sym == Keysym::O) {
+            self.request_open_file();
+            return true;
+        }
         match sym {
             Keysym::Left => {
                 self.step_gallery(-1);
@@ -390,6 +465,7 @@ impl RageApp for PreviewApp {
 
     fn on_action(&mut self, action: WidgetAction) {
         match (action.id.as_str(), action.value) {
+            ("open", ActionValue::Trigger) => self.request_open_file(),
             ("gal_nav", ActionValue::Index(0)) => self.step_gallery(-1),
             ("gal_nav", ActionValue::Index(1)) => self.step_gallery(1),
             ("fit", ActionValue::Trigger) => {
@@ -416,7 +492,8 @@ impl RageApp for PreviewApp {
                     3 => self.rotate_cw(),
                     5 => self.step_gallery(-1),
                     6 => self.step_gallery(1),
-                    8 => {
+                    8 => self.request_open_file(),
+                    9 => {
                         if let Some(p) = self.current_path() {
                             clipboard_set(&p.display().to_string());
                         }

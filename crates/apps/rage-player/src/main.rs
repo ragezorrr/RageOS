@@ -3,14 +3,15 @@
 use std::{
     path::PathBuf,
     process::{Child, Command},
+    sync::mpsc::{self, TryRecvError},
     time::Instant,
 };
 
 use rage_theme::{Color, RageTheme, ThemeMode};
 use rage_ui::{
-    apply_theme_snapshot, clipboard_set, ctx_menu_disabled, draw_glyph_icon, run_app, ActionValue,
-    Canvas, FontCache, IconKind, Keysym, RageApp, Rect, ThemeSnapshot, UiContext, UiInteraction,
-    Widget, WidgetAction,
+    apply_theme_snapshot, clipboard_set, ctx_menu_disabled, draw_glyph_icon, run_app,
+    spawn_open_file_picker, ActionValue, Canvas, FontCache, IconKind, Keysym, RageApp, Rect,
+    ThemeSnapshot, UiContext, UiInteraction, Widget, WidgetAction,
 };
 
 struct PlayerApp {
@@ -24,6 +25,7 @@ struct PlayerApp {
     child: Option<Child>,
     status: String,
     ctx_menu: Option<(f32, f32)>,
+    picker_rx: Option<mpsc::Receiver<Option<PathBuf>>>,
 }
 
 impl Drop for PlayerApp {
@@ -54,7 +56,31 @@ impl PlayerApp {
             child: None,
             status,
             ctx_menu: None,
+            picker_rx: None,
         }
+    }
+
+    fn load_media(&mut self, path: PathBuf) {
+        if let Some(mut c) = self.child.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+        self.playing = false;
+        self.progress = 0.0;
+        self.status = format!(
+            "Ready: {}",
+            path.file_name().and_then(|s| s.to_str()).unwrap_or("Media")
+        );
+        self.media_path = Some(path);
+    }
+
+    fn request_open_file(&mut self) {
+        let dir = self.media_path.as_ref().and_then(|p| p.parent()).map(|p| p.to_path_buf());
+        self.picker_rx = Some(spawn_open_file_picker(
+            dir.as_deref(),
+            Some("mp4,mkv,webm,mov,avi,mp3,flac,ogg,wav,m4a"),
+            Some("Open Media"),
+        ));
     }
 
     fn toggle_play(&mut self) {
@@ -120,6 +146,27 @@ impl RageApp for PlayerApp {
         self.playing
     }
 
+    fn has_pending_background(&self) -> bool {
+        self.picker_rx.is_some()
+    }
+
+    fn poll_background(&mut self) -> bool {
+        let Some(rx) = self.picker_rx.take() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(Some(path)) => {
+                self.load_media(path);
+                true
+            }
+            Ok(None) | Err(TryRecvError::Disconnected) => true,
+            Err(TryRecvError::Empty) => {
+                self.picker_rx = Some(rx);
+                false
+            }
+        }
+    }
+
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
         if let Some(child) = self.child.as_mut() {
             if let Ok(Some(_)) = child.try_wait() {
@@ -157,6 +204,15 @@ impl RageApp for PlayerApp {
                 destructive: false,
                 loading: false,
             },
+            Widget::GlassButton {
+                rect: Rect::new(bar_x + bar_w - 74.0, bar_y + 14.0, 60.0, 28.0),
+                id: "open".into(),
+                label: "Open".into(),
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
+            },
             Widget::Slider {
                 rect: Rect::new(bar_x + 16.0, bar_y + 54.0, bar_w - 32.0, 20.0),
                 id: "seek".into(),
@@ -165,12 +221,13 @@ impl RageApp for PlayerApp {
         ];
         if let Some((mx, my)) = self.ctx_menu {
             widgets.push(Widget::ContextMenu {
-                rect: Rect::new(mx, my, 204.0, 0.0),
+                rect: Rect::new(mx, my, 212.0, 0.0),
                 id: "player_ctx".into(),
                 items: vec![
                     (if self.playing { "Pause" } else { "Play" }.into(), false),
                     (if self.muted { "Unmute" } else { "Mute" }.into(), false),
                     ("Restart from Beginning".into(), false),
+                    ("Open File... (Ctrl+O)".into(), false),
                     ("---".into(), false),
                     if self.media_path.is_some() {
                         ("Copy File Path".into(), false)
@@ -276,7 +333,11 @@ impl RageApp for PlayerApp {
         had_menu
     }
 
-    fn on_shortcut_key(&mut self, sym: Keysym, _ctrl: bool) -> bool {
+    fn on_shortcut_key(&mut self, sym: Keysym, ctrl: bool) -> bool {
+        if ctrl && (sym == Keysym::o || sym == Keysym::O) {
+            self.request_open_file();
+            return true;
+        }
         if sym == Keysym::space {
             self.toggle_play();
             return true;
@@ -287,6 +348,7 @@ impl RageApp for PlayerApp {
     fn on_action(&mut self, action: WidgetAction) {
         match (action.id.as_str(), action.value) {
             ("play", ActionValue::Trigger) => self.toggle_play(),
+            ("open", ActionValue::Trigger) => self.request_open_file(),
             ("mute", ActionValue::Trigger) => self.muted = !self.muted,
             ("volume", ActionValue::Float(v)) => {
                 self.volume = v;
@@ -302,7 +364,8 @@ impl RageApp for PlayerApp {
                         self.progress = 0.0;
                         self.play_started = Instant::now();
                     }
-                    4 => {
+                    3 => self.request_open_file(),
+                    5 => {
                         if let Some(p) = &self.media_path {
                             clipboard_set(&p.display().to_string());
                         }

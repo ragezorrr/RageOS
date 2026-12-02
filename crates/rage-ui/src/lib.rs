@@ -11,8 +11,10 @@ pub mod widgets;
 
 pub use animation::{AnimatedValue, AnimationState, Easing};
 pub use app::{
-    apply_theme_snapshot, clipboard_get, clipboard_set, clipboard_set_png_bytes,
-    clipboard_set_png_file, run_app, KeyInput, RageApp, UiContext,
+    apply_theme_snapshot, clipboard_get, clipboard_get_file_uris, clipboard_set,
+    clipboard_set_file_uris, clipboard_set_png_bytes, clipboard_set_png_file, decode_file_uri_list,
+    encode_file_uri_list, run_app, spawn_open_file_picker, spawn_save_file_picker, KeyInput,
+    RageApp, UiContext,
 };
 pub use auth_ui::{render_auth_screen, AuthClickAction, AuthHitRegions, AuthModel};
 pub use canvas::{Canvas, FontCache};
@@ -30,6 +32,6 @@ pub use smithay_client_toolkit::seat::keyboard::Keysym;
 pub use widgets::{
     caret_blink_visible, ctx_menu_disabled, draw_animated_switch, draw_glass_pill_lens,
     draw_radial_spinner, draw_text_field, handle_pointer_release, is_search_field,
-    millis_until_caret_toggle_at, switch_thumb_w, ActionValue, Rect, SwitchDragState,
-    UiInteraction, Widget, WidgetAction, WindowOp,
+    millis_until_caret_toggle_at, split_sidebar_hit_index, switch_thumb_w, ActionValue, Rect,
+    SwitchDragState, UiInteraction, Widget, WidgetAction, WindowOp,
 };

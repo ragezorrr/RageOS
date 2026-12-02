@@ -221,12 +221,21 @@ fn icon_search_roots() -> Vec<PathBuf> {
         roots.push(PathBuf::from(&home).join(".local/share/flatpak/exports/share/icons/hicolor"));
     }
     if let Ok(cwd) = std::env::current_dir() {
-        roots.push(cwd.join("assets/icons"));
+        for anc in cwd.ancestors().take(4) {
+            let cand = anc.join("assets/icons");
+            if cand.is_dir() && !roots.contains(&cand) {
+                roots.push(cand);
+            }
+        }
     }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(p) = exe.parent() {
-            roots.push(p.join("../../assets/icons"));
-            roots.push(p.join("../../../assets/icons"));
+            for anc in p.ancestors().take(6) {
+                let cand = anc.join("assets/icons");
+                if cand.is_dir() && !roots.contains(&cand) {
+                    roots.push(cand);
+                }
+            }
         }
     }
     roots.push(PathBuf::from("/usr/share/icons/RageOS"));

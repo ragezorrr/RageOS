@@ -580,6 +580,177 @@ pub fn scan_block_devices() -> Vec<BlockDeviceInfo> {
     out
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MountedVolume {
+    pub label: String,
+    pub device: String,
+    pub mount: PathBuf,
+    pub fs_type: String,
+    pub removable: bool,
+}
+
+/// Decodes octal escape sequences produced in `/proc/mounts` (e.g. `\040` -> `' '`).
+pub fn unescape_proc_mount_path(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 3 < bytes.len() {
+            let d1 = bytes[i + 1];
+            let d2 = bytes[i + 2];
+            let d3 = bytes[i + 3];
+            if (b'0'..=b'7').contains(&d1)
+                && (b'0'..=b'7').contains(&d2)
+                && (b'0'..=b'7').contains(&d3)
+            {
+                let val = ((d1 - b'0') << 6) | ((d2 - b'0') << 3) | (d3 - b'0');
+                out.push(val);
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn is_user_volume_fs(fs_type: &str) -> bool {
+    matches!(
+        fs_type,
+        "ext4"
+            | "ext3"
+            | "ext2"
+            | "btrfs"
+            | "xfs"
+            | "vfat"
+            | "exfat"
+            | "ntfs"
+            | "ntfs3"
+            | "fuseblk"
+            | "f2fs"
+            | "iso9660"
+            | "udf"
+            | "cifs"
+            | "nfs"
+            | "nfs4"
+            | "sshfs"
+    )
+}
+
+fn is_excluded_system_mount(mount: &str) -> bool {
+    matches!(mount, "/" | "/boot" | "/boot/efi" | "/efi" | "/home")
+        || mount.starts_with("/var/")
+        || mount.starts_with("/tmp/")
+        || mount.starts_with("/snap/")
+        || mount.starts_with("/sys/")
+        || mount.starts_with("/proc/")
+        || mount.starts_with("/dev/")
+}
+
+/// Parses `/proc/mounts` text into mounted user storage & network volumes.
+pub fn parse_proc_mounts(content: &str) -> Vec<MountedVolume> {
+    let mut out = Vec::new();
+    let mut seen_mounts = std::collections::HashSet::new();
+    for line in content.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(raw_dev) = parts.next() else { continue };
+        let Some(raw_mount) = parts.next() else { continue };
+        let Some(fs_type) = parts.next() else { continue };
+        if !is_user_volume_fs(fs_type) {
+            continue;
+        }
+        let mount_str = unescape_proc_mount_path(raw_mount);
+        if is_excluded_system_mount(&mount_str) || !seen_mounts.insert(mount_str.clone()) {
+            continue;
+        }
+        let device = unescape_proc_mount_path(raw_dev);
+        let mount_path = PathBuf::from(&mount_str);
+        let label = mount_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .or_else(|| {
+                Path::new(&device)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(|s| s.to_string())
+            })
+            .unwrap_or_else(|| mount_str.clone());
+        let removable = mount_str.starts_with("/run/media/")
+            || mount_str.starts_with("/media/")
+            || mount_str.starts_with("/mnt/");
+        out.push(MountedVolume {
+            label,
+            device,
+            mount: mount_path,
+            fs_type: fs_type.to_string(),
+            removable,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.removable
+            .cmp(&a.removable)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+    });
+    out
+}
+
+fn sysfs_device_removable(device: &str) -> bool {
+    let Some(base) = device.strip_prefix("/dev/") else {
+        return false;
+    };
+    let blk = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == 'p');
+    let candidate = Path::new("/sys/block").join(blk).join("removable");
+    fs::read_to_string(&candidate)
+        .or_else(|_| fs::read_to_string(Path::new("/sys/block").join(base).join("removable")))
+        .map(|s| s.trim() == "1")
+        .unwrap_or(false)
+}
+
+/// Scans `/proc/mounts` and `/sys/block` for mounted non-system partitions, external drives, and shares.
+pub fn scan_mounted_volumes() -> Vec<MountedVolume> {
+    let Ok(content) = fs::read_to_string("/proc/mounts") else {
+        return Vec::new();
+    };
+    let mut vols = parse_proc_mounts(&content);
+    for v in &mut vols {
+        if !v.removable && sysfs_device_removable(&v.device) {
+            v.removable = true;
+        }
+    }
+    vols
+}
+
+/// Safely unmounts a mounted volume using `udisksctl` first and `umount` as fallback.
+pub fn unmount_volume(mount: &Path, device: &str) -> Result<(), String> {
+    if device.starts_with("/dev/") {
+        if let Ok(out) = Command::new("udisksctl")
+            .args(["unmount", "-b", device])
+            .output()
+        {
+            if out.status.success() {
+                return Ok(());
+            }
+        }
+    }
+    let out = Command::new("umount")
+        .arg(mount)
+        .output()
+        .map_err(|e| format!("umount failed: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if msg.is_empty() {
+            format!("Cannot unmount {}", mount.display())
+        } else {
+            msg
+        })
+    }
+}
+
 /// Requests an OS reboot via logind D-Bus, falling back to `systemctl reboot`.
 pub fn trigger_system_reboot() {
     std::thread::spawn(|| {
@@ -636,5 +807,24 @@ mod tests {
             classify_power_status("Discharging", 64, false),
             (false, "Discharging".to_string())
         );
+    }
+
+    #[test]
+    fn parses_proc_mounts_with_escaped_spaces_and_filters_system_paths() {
+        let sample = "\
+/dev/nvme0n1p2 / btrfs rw 0 0
+/dev/nvme0n1p1 /boot/efi vfat rw 0 0
+/dev/nvme0n1p3 /home ext4 rw 0 0
+/dev/sdb1 /run/media/anc/My\\040USB\\040Drive exfat rw 0 0
+/dev/sdc1 /mnt/Archive ext4 rw 0 0
+tmpfs /tmp tmpfs rw 0 0
+";
+        let vols = parse_proc_mounts(sample);
+        assert_eq!(vols.len(), 2);
+        assert_eq!(vols[0].label, "Archive");
+        assert!(vols[0].removable);
+        assert_eq!(vols[1].label, "My USB Drive");
+        assert_eq!(vols[1].mount, PathBuf::from("/run/media/anc/My USB Drive"));
+        assert!(vols[1].removable);
     }
 }

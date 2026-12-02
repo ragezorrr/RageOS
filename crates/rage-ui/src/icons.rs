@@ -21,6 +21,7 @@ pub enum IconKind {
     Stopwatch,
     Timer,
     Disks,
+    DriveRemovable,
     Store,
     Trash,
     Folder,
@@ -153,6 +154,7 @@ impl IconKind {
             Self::Stopwatch => &["stopwatch-symbolic", "preferences-system-time"],
             Self::Timer => &["alarm-symbolic", "preferences-system-time"],
             Self::Disks => &["rage-disks", "gnome-disks"],
+            Self::DriveRemovable => &["drive-removable-media", "drive-harddisk"],
             Self::Store => &["rage-store", "system-software-install"],
             Self::Trash => &["user-trash", "rage-trash"],
             Self::Home => &["user-home"],
@@ -209,23 +211,23 @@ impl IconKind {
             Self::Editor => &["document-edit-symbolic"],
             Self::Player => &["media-playback-start-symbolic"],
             Self::Clock => &["alarm-symbolic"],
-            Self::Trash => &["edit-delete-symbolic"],
-            // App/file/place kinds without dedicated `-symbolic` SVGs use procedural vector outlines below
+            Self::Home => &["user-home-symbolic"],
+            Self::Desktop => &["user-desktop-symbolic"],
+            Self::FileDoc => &["folder-documents-symbolic"],
+            Self::Download => &["folder-download-symbolic"],
+            Self::Preview => &["folder-pictures-symbolic"],
+            Self::Folder | Self::Files => &["folder-symbolic"],
+            Self::Trash => &["user-trash-symbolic", "edit-delete-symbolic"],
+            Self::Disks => &["drive-harddisk-symbolic"],
+            Self::DriveRemovable => &["drive-removable-media-symbolic", "drive-harddisk-symbolic"],
+            Self::Monitor => &["utilities-system-monitor-symbolic"],
+            // App/hardware kinds without dedicated `-symbolic` SVGs use procedural vector outlines below
             // instead of tinting full-color squircle assets into solid squares.
-            Self::Files
-            | Self::Folder
-            | Self::Home
-            | Self::Desktop
-            | Self::Download
-            | Self::FileDoc
-            | Self::Terminal
+            Self::Terminal
             | Self::Settings
             | Self::Calculator
             | Self::Calendar
-            | Self::Monitor
-            | Self::Preview
             | Self::Screenshot
-            | Self::Disks
             | Self::Store
             | Self::Stopwatch
             | Self::Timer
@@ -316,7 +318,7 @@ pub fn draw_squircle_icon_cached(
         IconKind::Calculator => (Color::from_rgb_hex(0x4A8DFF), Color::from_rgb_hex(0x1D5ED6)),
         IconKind::Calendar => (Color::from_rgb_hex(0xFFFFFF), Color::from_rgb_hex(0xECEFF5)),
         IconKind::Clock => (Color::from_rgb_hex(0x2C2C2E), Color::from_rgb_hex(0x18181A)),
-        IconKind::Disks => (Color::from_rgb_hex(0x8E95A3), Color::from_rgb_hex(0x5E6470)),
+        IconKind::Disks | IconKind::DriveRemovable => (Color::from_rgb_hex(0x8E95A3), Color::from_rgb_hex(0x5E6470)),
         IconKind::Store => (Color::from_rgb_hex(0x1EC8FF), Color::from_rgb_hex(0x2253E6)),
         IconKind::Monitor => (Color::from_rgb_hex(0x2C2F3A), Color::from_rgb_hex(0x171920)),
         IconKind::Preview => (Color::from_rgb_hex(0xC66BFF), Color::from_rgb_hex(0x8E35D6)),
@@ -438,7 +440,7 @@ pub fn draw_squircle_icon_cached(
             canvas.draw_line(cx, cy, cx + s * 0.42, cy + s * 0.12, 2.0, white);
             canvas.fill_circle(cx, cy, 2.0, white);
         }
-        IconKind::Disks => {
+        IconKind::Disks | IconKind::DriveRemovable => {
             let bw = rect.w * 0.54;
             let bh = rect.h * 0.34;
             canvas.fill_rounded_rect(cx - bw * 0.5, cy - bh * 0.5, bw, bh, 4.0, white.with_alpha(0.92));
@@ -558,6 +560,10 @@ pub fn draw_glyph_icon(
         IconKind::Disks => {
             canvas.stroke_rounded_rect(cx - r * 0.78, cy - r * 0.48, r * 1.56, r * 0.96, 2.2, 1.4, color);
             canvas.fill_circle(cx + r * 0.38, cy, r * 0.16, color);
+        }
+        IconKind::DriveRemovable => {
+            canvas.stroke_rounded_rect(cx - r * 0.34, cy - r * 0.78, r * 0.68, r * 0.38, 1.0, 1.3, color);
+            canvas.stroke_rounded_rect(cx - r * 0.52, cy - r * 0.36, r * 1.04, r * 1.14, 2.2, 1.4, color);
         }
         IconKind::Store => {
             canvas.draw_line(cx, cy - r * 0.68, cx - r * 0.55, cy + r * 0.58, 1.5, color);
@@ -785,6 +791,10 @@ mod tests {
             IconKind::Preview,
             IconKind::Trash,
             IconKind::Folder,
+            IconKind::Files,
+            IconKind::Disks,
+            IconKind::DriveRemovable,
+            IconKind::Monitor,
             IconKind::Launcher,
         ];
         for kind in kinds {
@@ -802,6 +812,35 @@ mod tests {
             assert!(
                 opaque < 24 * 24 / 2,
                 "{kind:?} glyph painted solid block ({opaque} pixels)"
+            );
+        }
+    }
+
+    #[test]
+    fn sidebar_symbolic_svgs_load_and_rasterize() {
+        let kinds = [
+            IconKind::Home,
+            IconKind::Desktop,
+            IconKind::FileDoc,
+            IconKind::Download,
+            IconKind::Preview,
+            IconKind::Folder,
+            IconKind::Files,
+            IconKind::Trash,
+            IconKind::Disks,
+            IconKind::DriveRemovable,
+            IconKind::Monitor,
+        ];
+        let tint = Color::from_rgb_hex(0x007AFF);
+        for kind in kinds {
+            let names = kind.symbolic_xdg_names();
+            assert!(!names.is_empty(), "{kind:?} should map to symbolic SVG");
+            let img = load_cached_icon_arc(names, 16, Some(tint))
+                .unwrap_or_else(|| panic!("{kind:?} failed to load symbolic SVG {names:?}"));
+            let active_px = img.data.chunks_exact(4).filter(|p| p[3] > 16).count();
+            assert!(
+                active_px >= 24 && active_px < 16 * 16,
+                "{kind:?} SVG rasterized unexpected pixel count {active_px}"
             );
         }
     }

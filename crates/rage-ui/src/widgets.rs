@@ -1228,15 +1228,21 @@ impl Widget {
                 selected,
                 ..
             } => {
-                let item_h = 34.0;
-                let pad_x = 10.0;
-                let pad_y = 6.0;
-                for (idx, (label, icon)) in items.iter().enumerate() {
-                    let iy = rect.y + pad_y + idx as f32 * (item_h + 3.0);
-                    if iy + item_h > rect.y + rect.h {
-                        break;
+                for (idx, item_rect, is_hdr) in split_sidebar_rows(*rect, items) {
+                    let (label, icon) = &items[idx];
+                    if is_hdr {
+                        let title = label.strip_prefix("##").unwrap_or(label);
+                        let elided = fonts.elide_text(title, (item_rect.w - 16.0).max(32.0), 11.5, true);
+                        canvas.draw_text_bold(
+                            fonts,
+                            &elided,
+                            item_rect.x + 10.0,
+                            item_rect.y + 15.0,
+                            11.5,
+                            palette.text_secondary.with_alpha(0.72),
+                        );
+                        continue;
                     }
-                    let item_rect = Rect::new(rect.x + pad_x, iy, (rect.w - pad_x * 2.0).max(0.0), item_h);
                     let is_sel = idx == *selected;
                     let is_hover = item_rect.contains(ui.pointer_x, ui.pointer_y);
 
@@ -1269,20 +1275,21 @@ impl Widget {
                     let icon_col = if is_sel {
                         Color::from_rgb_hex(0xFFFFFF)
                     } else {
-                        palette.text_secondary
+                        palette.accent
                     };
                     draw_glyph_icon(
                         canvas,
-                        item_rect.x + 17.0,
+                        item_rect.x + 18.0,
                         item_rect.y + item_rect.h * 0.5,
-                        14.0,
+                        16.0,
                         *icon,
                         icon_col,
                     );
+                    let elided = fonts.elide_text(label, (item_rect.w - 44.0).max(32.0), 13.0, is_sel);
                     if is_sel {
-                        canvas.draw_text_bold(fonts, label, item_rect.x + 34.0, item_rect.y + 22.0, 13.0, fg);
+                        canvas.draw_text_bold(fonts, &elided, item_rect.x + 36.0, item_rect.y + 22.0, 13.0, fg);
                     } else {
-                        canvas.draw_text(fonts, label, item_rect.x + 34.0, item_rect.y + 22.0, 13.0, fg);
+                        canvas.draw_text(fonts, &elided, item_rect.x + 36.0, item_rect.y + 22.0, 13.0, fg);
                     }
                 }
             }
@@ -2630,6 +2637,54 @@ fn titlebar_button_centers(
     ]
 }
 
+/// Returns `true` when a `SplitSidebar` row represents a non-interactive section heading (`##` prefix).
+pub fn is_sidebar_section_header(label: &str) -> bool {
+    label.starts_with("##")
+}
+
+fn split_sidebar_rows(rect: Rect, items: &[(String, IconKind)]) -> Vec<(usize, Rect, bool)> {
+    let mut out = Vec::with_capacity(items.len());
+    let mut y = rect.y + 6.0;
+    for (idx, (label, _)) in items.iter().enumerate() {
+        let is_header = is_sidebar_section_header(label);
+        if is_header {
+            if idx > 0 {
+                y += 8.0;
+            }
+            let h = 22.0;
+            if y + h > rect.y + rect.h {
+                break;
+            }
+            out.push((idx, Rect::new(rect.x + 10.0, y, (rect.w - 20.0).max(0.0), h), true));
+            y += h + 2.0;
+        } else {
+            let h = 34.0;
+            if y + h > rect.y + rect.h {
+                break;
+            }
+            out.push((idx, Rect::new(rect.x + 10.0, y, (rect.w - 20.0).max(0.0), h), false));
+            y += h + 3.0;
+        }
+    }
+    out
+}
+
+/// Returns the interactive `SplitSidebar` item index under `(px, py)`, skipping section headers.
+pub fn split_sidebar_hit_index(
+    rect: Rect,
+    items: &[(String, IconKind)],
+    px: f32,
+    py: f32,
+) -> Option<usize> {
+    if !rect.contains(px, py) {
+        return None;
+    }
+    split_sidebar_rows(rect, items)
+        .into_iter()
+        .find(|(_, r, is_hdr)| !*is_hdr && r.contains(px, py))
+        .map(|(idx, _, _)| idx)
+}
+
 /// Collects interactive widget IDs in tree order for keyboard `Tab` focus cycling.
 pub fn collect_focusable_ids(widgets: &[Widget], out: &mut Vec<String>) {
     for w in widgets {
@@ -3508,18 +3563,12 @@ fn hit_press_node(
         Widget::SplitSidebar {
             rect, id, items, ..
         } if rect.contains(px, py) => {
-            let rel_y = py - rect.y - 6.0;
-            if rel_y >= 0.0 {
-                let idx = (rel_y / 37.0) as usize;
-                let item_bottom = rect.y + 6.0 + idx as f32 * 37.0 + 34.0;
-                if idx < items.len() && item_bottom <= rect.y + rect.h {
-                    res.action = Some(WidgetAction {
-                        id: id.clone(),
-                        value: ActionValue::Index(idx),
-                    });
-                    res.needs_redraw = true;
-                    return true;
-                }
+            if let Some(idx) = split_sidebar_hit_index(*rect, items, px, py) {
+                res.action = Some(WidgetAction {
+                    id: id.clone(),
+                    value: ActionValue::Index(idx),
+                });
+                res.needs_redraw = true;
             }
             return true;
         }
@@ -4165,5 +4214,24 @@ mod tests {
             find_text_input_at(&with_modal, 150.0, 195.0),
             Some(("modal_in".into(), "world".into()))
         );
+    }
+
+    #[test]
+    fn split_sidebar_hit_index_skips_section_headers() {
+        let rect = Rect::new(0.0, 40.0, 220.0, 400.0);
+        let items = vec![
+            ("##FAVORITES".into(), IconKind::Home),
+            ("Home".into(), IconKind::Home),
+            ("##LOCATIONS".into(), IconKind::Disks),
+            ("USB".into(), IconKind::Disks),
+        ];
+        // Header 0 occupies y=46..68 -> ignored
+        assert_eq!(split_sidebar_hit_index(rect, &items, 40.0, 56.0), None);
+        // Item 1 ("Home") starts at y=70..104 -> index 1
+        assert_eq!(split_sidebar_hit_index(rect, &items, 40.0, 82.0), Some(1));
+        // Header 2 occupies y=107+8=115..137 -> ignored
+        assert_eq!(split_sidebar_hit_index(rect, &items, 40.0, 124.0), None);
+        // Item 3 ("USB") starts at y=139..173 -> index 3
+        assert_eq!(split_sidebar_hit_index(rect, &items, 40.0, 150.0), Some(3));
     }
 }
