@@ -378,6 +378,36 @@ impl NotificationsService {
                         rec.category = s.trim().to_string();
                     }
                 }
+                "suppress-sound" | "suppress_sound" => {
+                    if let Some(b) = value_as_bool(val) {
+                        rec.suppress_sound = b;
+                    }
+                }
+                "sound-name" | "sound_name" => {
+                    if let Some(s) = value_as_string(val) {
+                        let trimmed = s.trim();
+                        if trimmed.is_empty()
+                            || trimmed.eq_ignore_ascii_case("none")
+                            || trimmed.eq_ignore_ascii_case("silent")
+                        {
+                            rec.suppress_sound = true;
+                        }
+                    }
+                }
+                "sound-file" | "sound_file" => {
+                    if let Some(s) = value_as_string(val) {
+                        let decoded = decode_file_uri(&s);
+                        let trimmed = decoded.trim();
+                        if trimmed.is_empty()
+                            || trimmed.eq_ignore_ascii_case("none")
+                            || trimmed.eq_ignore_ascii_case("silent")
+                        {
+                            rec.suppress_sound = true;
+                        } else {
+                            rec.sound_file = trimmed.to_string();
+                        }
+                    }
+                }
                 "image-path" | "image_path" => {
                     if let Some(s) = value_as_string(val) {
                         image_path_val = decode_file_uri(&s);
@@ -551,6 +581,7 @@ impl NotificationsService {
             "actions".into(),
             "icon-static".into(),
             "persistence".into(),
+            "sound".into(),
         ]
     }
 
@@ -747,5 +778,56 @@ mod tests {
         assert!(svc.is_resident(rec.id));
         assert!(svc.remove_item(rec.id));
         assert!(!generated.exists(), "temp PNG should be cleaned up on remove");
+    }
+
+    #[test]
+    fn extracts_sound_suppression_and_sound_file_hints() {
+        let svc = NotificationsService::default();
+        let mut suppressed_hints = HashMap::new();
+        suppressed_hints.insert("suppress-sound".into(), OwnedValue::from(true));
+        let rec1 = svc.push_full(
+            0,
+            "Chat".into(),
+            String::new(),
+            "New message".into(),
+            "Hello".into(),
+            vec![],
+            &suppressed_hints,
+            -1,
+        );
+        assert!(rec1.suppress_sound);
+        assert!(rec1.sound_file.is_empty());
+
+        let mut custom_hints = HashMap::new();
+        custom_hints.insert(
+            "sound-file".into(),
+            Value::from("file:///usr/share/sounds/ping.oga").try_into().unwrap(),
+        );
+        let rec2 = svc.push_full(
+            0,
+            "Chat".into(),
+            String::new(),
+            "Ping".into(),
+            "Custom sound".into(),
+            vec![],
+            &custom_hints,
+            -1,
+        );
+        assert!(!rec2.suppress_sound);
+        assert_eq!(rec2.sound_file, "/usr/share/sounds/ping.oga");
+
+        let mut silent_name_hints = HashMap::new();
+        silent_name_hints.insert("sound-name".into(), Value::from("none").try_into().unwrap());
+        let rec3 = svc.push_full(
+            0,
+            "Chat".into(),
+            String::new(),
+            "Muted".into(),
+            String::new(),
+            vec![],
+            &silent_name_hints,
+            -1,
+        );
+        assert!(rec3.suppress_sound);
     }
 }

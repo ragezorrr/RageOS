@@ -38,6 +38,8 @@ pub struct NotificationRecord {
     /// `-1` when absent; `0..=100` for progress bars.
     pub progress: i32,
     pub category: String,
+    pub suppress_sound: bool,
+    pub sound_file: String,
 }
 
 impl Default for NotificationRecord {
@@ -57,6 +59,8 @@ impl Default for NotificationRecord {
             resident: false,
             progress: -1,
             category: String::new(),
+            suppress_sound: false,
+            sound_file: String::new(),
         }
     }
 }

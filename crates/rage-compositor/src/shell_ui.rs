@@ -3361,6 +3361,29 @@ fn draw_launchpad_app_cell(
 
 /// Shared renderer for toast banners and Notification Center cards including close & action pills.
 #[allow(clippy::too_many_arguments)]
+fn resolve_notification_card_text<'a>(
+    app_name: &'a str,
+    summary: &'a str,
+    body_lines: &'a [String],
+) -> (bool, &'a str, Option<&'a str>, &'a [String]) {
+    let clean_app = app_name.trim();
+    let clean_sum = summary.trim();
+    let app_lbl_src = if clean_app.is_empty() {
+        "Notification"
+    } else {
+        clean_app
+    };
+    let sum_duplicates_app = clean_sum.is_empty()
+        || (!clean_app.is_empty() && clean_sum.to_lowercase() == clean_app.to_lowercase());
+    if !sum_duplicates_app {
+        (true, app_lbl_src, Some(clean_sum), body_lines)
+    } else if body_lines.is_empty() {
+        (false, app_lbl_src, Some(app_lbl_src), &[])
+    } else {
+        (true, app_lbl_src, None, body_lines)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_toast_card_contents(
     canvas: &mut Canvas,
@@ -3472,6 +3495,9 @@ fn draw_toast_card_contents(
         );
     }
 
+    let (show_app_header, app_lbl_src, explicit_title, effective_body) =
+        resolve_notification_card_text(app_name, summary, body_lines);
+
     let crit_w = if is_critical { 54.0 } else { 0.0 };
     let stack_str = stack_badge.unwrap_or("");
     let stack_w = if stack_str.is_empty() {
@@ -3479,24 +3505,24 @@ fn draw_toast_card_contents(
     } else {
         fonts.measure_width_bold(stack_str, 9.0) + 12.0
     };
-    let app_lbl_src = if app_name.trim().is_empty() {
-        "Notification"
+    let app_w = if show_app_header {
+        let app_max = ((header_right
+            - ts_w
+            - if ts_w > 0.0 { 8.0 } else { 0.0 }
+            - if stack_w > 0.0 { stack_w + 6.0 } else { 0.0 })
+            - (card.x + 60.0)
+            - if is_critical { crit_w + 6.0 } else { 0.0 })
+        .max(36.0);
+        let app_elided = fonts.elide_text(app_lbl_src, app_max, 10.5, true);
+        let w = fonts.measure_width_bold(&app_elided, 10.5);
+        canvas.draw_text_bold(fonts, &app_elided, card.x + 60.0, card.y + 19.5, 10.5, micro_ink);
+        w
     } else {
-        app_name.trim()
+        0.0
     };
-    let app_max = ((header_right
-        - ts_w
-        - if ts_w > 0.0 { 8.0 } else { 0.0 }
-        - if stack_w > 0.0 { stack_w + 6.0 } else { 0.0 })
-        - (card.x + 60.0)
-        - if is_critical { crit_w + 6.0 } else { 0.0 })
-    .max(36.0);
-    let app_elided = fonts.elide_text(app_lbl_src, app_max, 10.5, true);
-    let app_w = fonts.measure_width_bold(&app_elided, 10.5);
-    canvas.draw_text_bold(fonts, &app_elided, card.x + 60.0, card.y + 19.5, 10.5, micro_ink);
 
     if is_critical {
-        let bx = card.x + 60.0 + app_w + 6.0;
+        let bx = card.x + 60.0 + if show_app_header { app_w + 6.0 } else { 0.0 };
         let by = card.y + 9.5;
         canvas.fill_rounded_rect(bx, by, 52.0, 14.0, 7.0, crit_col.with_alpha(0.18));
         canvas.stroke_rounded_rect(bx, by, 52.0, 14.0, 7.0, 0.75, crit_col.with_alpha(0.55));
@@ -3527,27 +3553,17 @@ fn draw_toast_card_contents(
         );
     }
 
-    // Tier 2: Bold summary
+    // Tier 2 & Tier 3: Bold summary + wrapped body, promoting body cleanly if summary repeats app_name.
     let text_right = if let Some(tr) = reg.thumb_rect {
         tr.x - 10.0
     } else {
         card.x + card.w - 14.0
     };
     let text_max = (text_right - (card.x + 60.0)).max(50.0);
-    let sum_str = if summary.trim().is_empty() {
-        app_lbl_src
-    } else {
-        summary.trim()
-    };
-    let sum_elided = fonts.elide_text(sum_str, text_max, 13.0, true);
-    canvas.draw_text_bold(fonts, &sum_elided, card.x + 60.0, card.y + 37.0, 13.0, title_ink);
-
-    // Tier 3: Wrapped multi-line body
-    if body_lines.is_empty() {
-        let fallback = fonts.elide_text(app_lbl_src, text_max, 12.0, false);
-        canvas.draw_text(fonts, &fallback, card.x + 60.0, card.y + 54.0, 12.0, body_ink);
-    } else {
-        for (li, line) in body_lines.iter().enumerate() {
+    if let Some(title) = explicit_title {
+        let sum_elided = fonts.elide_text(title, text_max, 13.0, true);
+        canvas.draw_text_bold(fonts, &sum_elided, card.x + 60.0, card.y + 37.0, 13.0, title_ink);
+        for (li, line) in effective_body.iter().enumerate() {
             canvas.draw_text(
                 fonts,
                 line,
@@ -3556,6 +3572,16 @@ fn draw_toast_card_contents(
                 12.0,
                 body_ink,
             );
+        }
+    } else {
+        for (li, line) in effective_body.iter().enumerate() {
+            let y = card.y + 38.0 + li as f32 * 15.5;
+            if li == 0 {
+                let elided = fonts.elide_text(line, text_max, 12.5, true);
+                canvas.draw_text_bold(fonts, &elided, card.x + 60.0, y, 12.5, title_ink);
+            } else {
+                canvas.draw_text(fonts, line, card.x + 60.0, y, 12.0, body_ink);
+            }
         }
     }
 
@@ -3941,4 +3967,30 @@ pub fn render_screenshot_preview_card(
     }
 
     MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_card_text_deduplicates_repeated_app_name_and_summary() {
+        let body = vec!["You have a new message".to_string()];
+        assert_eq!(
+            resolve_notification_card_text("Messenger", "Messenger", &body),
+            (true, "Messenger", None, body.as_slice())
+        );
+        assert_eq!(
+            resolve_notification_card_text("Чат", "чат", &body),
+            (true, "Чат", None, body.as_slice())
+        );
+        assert_eq!(
+            resolve_notification_card_text("Messenger", "Messenger", &[]),
+            (false, "Messenger", Some("Messenger"), &[][..])
+        );
+        assert_eq!(
+            resolve_notification_card_text("Files", "Copy Complete", &body),
+            (true, "Files", Some("Copy Complete"), body.as_slice())
+        );
+    }
 }

@@ -219,6 +219,37 @@ pub fn scan_applications() -> Vec<DesktopEntry> {
     list
 }
 
+/// Returns `true` for desktop apps in XDG browser, chat, or web-app categories
+/// that emit their own notification audio internally.
+pub fn is_self_voicing_desktop_entry(entry: &DesktopEntry) -> bool {
+    entry.categories.iter().any(|c| {
+        matches!(
+            c.as_str(),
+            "WebBrowser" | "InstantMessaging" | "Chat" | "VideoConference"
+        )
+    }) || entry
+        .startup_wm_class
+        .as_deref()
+        .is_some_and(|w| w.starts_with("crx_"))
+        || entry.exec.contains("--app-id=")
+}
+
+/// Collects raw identifiers (`id`, `name`, `startup_wm_class`) for self-voicing applications.
+pub fn scan_self_voicing_notif_identifiers() -> Vec<String> {
+    let mut keys = Vec::new();
+    for entry in scan_applications() {
+        if !is_self_voicing_desktop_entry(&entry) {
+            continue;
+        }
+        keys.push(entry.id);
+        keys.push(entry.name);
+        if let Some(wm) = entry.startup_wm_class {
+            keys.push(wm);
+        }
+    }
+    keys
+}
+
 /// Filters scanned applications by case-insensitive substring on name, comment, or id.
 pub fn search_applications<'a>(apps: &'a [DesktopEntry], query: &str) -> Vec<&'a DesktopEntry> {
     let q = query.trim().to_lowercase();
@@ -272,5 +303,40 @@ Terminal=false
         let fp1 = applications_fingerprint();
         let fp2 = applications_fingerprint();
         assert_eq!(fp1, fp2);
+    }
+
+    #[test]
+    fn identifies_self_voicing_browsers_chat_and_web_apps() {
+        let browser = parse_desktop_entry(
+            "web-browser",
+            Path::new("/tmp/wb.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Web Browser\nExec=browser %u\nCategories=Network;WebBrowser;\n",
+        )
+        .unwrap();
+        assert!(is_self_voicing_desktop_entry(&browser));
+
+        let chat = parse_desktop_entry(
+            "org.example.chat",
+            Path::new("/tmp/chat.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Messenger\nExec=msg\nCategories=Chat;InstantMessaging;\n",
+        )
+        .unwrap();
+        assert!(is_self_voicing_desktop_entry(&chat));
+
+        let pwa = parse_desktop_entry(
+            "web-app-chat",
+            Path::new("/tmp/pwa.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Web Chat\nExec=/usr/bin/browser --app-id=abcdef\nStartupWMClass=crx_abcdef\n",
+        )
+        .unwrap();
+        assert!(is_self_voicing_desktop_entry(&pwa));
+
+        let files = parse_desktop_entry(
+            "rage-files",
+            Path::new("/tmp/rf.desktop"),
+            "[Desktop Entry]\nType=Application\nName=Files\nExec=rage-files\nCategories=System;FileManager;\n",
+        )
+        .unwrap();
+        assert!(!is_self_voicing_desktop_entry(&files));
     }
 }

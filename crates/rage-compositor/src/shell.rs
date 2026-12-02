@@ -1035,6 +1035,8 @@ pub struct ShellState {
     nc_expanded_groups: HashSet<String>,
     muted_notif_apps: Vec<String>,
     muted_notif_mtime: i64,
+    silent_notif_apps: Vec<String>,
+    silent_notif_mtime: i64,
     osd: Option<ActiveOsd>,
     osd_buf: Option<(Rect, MemoryRenderBuffer)>,
     screenshot_preview: Option<ActiveScreenshotPreview>,
@@ -1404,6 +1406,34 @@ pub struct NotificationHistoryItem {
 
 const DEFAULT_DOCK_ICON_COUNT: usize = 10; // Launcher + 8 pinned + Trash
 
+fn load_effective_silent_notif_apps(path: &std::path::Path) -> Vec<String> {
+    let defaults = rage_sys::desktop_apps::scan_self_voicing_notif_identifiers();
+    rage_theme::load_effective_silent_notif_apps_from(path, &defaults)
+}
+
+fn sync_notif_rule_file(
+    path: Option<std::path::PathBuf>,
+    cached_mtime: &mut i64,
+    cached_apps: &mut Vec<String>,
+    loader: fn(&std::path::Path) -> Vec<String>,
+) {
+    if cfg!(test) {
+        return;
+    }
+    let Some(path) = path else {
+        return;
+    };
+    let mtime = std::fs::metadata(&path)
+        .and_then(|m| m.modified())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|_| std::io::Error::other("time")))
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(-1);
+    if mtime != *cached_mtime {
+        *cached_mtime = mtime;
+        *cached_apps = loader(&path);
+    }
+}
+
 impl ShellState {
     pub fn new(theme: &RageTheme) -> Self {
         let output_size = Size::from((1280, 800));
@@ -1572,6 +1602,14 @@ impl ShellState {
                 rage_theme::load_muted_notif_apps()
             },
             muted_notif_mtime: 0,
+            silent_notif_apps: if cfg!(test) {
+                Vec::new()
+            } else {
+                load_effective_silent_notif_apps(
+                    &rage_theme::notif_sound_rules_path().unwrap_or_default(),
+                )
+            },
+            silent_notif_mtime: 0,
             osd: None,
             osd_buf: None,
             screenshot_preview: None,
@@ -3404,21 +3442,35 @@ impl ShellState {
     }
 
     fn refresh_muted_notif_apps(&mut self) {
-        if cfg!(test) {
-            return;
+        sync_notif_rule_file(
+            rage_theme::notif_rules_path(),
+            &mut self.muted_notif_mtime,
+            &mut self.muted_notif_apps,
+            rage_theme::load_muted_notif_apps_from,
+        );
+    }
+
+    pub(crate) fn should_play_notification_sound(
+        &mut self,
+        desktop_entry: &str,
+        app_name: &str,
+        urgency: u8,
+        suppress_sound: bool,
+        is_new_toast: bool,
+    ) -> bool {
+        if !is_new_toast || !self.model.notif_sound || suppress_sound || urgency == 0 {
+            return false;
         }
-        let Some(path) = rage_theme::notif_rules_path() else {
-            return;
-        };
-        let mtime = std::fs::metadata(&path)
-            .and_then(|m| m.modified())
-            .and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|_| std::io::Error::other("time")))
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(-1);
-        if mtime != self.muted_notif_mtime {
-            self.muted_notif_mtime = mtime;
-            self.muted_notif_apps = rage_theme::load_muted_notif_apps_from(&path);
+        if self.model.dnd_enabled && urgency < 2 {
+            return false;
         }
+        sync_notif_rule_file(
+            rage_theme::notif_sound_rules_path(),
+            &mut self.silent_notif_mtime,
+            &mut self.silent_notif_apps,
+            load_effective_silent_notif_apps,
+        );
+        !rage_theme::is_notif_app_muted(&self.silent_notif_apps, desktop_entry, app_name)
     }
 
     fn dismiss_notif_group(&mut self, app_key: &str) {
@@ -3595,6 +3647,15 @@ impl ShellState {
             expire_ms > 0,
         );
 
+        let sound_allowed = self.should_play_notification_sound(
+            &rec.desktop_entry,
+            &rec.app_name,
+            rec.urgency,
+            rec.suppress_sound,
+            true,
+        );
+        let sound_file = rec.sound_file;
+
         let is_new_toast = if let Some(existing) = self.toasts.iter_mut().find(|t| t.id == rec.id && rec.id != 0) {
             existing.app_name = rec.app_name;
             existing.app_icon = rec.app_icon;
@@ -3668,8 +3729,12 @@ impl ShellState {
             }
             true
         };
-        if !cfg!(test) && is_new_toast && self.model.notif_sound && (!self.model.dnd_enabled || rec.urgency >= 2) {
-            rage_sys::dbus_clients::play_notification_chime();
+        if !cfg!(test) && is_new_toast && sound_allowed {
+            if !sound_file.is_empty() && std::path::Path::new(&sound_file).is_file() {
+                rage_sys::dbus_clients::play_notification_sound_file(&sound_file);
+            } else {
+                rage_sys::dbus_clients::play_notification_chime();
+            }
         }
         self.toasts_dirty = true;
         self.ui_dirty = true;
@@ -9744,6 +9809,27 @@ mod tests {
         assert!(shell.toasts[0].actions.is_empty());
         assert!(shell.toasts[0].progress.is_none());
         assert_eq!(shell.notif_history[0].summary, "Private Message");
+    }
+
+    #[test]
+    fn notification_sound_honors_suppress_hint_low_urgency_and_app_rules() {
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.model.notif_sound = true;
+        shell.model.dnd_enabled = false;
+
+        // Regular normal notification plays system chime
+        assert!(shell.should_play_notification_sound("org.rageos.Files", "Files", 1, false, true));
+        // Updated existing toast does not double-chime
+        assert!(!shell.should_play_notification_sound("org.rageos.Files", "Files", 1, false, false));
+        // App passing FreeDesktop suppress-sound hint silences server chime
+        assert!(!shell.should_play_notification_sound("org.example.Chat", "Chat", 1, true, true));
+        // Low-urgency notifications remain silent
+        assert!(!shell.should_play_notification_sound("org.rageos.Files", "Files", 0, false, true));
+        // App listed in silent_notif_apps suppresses server chime even without hint
+        shell.silent_notif_apps = vec!["web-browser".into(), "chatclient".into()];
+        assert!(!shell.should_play_notification_sound("web-browser", "Web Browser", 1, false, true));
+        assert!(!shell.should_play_notification_sound("", "Chat Client", 1, false, true));
     }
 
     #[test]

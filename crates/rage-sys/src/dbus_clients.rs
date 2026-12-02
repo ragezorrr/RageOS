@@ -320,17 +320,8 @@ pub fn build_notification_chime_wav() -> Vec<u8> {
     wav
 }
 
-/// Plays a short notification chime without blocking the caller thread.
-pub fn play_notification_chime() {
-    std::thread::spawn(|| {
-        let dir = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let path = dir.join("rageos-chime.wav");
-        if !path.is_file() {
-            let _ = std::fs::write(&path, build_notification_chime_wav());
-        }
+fn spawn_play_audio_path(path: std::path::PathBuf) {
+    std::thread::spawn(move || {
         for bin in ["pw-play", "paplay", "aplay"] {
             if let Ok(mut child) = std::process::Command::new(bin)
                 .arg(&path)
@@ -343,6 +334,29 @@ pub fn play_notification_chime() {
             }
         }
     });
+}
+
+/// Plays a short notification chime without blocking the caller thread.
+pub fn play_notification_chime() {
+    std::thread::spawn(|| {
+        let dir = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let path = dir.join("rageos-chime.wav");
+        if !path.is_file() {
+            let _ = std::fs::write(&path, build_notification_chime_wav());
+        }
+        spawn_play_audio_path(path);
+    });
+}
+
+/// Plays an application-provided notification sound file (`sound-file` hint) if present.
+pub fn play_notification_sound_file(path: &str) {
+    let pb = std::path::PathBuf::from(path);
+    if pb.is_file() {
+        spawn_play_audio_path(pb);
+    }
 }
 
 #[cfg(test)]

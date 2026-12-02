@@ -555,13 +555,22 @@ pub fn load_greeter_theme() -> RageTheme {
     RageTheme::default()
 }
 
-/// Returns the configuration path for muted notification application identifiers.
-pub fn notif_rules_path() -> Option<std::path::PathBuf> {
+fn rageos_config_file(name: &str) -> Option<std::path::PathBuf> {
     let base = std::env::var_os("XDG_CONFIG_HOME")
         .filter(|v| !v.is_empty())
         .map(std::path::PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
-    Some(base.join("rageos").join("notif_rules.conf"))
+    Some(base.join("rageos").join(name))
+}
+
+/// Returns the configuration path for muted notification application identifiers.
+pub fn notif_rules_path() -> Option<std::path::PathBuf> {
+    rageos_config_file("notif_rules.conf")
+}
+
+/// Returns the configuration path for notification sound-muted application identifiers.
+pub fn notif_sound_rules_path() -> Option<std::path::PathBuf> {
+    rageos_config_file("notif_sound_rules.conf")
 }
 
 /// Normalizes an application identifier or display name for consistent notification rule matching.
@@ -574,11 +583,15 @@ pub fn normalize_notif_app_key(raw: &str) -> String {
     }
 }
 
-/// Loads muted application keys from a specific rules file.
-pub fn load_muted_notif_apps_from(path: &std::path::Path) -> Vec<String> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return Vec::new();
-    };
+fn compact_notif_key(raw: &str) -> String {
+    normalize_notif_app_key(raw)
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect()
+}
+
+fn load_notif_key_list_if_present(path: &std::path::Path) -> Option<Vec<String>> {
+    let raw = std::fs::read_to_string(path).ok()?;
     let mut out = Vec::new();
     for line in raw.lines() {
         let norm = normalize_notif_app_key(line);
@@ -586,18 +599,10 @@ pub fn load_muted_notif_apps_from(path: &std::path::Path) -> Vec<String> {
             out.push(norm);
         }
     }
-    out
+    Some(out)
 }
 
-/// Loads muted application keys from `~/.config/rageos/notif_rules.conf`.
-pub fn load_muted_notif_apps() -> Vec<String> {
-    notif_rules_path()
-        .map(|p| load_muted_notif_apps_from(&p))
-        .unwrap_or_default()
-}
-
-/// Saves muted application keys to a specific rules file.
-pub fn save_muted_notif_apps_to(path: &std::path::Path, apps: &[String]) -> std::io::Result<()> {
+fn save_notif_key_list_to(path: &std::path::Path, apps: &[String]) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -612,6 +617,23 @@ pub fn save_muted_notif_apps_to(path: &std::path::Path, apps: &[String]) -> std:
     std::fs::write(path, uniq.join("\n"))
 }
 
+/// Loads muted application keys from a specific rules file.
+pub fn load_muted_notif_apps_from(path: &std::path::Path) -> Vec<String> {
+    load_notif_key_list_if_present(path).unwrap_or_default()
+}
+
+/// Loads muted application keys from `~/.config/rageos/notif_rules.conf`.
+pub fn load_muted_notif_apps() -> Vec<String> {
+    notif_rules_path()
+        .map(|p| load_muted_notif_apps_from(&p))
+        .unwrap_or_default()
+}
+
+/// Saves muted application keys to a specific rules file.
+pub fn save_muted_notif_apps_to(path: &std::path::Path, apps: &[String]) -> std::io::Result<()> {
+    save_notif_key_list_to(path, apps)
+}
+
 /// Saves muted application keys to `~/.config/rageos/notif_rules.conf`.
 pub fn save_muted_notif_apps(apps: &[String]) -> std::io::Result<()> {
     let Some(path) = notif_rules_path() else {
@@ -620,13 +642,52 @@ pub fn save_muted_notif_apps(apps: &[String]) -> std::io::Result<()> {
     save_muted_notif_apps_to(&path, apps)
 }
 
-/// Returns `true` when either `desktop_entry` or `app_name` matches the muted app list.
+/// Loads sound-muted application keys from `path` when the config file exists (`None` if not configured yet).
+pub fn load_silent_notif_apps_from(path: &std::path::Path) -> Option<Vec<String>> {
+    load_notif_key_list_if_present(path)
+}
+
+/// Resolves sound-muted notification app keys from `path`, falling back to normalized defaults if unconfigured.
+pub fn load_effective_silent_notif_apps_from(
+    path: &std::path::Path,
+    default_identifiers: &[String],
+) -> Vec<String> {
+    if let Some(saved) = load_silent_notif_apps_from(path) {
+        return saved;
+    }
+    let mut defaults = Vec::new();
+    for raw in default_identifiers {
+        let norm = normalize_notif_app_key(raw);
+        if !norm.is_empty() && !defaults.contains(&norm) {
+            defaults.push(norm);
+        }
+    }
+    defaults
+}
+
+/// Saves sound-muted application keys to a specific rules file.
+pub fn save_silent_notif_apps_to(path: &std::path::Path, apps: &[String]) -> std::io::Result<()> {
+    save_notif_key_list_to(path, apps)
+}
+
+/// Saves sound-muted application keys to `~/.config/rageos/notif_sound_rules.conf`.
+pub fn save_silent_notif_apps(apps: &[String]) -> std::io::Result<()> {
+    let Some(path) = notif_sound_rules_path() else {
+        return Ok(());
+    };
+    save_silent_notif_apps_to(&path, apps)
+}
+
+/// Returns `true` when either `desktop_entry` or `app_name` matches a notification rule list.
 pub fn is_notif_app_muted(muted: &[String], desktop_entry: &str, app_name: &str) -> bool {
     let de = normalize_notif_app_key(desktop_entry);
     let an = normalize_notif_app_key(app_name);
-    muted
-        .iter()
-        .any(|m| (!de.is_empty() && m == &de) || (!an.is_empty() && m == &an))
+    let de_c = compact_notif_key(desktop_entry);
+    let an_c = compact_notif_key(app_name);
+    muted.iter().any(|m| {
+        (!de.is_empty() && (m == &de || (!de_c.is_empty() && compact_notif_key(m) == de_c)))
+            || (!an.is_empty() && (m == &an || (!an_c.is_empty() && compact_notif_key(m) == an_c)))
+    })
 }
 
 #[cfg(test)]
@@ -651,8 +712,16 @@ mod tests {
         let loaded = load_muted_notif_apps_from(&path);
         assert!(is_notif_app_muted(&loaded, "org.rageos.Store.desktop", "Store"));
         assert!(is_notif_app_muted(&loaded, "", "rage-files"));
+        assert!(is_notif_app_muted(&["web-browser".into()], "", "Web Browser"));
         assert!(!is_notif_app_muted(&loaded, "", "Terminal"));
         let _ = std::fs::remove_file(&path);
+
+        let snd_path = std::env::temp_dir().join("rage_theme_notif_sound_rules_test.conf");
+        let _ = std::fs::remove_file(&snd_path);
+        assert!(load_silent_notif_apps_from(&snd_path).is_none());
+        save_silent_notif_apps_to(&snd_path, &[]).unwrap();
+        assert_eq!(load_silent_notif_apps_from(&snd_path), Some(Vec::new()));
+        let _ = std::fs::remove_file(&snd_path);
     }
 
     #[test]

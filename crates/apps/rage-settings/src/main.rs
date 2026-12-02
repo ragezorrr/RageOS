@@ -11,7 +11,9 @@ use rage_sys::{
         send_desktop_notification, system_bus, BluezAdapterProxy, DesktopNotification,
         NetworkManagerProxy, UPowerDeviceProxy,
     },
-    desktop_apps::scan_applications,
+    desktop_apps::{
+        is_self_voicing_desktop_entry, scan_applications, scan_self_voicing_notif_identifiers,
+    },
     system_info::{
         current_username, list_backlights, list_local_users, read_battery_status,
         read_memory_info, read_os_info, set_backlight_ratio, trigger_system_reboot,
@@ -23,8 +25,10 @@ use rage_sys::{
     },
 };
 use rage_theme::{
-    is_notif_app_muted, load_muted_notif_apps, normalize_notif_app_key, save_muted_notif_apps,
-    AccentPreset, Color, DockStyle, RageTheme, ThemeMode, WindowButtonsSide,
+    is_notif_app_muted, load_effective_silent_notif_apps_from, load_muted_notif_apps,
+    normalize_notif_app_key, notif_sound_rules_path, save_muted_notif_apps,
+    save_silent_notif_apps, AccentPreset, Color, DockStyle, RageTheme, ThemeMode,
+    WindowButtonsSide,
 };
 use rage_ui::{
     apply_theme_snapshot, draw_glyph_icon, load_image_file, resolve_asset_path, run_app,
@@ -250,6 +254,7 @@ struct SettingsApp {
     notif_duration_secs: u8,
     notif_sound: bool,
     notif_muted_apps: Vec<String>,
+    notif_silent_apps: Vec<String>,
     notif_app_rows: Vec<(String, String)>,
     temp_celsius: bool,
     font_size_slider: f32,
@@ -333,6 +338,28 @@ fn resolve_section_tab_by_arg(name: &str) -> Option<usize> {
     SECTIONS.iter().position(|sec| norm(sec.title) == target)
 }
 
+fn toggle_notif_rule_key(list: &mut Vec<String>, app_id: &str, name: &str, enable: bool) {
+    let key = normalize_notif_app_key(app_id);
+    let name_key = normalize_notif_app_key(name);
+    list.retain(|k| k != &key && k != &name_key && !is_notif_app_muted(std::slice::from_ref(k), app_id, name));
+    if enable && !key.is_empty() {
+        list.push(key);
+    }
+}
+
+fn load_settings_silent_apps() -> Vec<String> {
+    let defaults = scan_self_voicing_notif_identifiers();
+    notif_sound_rules_path()
+        .map(|p| load_effective_silent_notif_apps_from(&p, &defaults))
+        .unwrap_or_else(|| {
+            defaults
+                .into_iter()
+                .map(|s| normalize_notif_app_key(&s))
+                .filter(|k| !k.is_empty())
+                .collect()
+        })
+}
+
 fn build_notif_app_rows(discover_desktop: bool) -> Vec<(String, String)> {
     let mut rows = vec![
         ("rage-files".to_string(), "Files".to_string()),
@@ -345,7 +372,9 @@ fn build_notif_app_rows(discover_desktop: bool) -> Vec<(String, String)> {
         ("rage-calendar".to_string(), "Calendar".to_string()),
     ];
     if discover_desktop {
-        for app in scan_applications() {
+        let mut scanned = scan_applications();
+        scanned.sort_by_key(|a| !is_self_voicing_desktop_entry(a));
+        for app in scanned {
             let key = normalize_notif_app_key(&app.id);
             if key.is_empty()
                 || rows
@@ -355,7 +384,7 @@ fn build_notif_app_rows(discover_desktop: bool) -> Vec<(String, String)> {
                 continue;
             }
             rows.push((app.id, app.name));
-            if rows.len() >= 12 {
+            if rows.len() >= 20 {
                 break;
             }
         }
@@ -452,6 +481,7 @@ impl Default for SettingsApp {
             notif_duration_secs: 5,
             notif_sound: true,
             notif_muted_apps: load_muted_notif_apps(),
+            notif_silent_apps: load_settings_silent_apps(),
             notif_app_rows: build_notif_app_rows(true),
             temp_celsius: true,
             font_size_slider: 0.45,
@@ -2041,15 +2071,29 @@ impl SettingsApp {
                 });
                 let app_card_y = card_y + 348.0;
                 let app_card_h = (self.notif_app_rows.len() as f32 * 38.0 + 16.0).max(54.0);
-                let mut app_children = Vec::with_capacity(self.notif_app_rows.len() * 2);
+                let mut app_children = Vec::with_capacity(self.notif_app_rows.len() * 3);
                 for (i, (id, name)) in self.notif_app_rows.iter().enumerate() {
                     let ry = app_card_y + 12.0 + i as f32 * 38.0;
                     let enabled = !is_notif_app_muted(&self.notif_muted_apps, id, name);
+                    let sound_on = !is_notif_app_muted(&self.notif_silent_apps, id, name);
                     app_children.push(Widget::Label {
-                        rect: Rect::new(x + 16.0, ry + 4.0, (w - 88.0).max(80.0), 20.0),
+                        rect: Rect::new(x + 16.0, ry + 4.0, (w - 130.0).max(80.0), 20.0),
                         text: name.clone(),
                         size: 13.5,
                         secondary: false,
+                    });
+                    app_children.push(Widget::GlassButton {
+                        rect: Rect::new(x + w - 98.0, ry + 2.0, 32.0, 24.0),
+                        id: format!("notif_app_sound_{i}"),
+                        label: String::new(),
+                        tint: None,
+                        icon: Some(if sound_on {
+                            IconKind::Volume
+                        } else {
+                            IconKind::VolumeMuted
+                        }),
+                        destructive: false,
+                        loading: false,
                     });
                     app_children.push(Widget::Toggle {
                         rect: Rect::new(x + w - 58.0, ry + 2.0, 42.0, 24.0),
@@ -2915,16 +2959,28 @@ impl RageApp for SettingsApp {
                     ..Default::default()
                 });
             }
-            (id, ActionValue::Bool(allowed)) if id.starts_with("notif_app_") => {
+            (id, ActionValue::Bool(allowed))
+                if id.starts_with("notif_app_") && !id.starts_with("notif_app_sound_") =>
+            {
                 if let Ok(idx) = id[10..].parse::<usize>() {
                     if let Some((app_id, name)) = self.notif_app_rows.get(idx) {
-                        let key = normalize_notif_app_key(app_id);
-                        let name_key = normalize_notif_app_key(name);
-                        self.notif_muted_apps.retain(|k| k != &key && k != &name_key);
-                        if !allowed && !key.is_empty() {
-                            self.notif_muted_apps.push(key);
-                        }
+                        toggle_notif_rule_key(&mut self.notif_muted_apps, app_id, name, !allowed);
                         let _ = save_muted_notif_apps(&self.notif_muted_apps);
+                    }
+                }
+            }
+            (id, ActionValue::Trigger) if id.starts_with("notif_app_sound_") => {
+                if let Ok(idx) = id[16..].parse::<usize>() {
+                    if let Some((app_id, name)) = self.notif_app_rows.get(idx) {
+                        let currently_silent =
+                            is_notif_app_muted(&self.notif_silent_apps, app_id, name);
+                        toggle_notif_rule_key(
+                            &mut self.notif_silent_apps,
+                            app_id,
+                            name,
+                            !currently_silent,
+                        );
+                        let _ = save_silent_notif_apps(&self.notif_silent_apps);
                     }
                 }
             }
@@ -3289,6 +3345,7 @@ mod tests {
             notif_duration_secs: 5,
             notif_sound: true,
             notif_muted_apps: load_muted_notif_apps(),
+            notif_silent_apps: load_settings_silent_apps(),
             notif_app_rows: build_notif_app_rows(true),
             temp_celsius: true,
             font_size_slider: 0.45,
@@ -3378,5 +3435,15 @@ mod tests {
         let bt = resolve_section_tab_by_arg("Bluetooth").expect("bt tab");
         assert_eq!(SECTIONS[bt].title, "Bluetooth");
         assert!(resolve_section_tab_by_arg("nonexistent").is_none());
+    }
+
+    #[test]
+    fn toggle_notif_rule_key_updates_and_clears_matching_entries() {
+        let mut list = vec!["web-browser".into()];
+        assert!(is_notif_app_muted(&list, "web-browser", "Web Browser"));
+        toggle_notif_rule_key(&mut list, "web-browser", "Web Browser", false);
+        assert!(!is_notif_app_muted(&list, "web-browser", "Web Browser"));
+        toggle_notif_rule_key(&mut list, "org.example.Chat.desktop", "Chat", true);
+        assert!(is_notif_app_muted(&list, "org.example.Chat", "Chat"));
     }
 }
