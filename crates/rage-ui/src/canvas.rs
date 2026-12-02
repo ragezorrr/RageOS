@@ -2015,11 +2015,30 @@ impl<'a> Canvas<'a> {
         }
         let full_inside_alpha = 1.0 - inside_rem;
 
-        let max_ext = ((radius + s_f) * 1.5).clamp(0.0, (half_w + s_f).min(half_h + s_f));
-        let inner_x0 = ((x - 1.0 + 1.0).ceil() as i32).max(min_x);
-        let inner_x1 = ((x + w).floor() as i32 - 1).min(max_x);
+        let mut lut = Vec::with_capacity((spread as usize + 2) * 4 + 1);
+        let max_lut_idx = (spread as usize + 2) * 4;
+        for idx in 0..=max_lut_idx {
+            let d = -1.0 + (idx as f32) * 0.25;
+            let mut rem = 1.0_f32;
+            for i in 1..=spread {
+                let expand = i as f32;
+                let a = step_alpha * (1.0 - (expand / (s_f + 1.0)));
+                let dist = d - expand;
+                if dist < 0.75 {
+                    let cov = (0.75 - dist).clamp(0.0, 1.0);
+                    rem *= 1.0 - (a * cov);
+                }
+            }
+            lut.push(1.0 - rem);
+        }
+        let max_d = s_f + 0.75;
+        let lut_last = (lut.len() - 1) as f32;
+
+        let max_ext = (radius * 1.5).clamp(0.0, half_w.min(half_h));
+        let inner_x0 = ((x + 1.0).ceil() as i32).max(min_x);
+        let inner_x1 = ((x + w - 1.0).floor() as i32).min(max_x);
         let inner_y0 = (y + offset_y + 1.0).ceil() as i32;
-        let inner_y1 = (y + offset_y - 1.0 + h).floor() as i32;
+        let inner_y1 = (y + offset_y + h - 1.0).floor() as i32;
         let safe_x0 = ((x + max_ext + 1.0).ceil() as i32).max(min_x);
         let safe_x1 = ((x + w - max_ext - 1.0).floor() as i32).min(max_x);
         let safe_y0 = (y + offset_y + max_ext + 1.0).ceil() as i32;
@@ -2028,24 +2047,18 @@ impl<'a> Canvas<'a> {
         let blend_shadow_px = |this: &mut Self, px: i32, py: i32| {
             let rx = (px as f32 + 0.5) - cx;
             let ry = (py as f32 + 0.5) - cy;
-            let mut rem = 1.0_f32;
-            for i in 1..=spread {
-                let expand = i as f32;
-                let a = step_alpha * (1.0 - (expand / (s_f + 1.0)));
-                let d = superellipse_box_sdf(
-                    rx,
-                    ry,
-                    half_w + expand,
-                    half_h + expand,
-                    radius + expand,
-                    true,
-                );
-                if d < 0.75 {
-                    let cov = (0.75 - d).clamp(0.0, 1.0);
-                    rem *= 1.0 - (a * cov);
-                }
+            let d0 = superellipse_box_sdf(rx, ry, half_w, half_h, radius, true);
+            if d0 >= max_d {
+                return;
             }
-            let alpha = 1.0 - rem;
+            let alpha = if d0 <= -1.0 {
+                full_inside_alpha
+            } else {
+                let pos = ((d0 + 1.0) * 4.0).clamp(0.0, lut_last);
+                let i0 = (pos.floor() as usize).min(lut.len() - 2);
+                let frac = (pos - i0 as f32).clamp(0.0, 1.0);
+                lut[i0] + (lut[i0 + 1] - lut[i0]) * frac
+            };
             if alpha > 0.001 {
                 this.blend_pixel(px, py, black, alpha);
             }
@@ -2700,5 +2713,28 @@ mod tests {
         let w_reg = fonts.measure_width("Wed Dec 2 11:51", 13.0);
         let w_bold = fonts.measure_width_bold("Wed Dec 2 11:51", 13.0);
         assert!(w_reg > 40.0 && w_bold > 40.0);
+    }
+
+    #[test]
+    fn draw_soft_shadow_produces_interior_halo_and_transparent_margin() {
+        let mut buf = vec![0u8; 96 * 96 * 4];
+        {
+            let mut c = Canvas::new(96, 96, &mut buf);
+            c.draw_soft_shadow(24.0, 24.0, 48.0, 48.0, 10.0, 14, 5.0, 0.028);
+        }
+        let px_a = |x: i32, y: i32| buf[((y * 96 + x) * 4 + 3) as usize];
+        // Deep interior has consistent non-zero shadow alpha
+        let interior = px_a(48, 48);
+        assert!(interior > 30, "expected solid interior shadow alpha, got {interior}");
+        // Halo just outside right border within spread is positive and fades smoothly
+        let near_halo = px_a(75, 48);
+        let mid_halo = px_a(80, 48);
+        assert!(
+            near_halo > mid_halo && mid_halo > 0,
+            "expected smooth outer halo falloff: near={near_halo}, mid={mid_halo}"
+        );
+        // Pixels outside spread + 2 remain completely transparent
+        assert_eq!(px_a(2, 2), 0);
+        assert_eq!(px_a(94, 48), 0);
     }
 }

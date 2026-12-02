@@ -18,6 +18,49 @@ pub mod dbus {
     pub const POLKIT_INTERFACE: &str = "org.rageos.Polkit";
 }
 
+/// Rich FreeDesktop notification payload transmitted from `rage-daemons` to the compositor shell.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct NotificationRecord {
+    pub id: u32,
+    pub app_name: String,
+    pub app_icon: String,
+    pub desktop_entry: String,
+    pub image_path: String,
+    pub summary: String,
+    pub body: String,
+    pub actions: Vec<String>,
+    /// `0` = Low, `1` = Normal, `2` = Critical.
+    pub urgency: u8,
+    /// `-1` = server default, `0` = persistent, `>0` = timeout in milliseconds.
+    pub expire_timeout: i32,
+    pub transient: bool,
+    pub resident: bool,
+    /// `-1` when absent; `0..=100` for progress bars.
+    pub progress: i32,
+    pub category: String,
+}
+
+impl Default for NotificationRecord {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            app_name: String::new(),
+            app_icon: String::new(),
+            desktop_entry: String::new(),
+            image_path: String::new(),
+            summary: String::new(),
+            body: String::new(),
+            actions: Vec::new(),
+            urgency: 1,
+            expire_timeout: -1,
+            transient: false,
+            resident: false,
+            progress: -1,
+            category: String::new(),
+        }
+    }
+}
+
 /// Shell overlay toggles triggered by shortcuts, top bar, or dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub enum ShellOverlay {
@@ -47,6 +90,9 @@ pub struct ThemeSnapshot {
     pub dnd_enabled: bool,
     pub notif_banners: bool,
     pub notif_lockscreen: bool,
+    pub notif_lockscreen_mode: u8,
+    pub notif_duration_secs: u8,
+    pub notif_sound: bool,
     pub night_color: bool,
     pub reduce_transparency: bool,
     pub natural_scroll: bool,
@@ -76,6 +122,9 @@ impl From<&rage_theme::RageTheme> for ThemeSnapshot {
             dnd_enabled: theme.prefs.dnd_enabled,
             notif_banners: theme.prefs.notif_banners,
             notif_lockscreen: theme.prefs.notif_lockscreen,
+            notif_lockscreen_mode: theme.prefs.notif_lockscreen_mode,
+            notif_duration_secs: theme.prefs.notif_duration_secs,
+            notif_sound: theme.prefs.notif_sound,
             night_color: theme.prefs.night_color,
             reduce_transparency: theme.prefs.reduce_transparency,
             natural_scroll: theme.prefs.natural_scroll,

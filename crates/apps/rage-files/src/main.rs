@@ -817,7 +817,8 @@ struct FilesApp {
     renaming: Option<(PathBuf, String)>,
     path_bar: Option<String>,
     pending_focus_input: Option<String>,
-    context_menu: Option<(f32, f32)>,
+    context_menu: Option<(f32, f32, Vec<(String, bool)>)>,
+    last_hover_list_row: Option<usize>,
     scroll_row: usize,
     scroll_accum: f32,
     last_view_size: (f32, f32),
@@ -921,6 +922,7 @@ impl FilesApp {
             path_bar: None,
             pending_focus_input: None,
             context_menu: None,
+            last_hover_list_row: None,
             scroll_row: 0,
             scroll_accum: 0.0,
             last_view_size: (828.0, 520.0),
@@ -1594,27 +1596,50 @@ impl FilesApp {
                 self.status = format!("{} canceled", kind.label());
             } else if let Some(msg) = err {
                 self.status = format!("{} failed: {msg}", kind.label());
-            } else if pairs.len() == 1 {
-                let verb = match kind {
-                    FileOpKind::Copy => "Copied",
-                    FileOpKind::Move => "Moved",
-                    FileOpKind::Duplicate => "Duplicated",
-                };
-                self.status = format!(
-                    "{verb}: {}",
-                    pairs[0]
-                        .1
-                        .file_name()
-                        .map(|n| n.to_string_lossy())
-                        .unwrap_or_default()
-                );
+                if !cfg!(test) {
+                    rage_sys::dbus_clients::send_desktop_notification(
+                        rage_sys::dbus_clients::DesktopNotification {
+                            app_name: "Files".into(),
+                            app_icon: "rage-files".into(),
+                            desktop_entry: "org.rageos.Files".into(),
+                            summary: format!("{} Failed", kind.label()),
+                            body: msg,
+                            urgency: 2,
+                            ..Default::default()
+                        },
+                    );
+                }
             } else {
                 let verb = match kind {
                     FileOpKind::Copy => "Copied",
                     FileOpKind::Move => "Moved",
                     FileOpKind::Duplicate => "Duplicated",
                 };
-                self.status = format!("{verb} {} items", pairs.len());
+                let summary_body = if pairs.len() == 1 {
+                    format!(
+                        "{verb}: {}",
+                        pairs[0]
+                            .1
+                            .file_name()
+                            .map(|n| n.to_string_lossy())
+                            .unwrap_or_default()
+                    )
+                } else {
+                    format!("{verb} {} items", pairs.len())
+                };
+                self.status = summary_body.clone();
+                if !cfg!(test) && !pairs.is_empty() {
+                    rage_sys::dbus_clients::send_desktop_notification(
+                        rage_sys::dbus_clients::DesktopNotification {
+                            app_name: "Files".into(),
+                            app_icon: "rage-files".into(),
+                            desktop_entry: "org.rageos.Files".into(),
+                            summary: format!("{} Complete", kind.label()),
+                            body: summary_body,
+                            ..Default::default()
+                        },
+                    );
+                }
             }
         }
         changed
@@ -2048,12 +2073,37 @@ impl FilesApp {
                         "Extracted to"
                     };
                     self.status = format!("{verb} {name}");
+                    if !cfg!(test) {
+                        rage_sys::dbus_clients::send_desktop_notification(
+                            rage_sys::dbus_clients::DesktopNotification {
+                                app_name: "Files".into(),
+                                app_icon: "rage-files".into(),
+                                desktop_entry: "org.rageos.Files".into(),
+                                summary: format!("{op_label} Complete"),
+                                body: format!("{verb} {name}"),
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
                 Err(ArchiveError::Canceled) => {
                     self.status = format!("{op_label} canceled");
                 }
                 Err(err) => {
                     self.status = format!("{op_label} failed: {err}");
+                    if !cfg!(test) {
+                        rage_sys::dbus_clients::send_desktop_notification(
+                            rage_sys::dbus_clients::DesktopNotification {
+                                app_name: "Files".into(),
+                                app_icon: "rage-files".into(),
+                                desktop_entry: "org.rageos.Files".into(),
+                                summary: format!("{op_label} Failed"),
+                                body: err.to_string(),
+                                urgency: 2,
+                                ..Default::default()
+                            },
+                        );
+                    }
                 }
             }
         }
@@ -2652,8 +2702,6 @@ impl FilesApp {
                 ));
             }
             items.push(("---".into(), false));
-            items.push(("New Folder".into(), false));
-            items.push(("New File".into(), false));
             items.push(("Copy".into(), false));
             items.push(("Cut".into(), false));
             items.push(paste_entry);
@@ -2729,8 +2777,30 @@ impl RageApp for FilesApp {
         Some(220.0)
     }
 
-    fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
-        true
+    fn hover_motion_needs_redraw(&mut self, px: f32, py: f32, w: f32, h: f32) -> bool {
+        if !self.list_mode {
+            self.last_hover_list_row = None;
+            return false;
+        }
+        let (_, content_x, content_w, grid_y, grid_h) = self.content_layout(w, h);
+        let row_w = (content_w - 10.0) - 12.0;
+        let row_h = 28.0_f32;
+        let visible_rows = ((grid_h - 32.0) / row_h).floor().max(1.0) as usize;
+        let new_row = self
+            .entries
+            .iter()
+            .enumerate()
+            .skip(self.scroll_row)
+            .take(visible_rows)
+            .find_map(|(i, _)| {
+                let row_idx = i - self.scroll_row;
+                let ry = grid_y + 30.0 + row_idx as f32 * row_h;
+                let row_r = Rect::new(content_x + 6.0, ry, row_w, row_h - 2.0);
+                row_r.contains(px, py).then_some(i)
+            });
+        let changed = new_row != self.last_hover_list_row;
+        self.last_hover_list_row = new_row;
+        changed
     }
 
     fn custom_animating(&self) -> bool {
@@ -3121,13 +3191,11 @@ impl RageApp for FilesApp {
                 });
             }
         }
-        if let Some((mx, my)) = self.context_menu {
-            let menu_w = 208.0;
-            let items = self.context_menu_items();
+        if let Some((mx, my, ref items)) = self.context_menu {
             widgets.push(Widget::ContextMenu {
-                rect: Rect::new(mx, my, menu_w, 0.0),
+                rect: Rect::new(mx, my, 208.0, 0.0),
                 id: "ctx_menu".into(),
-                items,
+                items: items.clone(),
             });
         }
         if self.confirm_delete_permanent {
@@ -3631,7 +3699,8 @@ impl RageApp for FilesApp {
                 return true;
             }
             if button == 0x111 {
-                self.context_menu = Some((drag.start_x, drag.start_y));
+                let items = self.context_menu_items();
+                self.context_menu = Some((drag.start_x, drag.start_y, items));
                 return true;
             }
         }
@@ -4008,12 +4077,12 @@ impl RageApp for FilesApp {
                 self.context_menu = None;
             }
             ("ctx_menu", ActionValue::Index(i)) => {
-                let label = self
-                    .context_menu_items()
-                    .get(i)
-                    .map(|(l, _)| l.clone())
-                    .unwrap_or_default();
-                self.context_menu = None;
+                let items = self
+                    .context_menu
+                    .take()
+                    .map(|(_, _, items)| items)
+                    .unwrap_or_else(|| self.context_menu_items());
+                let label = items.get(i).map(|(l, _)| l.clone()).unwrap_or_default();
                 match label.as_str() {
                     "Restore" => self.restore_selected_trash_item(),
                     "Empty Trash" => self.request_empty_trash(),
@@ -4677,6 +4746,22 @@ mod tests {
             .collect();
         assert!(menu_for_dir.contains(&"Compress to ZIP".to_string()));
         assert!(!menu_for_dir.contains(&"Extract Here".to_string()));
+        assert!(!menu_for_dir.contains(&"New Folder".to_string()));
+        assert!(!menu_for_dir.contains(&"New File".to_string()));
+
+        // Empty-space context menu keeps New Folder / New File
+        let saved_sel = app.selected_idx;
+        app.clear_selection();
+        let menu_empty: Vec<String> = app
+            .context_menu_items()
+            .into_iter()
+            .map(|(l, _)| l)
+            .collect();
+        assert!(menu_empty.contains(&"New Folder".to_string()));
+        assert!(menu_empty.contains(&"New File".to_string()));
+        if let Some(idx) = saved_sel {
+            app.select_single(idx);
+        }
 
         // Start compressing `docs` in background and poll until finished
         app.start_compress_selected();
@@ -5176,6 +5261,32 @@ mod tests {
         );
         save_picker.confirm();
         assert_eq!(out.lock().unwrap().as_ref(), Some(&base.join("draft.md")));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn hover_motion_needs_redraw_tracks_only_list_row_changes() {
+        let base = std::env::temp_dir().join("rage_files_hover_redraw_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        fs::write(base.join("a.txt"), "a").unwrap();
+        fs::write(base.join("b.txt"), "b").unwrap();
+
+        let mut app = FilesApp::open(false, Some(base.clone()));
+        assert!(!app.list_mode);
+        assert!(!app.hover_motion_needs_redraw(300.0, 140.0, 828.0, 520.0));
+        assert!(!app.hover_motion_needs_redraw(320.0, 150.0, 828.0, 520.0));
+
+        app.list_mode = true;
+        let (_, content_x, _content_w, grid_y, _) = app.content_layout(828.0, 520.0);
+        let row0_y = grid_y + 38.0;
+        let row1_y = row0_y + 28.0;
+        assert!(app.hover_motion_needs_redraw(content_x + 40.0, row0_y, 828.0, 520.0));
+        assert!(!app.hover_motion_needs_redraw(content_x + 60.0, row0_y + 2.0, 828.0, 520.0));
+        assert!(app.hover_motion_needs_redraw(content_x + 40.0, row1_y, 828.0, 520.0));
+        assert!(app.hover_motion_needs_redraw(10.0, 10.0, 828.0, 520.0));
+        assert!(!app.hover_motion_needs_redraw(12.0, 12.0, 828.0, 520.0));
 
         let _ = fs::remove_dir_all(&base);
     }

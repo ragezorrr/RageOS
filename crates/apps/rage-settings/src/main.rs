@@ -7,7 +7,11 @@ use rage_proto::{
     ThemeSnapshot,
 };
 use rage_sys::{
-    dbus_clients::{system_bus, BluezAdapterProxy, NetworkManagerProxy, UPowerDeviceProxy},
+    dbus_clients::{
+        send_desktop_notification, system_bus, BluezAdapterProxy, DesktopNotification,
+        NetworkManagerProxy, UPowerDeviceProxy,
+    },
+    desktop_apps::scan_applications,
     system_info::{
         current_username, list_backlights, list_local_users, read_battery_status,
         read_memory_info, read_os_info, set_backlight_ratio, trigger_system_reboot,
@@ -18,7 +22,10 @@ use rage_sys::{
         PendingPackageUpdate,
     },
 };
-use rage_theme::{AccentPreset, Color, DockStyle, RageTheme, ThemeMode, WindowButtonsSide};
+use rage_theme::{
+    is_notif_app_muted, load_muted_notif_apps, normalize_notif_app_key, save_muted_notif_apps,
+    AccentPreset, Color, DockStyle, RageTheme, ThemeMode, WindowButtonsSide,
+};
 use rage_ui::{
     apply_theme_snapshot, draw_glyph_icon, load_image_file, resolve_asset_path, run_app,
     ActionValue, Canvas, FontCache, IconKind, KeyInput, Keysym, PremulImage, RageApp, Rect,
@@ -239,6 +246,11 @@ struct SettingsApp {
     dnd_enabled: bool,
     notif_banners: bool,
     notif_lockscreen: bool,
+    notif_lockscreen_mode: u8,
+    notif_duration_secs: u8,
+    notif_sound: bool,
+    notif_muted_apps: Vec<String>,
+    notif_app_rows: Vec<(String, String)>,
     temp_celsius: bool,
     font_size_slider: f32,
     cursor_size_idx: usize,
@@ -319,6 +331,36 @@ fn resolve_section_tab_by_arg(name: &str) -> Option<usize> {
         return None;
     }
     SECTIONS.iter().position(|sec| norm(sec.title) == target)
+}
+
+fn build_notif_app_rows(discover_desktop: bool) -> Vec<(String, String)> {
+    let mut rows = vec![
+        ("rage-files".to_string(), "Files".to_string()),
+        ("rage-store".to_string(), "Software Store".to_string()),
+        ("rage-terminal".to_string(), "Terminal".to_string()),
+        ("rage-preview".to_string(), "Preview".to_string()),
+        ("rage-screenshot".to_string(), "Screenshot".to_string()),
+        ("rage-disks".to_string(), "Disks".to_string()),
+        ("rage-clock".to_string(), "Clock".to_string()),
+        ("rage-calendar".to_string(), "Calendar".to_string()),
+    ];
+    if discover_desktop {
+        for app in scan_applications() {
+            let key = normalize_notif_app_key(&app.id);
+            if key.is_empty()
+                || rows
+                    .iter()
+                    .any(|(k, name)| normalize_notif_app_key(k) == key || normalize_notif_app_key(name) == key)
+            {
+                continue;
+            }
+            rows.push((app.id, app.name));
+            if rows.len() >= 12 {
+                break;
+            }
+        }
+    }
+    rows
 }
 
 impl Default for SettingsApp {
@@ -406,6 +448,11 @@ impl Default for SettingsApp {
             dnd_enabled: false,
             notif_banners: true,
             notif_lockscreen: true,
+            notif_lockscreen_mode: 2,
+            notif_duration_secs: 5,
+            notif_sound: true,
+            notif_muted_apps: load_muted_notif_apps(),
+            notif_app_rows: build_notif_app_rows(true),
             temp_celsius: true,
             font_size_slider: 0.45,
             cursor_size_idx: 0,
@@ -1908,8 +1955,15 @@ impl SettingsApp {
             }
             9 => {
                 // Notifications
+                let accent = self.theme.palette().accent;
+                let dur_idx = match self.notif_duration_secs {
+                    0..=3 => 0,
+                    4..=6 => 1,
+                    7..=9 => 2,
+                    _ => 3,
+                };
                 out.push(Widget::Card {
-                    rect: Rect::new(x, card_y, w, 140.0),
+                    rect: Rect::new(x, card_y, w, 268.0),
                     children: vec![
                         Widget::Label {
                             rect: Rect::new(x + 16.0, card_y + 16.0, 220.0, 20.0),
@@ -1923,28 +1977,89 @@ impl SettingsApp {
                             checked: self.dnd_enabled,
                         },
                         Widget::Label {
-                            rect: Rect::new(x + 16.0, card_y + 56.0, 220.0, 20.0),
+                            rect: Rect::new(x + 16.0, card_y + 54.0, 220.0, 20.0),
                             text: "Show Desktop Banners".into(),
                             size: 13.5,
                             secondary: false,
                         },
                         Widget::Toggle {
-                            rect: Rect::new(x + w - 58.0, card_y + 54.0, 42.0, 24.0),
+                            rect: Rect::new(x + w - 58.0, card_y + 52.0, 42.0, 24.0),
                             id: "notif_banners".into(),
                             checked: self.notif_banners,
                         },
                         Widget::Label {
-                            rect: Rect::new(x + 16.0, card_y + 96.0, 240.0, 20.0),
-                            text: "Show Previews on Lock Screen".into(),
+                            rect: Rect::new(x + 16.0, card_y + 92.0, 220.0, 20.0),
+                            text: "Notification Sound".into(),
                             size: 13.5,
                             secondary: false,
                         },
                         Widget::Toggle {
-                            rect: Rect::new(x + w - 58.0, card_y + 94.0, 42.0, 24.0),
-                            id: "notif_lock".into(),
-                            checked: self.notif_lockscreen,
+                            rect: Rect::new(x + w - 58.0, card_y + 90.0, 42.0, 24.0),
+                            id: "notif_sound".into(),
+                            checked: self.notif_sound,
+                        },
+                        Widget::Label {
+                            rect: Rect::new(x + 16.0, card_y + 132.0, 240.0, 20.0),
+                            text: "Lock Screen Previews".into(),
+                            size: 13.5,
+                            secondary: false,
+                        },
+                        Widget::SegmentedControl {
+                            rect: Rect::new(x + 16.0, card_y + 156.0, w - 32.0, 30.0),
+                            id: "notif_lock_mode".into(),
+                            items: vec!["Off".into(), "Private".into(), "Full".into()],
+                            selected: (self.notif_lockscreen_mode as usize).min(2),
+                        },
+                        Widget::Label {
+                            rect: Rect::new(x + 16.0, card_y + 198.0, 240.0, 20.0),
+                            text: "Banner Duration".into(),
+                            size: 13.5,
+                            secondary: false,
+                        },
+                        Widget::SegmentedControl {
+                            rect: Rect::new(x + 16.0, card_y + 222.0, w - 32.0, 30.0),
+                            id: "notif_duration".into(),
+                            items: vec!["3s".into(), "5s".into(), "8s".into(), "12s".into()],
+                            selected: dur_idx,
                         },
                     ],
+                });
+                out.push(Widget::GlassButton {
+                    rect: Rect::new(x, card_y + 278.0, 184.0, 30.0),
+                    id: "notif_test".into(),
+                    label: "Send Test Notification".into(),
+                    tint: Some(accent),
+                    icon: Some(IconKind::Notifications),
+                    destructive: false,
+                    loading: false,
+                });
+                out.push(Widget::Label {
+                    rect: Rect::new(x + 4.0, card_y + 324.0, w, 20.0),
+                    text: "Application Notifications".into(),
+                    size: 12.5,
+                    secondary: true,
+                });
+                let app_card_y = card_y + 348.0;
+                let app_card_h = (self.notif_app_rows.len() as f32 * 38.0 + 16.0).max(54.0);
+                let mut app_children = Vec::with_capacity(self.notif_app_rows.len() * 2);
+                for (i, (id, name)) in self.notif_app_rows.iter().enumerate() {
+                    let ry = app_card_y + 12.0 + i as f32 * 38.0;
+                    let enabled = !is_notif_app_muted(&self.notif_muted_apps, id, name);
+                    app_children.push(Widget::Label {
+                        rect: Rect::new(x + 16.0, ry + 4.0, (w - 88.0).max(80.0), 20.0),
+                        text: name.clone(),
+                        size: 13.5,
+                        secondary: false,
+                    });
+                    app_children.push(Widget::Toggle {
+                        rect: Rect::new(x + w - 58.0, ry + 2.0, 42.0, 24.0),
+                        id: format!("notif_app_{i}"),
+                        checked: enabled,
+                    });
+                }
+                out.push(Widget::Card {
+                    rect: Rect::new(x, app_card_y, w, app_card_h),
+                    children: app_children,
                 });
             }
             10 => {
@@ -2761,7 +2876,57 @@ impl RageApp for SettingsApp {
             }
             ("notif_lock", ActionValue::Bool(v)) => {
                 self.notif_lockscreen = v;
+                self.notif_lockscreen_mode = if v { 2 } else { 0 };
                 push_theme_bool("SetNotifLockscreen", v);
+            }
+            ("notif_sound", ActionValue::Bool(v)) => {
+                self.notif_sound = v;
+                push_theme_bool("SetNotifSound", v);
+            }
+            ("notif_lock_mode", ActionValue::Index(idx)) => {
+                let m = idx.min(2) as u8;
+                self.notif_lockscreen_mode = m;
+                self.notif_lockscreen = m > 0;
+                push_theme_u8("SetNotifLockscreenMode", m);
+            }
+            ("notif_duration", ActionValue::Index(idx)) => {
+                let secs = match idx {
+                    0 => 3,
+                    1 => 5,
+                    2 => 8,
+                    _ => 12,
+                };
+                self.notif_duration_secs = secs;
+                push_theme_u8("SetNotifDurationSecs", secs);
+            }
+            ("notif_test", ActionValue::Trigger) => {
+                send_desktop_notification(DesktopNotification {
+                    app_name: "Settings".into(),
+                    app_icon: "rage-settings".into(),
+                    desktop_entry: "org.rageos.Settings".into(),
+                    summary: "Test Notification".into(),
+                    body: format!(
+                        "Banners: {} • Sound: {} • Duration: {}s",
+                        if self.notif_banners { "On" } else { "Off" },
+                        if self.notif_sound { "On" } else { "Off" },
+                        self.notif_duration_secs
+                    ),
+                    actions: vec![("ok".into(), "Dismiss".into())],
+                    ..Default::default()
+                });
+            }
+            (id, ActionValue::Bool(allowed)) if id.starts_with("notif_app_") => {
+                if let Ok(idx) = id[10..].parse::<usize>() {
+                    if let Some((app_id, name)) = self.notif_app_rows.get(idx) {
+                        let key = normalize_notif_app_key(app_id);
+                        let name_key = normalize_notif_app_key(name);
+                        self.notif_muted_apps.retain(|k| k != &key && k != &name_key);
+                        if !allowed && !key.is_empty() {
+                            self.notif_muted_apps.push(key);
+                        }
+                        let _ = save_muted_notif_apps(&self.notif_muted_apps);
+                    }
+                }
             }
             ("temp_unit", ActionValue::Index(i)) => self.temp_celsius = i == 0,
             ("font_size", ActionValue::Float(v)) => self.font_size_slider = v,
@@ -3066,6 +3231,9 @@ impl RageApp for SettingsApp {
         self.dnd_enabled = snap.dnd_enabled;
         self.notif_banners = snap.notif_banners;
         self.notif_lockscreen = snap.notif_lockscreen;
+        self.notif_lockscreen_mode = snap.notif_lockscreen_mode.min(2);
+        self.notif_duration_secs = snap.notif_duration_secs.clamp(2, 30);
+        self.notif_sound = snap.notif_sound;
         self.night_color = snap.night_color;
         self.reduce_transparency = snap.reduce_transparency;
         self.natural_scroll = snap.natural_scroll;
@@ -3117,6 +3285,11 @@ mod tests {
             dnd_enabled: false,
             notif_banners: true,
             notif_lockscreen: true,
+            notif_lockscreen_mode: 2,
+            notif_duration_secs: 5,
+            notif_sound: true,
+            notif_muted_apps: load_muted_notif_apps(),
+            notif_app_rows: build_notif_app_rows(true),
             temp_celsius: true,
             font_size_slider: 0.45,
             cursor_size_idx: 0,

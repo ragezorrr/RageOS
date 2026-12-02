@@ -1,9 +1,9 @@
 use std::{
-    collections::HashMap,
-    path::PathBuf,
+    collections::{HashMap, HashSet},
+    path::{Path, PathBuf},
     process::Command,
     sync::{mpsc, Arc, Mutex},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use rage_sys::{
@@ -21,6 +21,7 @@ use rage_sys::{
     },
     trash::{empty_trash, list_trash},
 };
+use rage_proto::NotificationRecord;
 use rage_theme::{DockStyle, RageTheme, ThemeMode};
 use rage_ui::{
     clipboard_set_png_file, image_dimensions, load_image_file, resolve_asset_path, AuthModel,
@@ -53,12 +54,14 @@ use crate::{
     cursor::{CursorShape, CursorTheme},
     shaders::{BackdropTextures, BlurPipeline, BlurredGlassElement, ShellShaders},
     shell_ui::{
-        compute_dock_mag_layout, hit_test_region_handle, region_capture_pill_rect,
+        build_nc_display_entries, compute_dock_mag_layout, compute_notification_body_and_height,
+        format_relative_notif_time, hit_test_region_handle, region_capture_pill_rect,
         render_dock_buffer, render_notification_toast, render_osd_capsule, render_overlay_buffer,
         render_popup_menu_buffer, render_screenshot_preview_card, render_topbar_buffer,
-        render_topbar_scrim, ControlCenterRegions, LaunchpadMetrics, NotificationCenterRegions,
-        PolkitDialogRegions, ScreenshotPreviewRegions, ScreenshotToolbarRegions, ToastHitRegions,
-        TopBarRegions, DOCK_HORIZ_OVERHANG, DOCK_TOOLTIP_HEADROOM,
+        render_topbar_scrim, ControlCenterRegions, LaunchpadMetrics, NcDisplayEntry, NcRegionEntry,
+        NotificationCenterRegions, PolkitDialogRegions, ScreenshotPreviewRegions,
+        ScreenshotToolbarRegions, ToastHitRegions, TopBarRegions, DOCK_HORIZ_OVERHANG,
+        DOCK_TOOLTIP_HEADROOM, TOAST_WIDTH,
     },
     wm_ui::{
         render_clipboard_buffer, render_confirm_dialog_buffer, render_not_responding_buffer,
@@ -611,6 +614,9 @@ pub struct ShellModel {
     pub clock_24h: bool,
     pub notif_banners: bool,
     pub notif_lockscreen: bool,
+    pub notif_lockscreen_mode: u8,
+    pub notif_duration_secs: u8,
+    pub notif_sound: bool,
     pub night_color: bool,
     pub reduce_transparency: bool,
     pub camera_enabled: bool,
@@ -662,6 +668,9 @@ impl Default for ShellModel {
             clock_24h: true,
             notif_banners: true,
             notif_lockscreen: true,
+            notif_lockscreen_mode: 2,
+            notif_duration_secs: 5,
+            notif_sound: true,
             night_color: false,
             reduce_transparency: false,
             camera_enabled: true,
@@ -745,9 +754,9 @@ impl ShellLayout {
         let pw = 440.min(w - 32).max(260);
         let ph = 248.min(h - 64).max(200);
         let nc_w = 348.min(w - 24).max(240);
-        let nc_h = 424
+        let nc_h = 520
             .min(h - theme.shell.topbar_height - theme.shell.dock_height - 24)
-            .max(220);
+            .max(240);
         let nc_x = (w - nc_w - 8).max(0);
         let nc_y = theme.shell.topbar_height + 6;
         let notification_center = Rectangle::new((nc_x, nc_y).into(), (nc_w, nc_h).into());
@@ -771,19 +780,31 @@ impl ShellLayout {
     pub fn notification_center_rect_for(
         &self,
         dnd_enabled: bool,
-        notif_count: usize,
+        history: &[NotificationHistoryItem],
+        expanded_groups: &HashSet<String>,
     ) -> Rectangle<i32, Logical> {
         let base = self.notification_center;
-        let max_cards = if dnd_enabled { 3 } else { 4 };
-        let header_h = if dnd_enabled { 84 } else { 52 };
-        let desired_h = if notif_count == 0 {
-            header_h + 116
+        let header_h = if dnd_enabled { 84.0 } else { 52.0 };
+        let desired_h = if history.is_empty() {
+            header_h + 116.0
         } else {
-            let shown = notif_count.min(max_cards) as i32;
-            let extra_footer = if notif_count > max_cards { 24 } else { 0 };
-            header_h + shown * 76 + (shown - 1).max(0) * 8 + 14 + extra_footer
+            let grouped = build_nc_display_entries(history, expanded_groups);
+            let mut sum_h = 0.0_f32;
+            for (i, ent) in grouped.iter().enumerate() {
+                if i > 0 {
+                    sum_h += 8.0;
+                }
+                sum_h += match ent {
+                    NcDisplayEntry::Single(idx) => history[*idx].card_h.max(72.0),
+                    NcDisplayEntry::CollapsedStack { indices, .. } => {
+                        history[indices[0]].card_h.max(72.0) + 10.0
+                    }
+                    NcDisplayEntry::GroupHeader { .. } => 26.0,
+                };
+            }
+            header_h + sum_h + 14.0
         };
-        let clamped_h = desired_h.clamp(142, base.size.h.max(142));
+        let clamped_h = (desired_h.round() as i32).clamp(142, base.size.h.max(142));
         Rectangle::new(base.loc, (base.size.w, clamped_h).into())
     }
 }
@@ -1007,8 +1028,13 @@ pub struct ShellState {
     screenshot_cancelled: bool,
     toasts: Vec<ActiveToast>,
     notif_history: Vec<NotificationHistoryItem>,
-    pending_notif_actions: Vec<(u32, Option<String>)>,
-    toast_bufs: Vec<(Rect, MemoryRenderBuffer)>,
+    pending_notif_actions: Vec<NotifShellCommand>,
+    last_toast_hover: Option<(u32, bool, Option<usize>)>,
+    toast_bufs: Vec<(Rect, f32, MemoryRenderBuffer)>,
+    nc_scroll_y: f32,
+    nc_expanded_groups: HashSet<String>,
+    muted_notif_apps: Vec<String>,
+    muted_notif_mtime: i64,
     osd: Option<ActiveOsd>,
     osd_buf: Option<(Rect, MemoryRenderBuffer)>,
     screenshot_preview: Option<ActiveScreenshotPreview>,
@@ -1316,13 +1342,40 @@ pub struct ActiveOsd {
     pub expires_at: Instant,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotifShellCommand {
+    InvokeAction { id: u32, action_key: String },
+    Dismiss { id: u32, reason: u32 },
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveToast {
     pub id: u32,
     pub app_name: String,
+    pub app_icon: String,
+    pub desktop_entry: String,
+    pub image_path: String,
+    pub thumbnail: Option<Arc<PremulImage>>,
     pub summary: String,
     pub body: String,
+    pub body_lines: Vec<String>,
+    pub card_h: f32,
     pub actions: Vec<(String, String)>,
+    pub default_action: Option<String>,
+    pub urgency: u8,
+    pub expire_ms: i32,
+    pub transient: bool,
+    pub resident: bool,
+    pub progress: Option<u8>,
+    pub category: String,
+    pub time_label: String,
+    pub hovered: bool,
+    pub elapsed_ms: f32,
+    pub anim_x: f32,
+    pub anim_y: f32,
+    pub exiting: bool,
+    pub last_timer_bucket: u32,
+    pub last_tick: Instant,
     pub created_at: Instant,
 }
 
@@ -1331,10 +1384,22 @@ pub struct ActiveToast {
 pub struct NotificationHistoryItem {
     pub id: u32,
     pub app_name: String,
+    pub app_icon: String,
+    pub desktop_entry: String,
+    pub image_path: String,
+    pub thumbnail: Option<Arc<PremulImage>>,
     pub summary: String,
     pub body: String,
+    pub body_lines: Vec<String>,
+    pub card_h: f32,
     pub actions: Vec<(String, String)>,
+    pub default_action: Option<String>,
+    pub urgency: u8,
+    pub resident: bool,
+    pub progress: Option<u8>,
+    pub category: String,
     pub time_label: String,
+    pub created_at: Instant,
 }
 
 const DEFAULT_DOCK_ICON_COUNT: usize = 10; // Launcher + 8 pinned + Trash
@@ -1497,7 +1562,16 @@ impl ShellState {
             toasts: Vec::new(),
             notif_history: Vec::new(),
             pending_notif_actions: Vec::new(),
+            last_toast_hover: None,
             toast_bufs: Vec::new(),
+            nc_scroll_y: 0.0,
+            nc_expanded_groups: HashSet::new(),
+            muted_notif_apps: if cfg!(test) {
+                Vec::new()
+            } else {
+                rage_theme::load_muted_notif_apps()
+            },
+            muted_notif_mtime: 0,
             osd: None,
             osd_buf: None,
             screenshot_preview: None,
@@ -2401,9 +2475,64 @@ impl ShellState {
         }
 
         let prev_toasts = self.toasts.len();
-        self.toasts
-            .retain(|t| now.duration_since(t.created_at).as_secs_f32() < 5.0);
-        if self.toasts.len() != prev_toasts {
+        let mut expired_cmds = Vec::new();
+        let mut toasts_moving = false;
+        let top_y0 = self.layout.topbar.size.h as f32 + 10.0;
+        let mut target_y = top_y0;
+        let off_x = TOAST_WIDTH + 24.0;
+
+        for t in &mut self.toasts {
+            let dt_s = now.saturating_duration_since(t.last_tick).as_secs_f32().clamp(0.0, 0.05);
+            let dt_ms = dt_s * 1000.0;
+            t.last_tick = now;
+
+            if !t.exiting {
+                if t.expire_ms > 0 && !t.hovered {
+                    t.elapsed_ms += dt_ms;
+                    let bucket = (t.elapsed_ms / 50.0).floor() as u32;
+                    if bucket != t.last_timer_bucket {
+                        t.last_timer_bucket = bucket;
+                        toasts_changed = true;
+                    }
+                    if t.elapsed_ms >= t.expire_ms as f32 {
+                        t.exiting = true;
+                        toasts_changed = true;
+                        if t.transient && t.id != 0 {
+                            expired_cmds.push(NotifShellCommand::Dismiss { id: t.id, reason: 1 });
+                        }
+                    }
+                }
+            }
+
+            let step = 1.0 - (-dt_s * 15.0).exp();
+            if t.exiting {
+                if (t.anim_x - off_x).abs() > 0.5 {
+                    t.anim_x += (off_x - t.anim_x) * step;
+                    toasts_moving = true;
+                } else {
+                    t.anim_x = off_x;
+                }
+            } else {
+                if t.anim_x.abs() > 0.5 {
+                    t.anim_x *= 1.0 - step;
+                    toasts_moving = true;
+                } else {
+                    t.anim_x = 0.0;
+                }
+                if (t.anim_y - target_y).abs() > 0.5 {
+                    t.anim_y += (target_y - t.anim_y) * step;
+                    toasts_moving = true;
+                } else {
+                    t.anim_y = target_y;
+                }
+                target_y += t.card_h + 8.0;
+            }
+        }
+        self.toasts.retain(|t| !(t.exiting && t.anim_x >= TOAST_WIDTH + 16.0));
+        if !expired_cmds.is_empty() {
+            self.pending_notif_actions.extend(expired_cmds);
+        }
+        if toasts_moving || self.toasts.len() != prev_toasts {
             toasts_changed = true;
         }
         let mut osd_changed = false;
@@ -2951,10 +3080,27 @@ impl ShellState {
         }
     }
 
+    fn toast_rect_xy(out_w: i32, anim_x: f32, anim_y: f32, card_h: f32) -> Rect {
+        let base_x = (out_w as f32 - (TOAST_WIDTH + 14.0)).max(12.0);
+        Rect::new(base_x + anim_x, anim_y, TOAST_WIDTH, card_h.max(72.0))
+    }
+
+    fn toast_rect_of(&self, t: &ActiveToast) -> Rect {
+        Self::toast_rect_xy(self.output_size.w, t.anim_x, t.anim_y, t.card_h)
+    }
+
+    fn toast_alpha_of(t: &ActiveToast) -> f32 {
+        (1.0 - (t.anim_x / (TOAST_WIDTH + 24.0)))
+            .clamp(0.0, 1.0)
+            .powf(0.75)
+    }
+
+    #[cfg(test)]
     fn toast_rect(&self, idx: usize) -> Rect {
-        let toast_x = (self.output_size.w as f32 - 344.0).max(12.0);
-        let toast_y0 = self.layout.topbar.size.h as f32 + 10.0;
-        Rect::new(toast_x, toast_y0 + idx as f32 * 84.0, 330.0, 76.0)
+        self.toasts
+            .get(idx)
+            .map(|t| self.toast_rect_of(t))
+            .unwrap_or_else(|| Self::toast_rect_xy(self.output_size.w, 0.0, self.layout.topbar.size.h as f32 + 10.0, 76.0))
     }
 
     fn osd_rect(&self) -> Rect {
@@ -2966,7 +3112,7 @@ impl ShellState {
         Rect::new(ox, oy, ow, oh)
     }
 
-    fn dock_is_hidden(&self) -> bool {
+    pub fn dock_is_hidden(&self) -> bool {
         self.dock_auto_hide && self.dock_hide_offset >= (self.layout.dock.size.h as f32 + 18.0)
     }
 
@@ -3038,7 +3184,7 @@ impl ShellState {
                 if rects_overlap(
                     rect,
                     self.layout
-                        .notification_center_rect_for(self.model.dnd_enabled, self.notif_history.len()),
+                        .notification_center_rect_for(self.model.dnd_enabled, &self.notif_history, &self.nc_expanded_groups),
                 ) {
                     return true;
                 }
@@ -3084,8 +3230,8 @@ impl ShellState {
                 return true;
             }
         }
-        for idx in 0..self.toasts.len() {
-            let tr = self.toast_rect(idx);
+        for t in &self.toasts {
+            let tr = self.toast_rect_of(t);
             let toast_i = Rectangle::new(
                 (tr.x.floor() as i32, tr.y.floor() as i32).into(),
                 (tr.w.ceil() as i32, tr.h.ceil() as i32).into(),
@@ -3222,7 +3368,8 @@ impl ShellState {
         self.show_osd(IconKind::Brightness, "Brightness", Some(next));
     }
 
-    /// Stores a desktop notification in Notification Center history and optionally displays a floating toast.
+    /// Convenience test helper pushing a notification with default hints.
+    #[cfg(test)]
     pub fn push_notification(
         &mut self,
         id: u32,
@@ -3231,7 +3378,75 @@ impl ShellState {
         body: String,
         raw_actions: Vec<String>,
     ) {
-        let actions = parse_notification_actions(&raw_actions);
+        self.push_notification_record(NotificationRecord {
+            id,
+            app_name,
+            summary,
+            body,
+            actions: raw_actions,
+            ..NotificationRecord::default()
+        });
+    }
+
+    /// Marks any active floating toast with `id` to slide out smoothly.
+    fn start_toast_exit(&mut self, id: u32) {
+        let mut changed = false;
+        for t in &mut self.toasts {
+            if t.id == id && !t.exiting {
+                t.exiting = true;
+                t.hovered = false;
+                changed = true;
+            }
+        }
+        if changed {
+            self.toasts_dirty = true;
+        }
+    }
+
+    fn refresh_muted_notif_apps(&mut self) {
+        if cfg!(test) {
+            return;
+        }
+        let Some(path) = rage_theme::notif_rules_path() else {
+            return;
+        };
+        let mtime = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|_| std::io::Error::other("time")))
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(-1);
+        if mtime != self.muted_notif_mtime {
+            self.muted_notif_mtime = mtime;
+            self.muted_notif_apps = rage_theme::load_muted_notif_apps_from(&path);
+        }
+    }
+
+    fn dismiss_notif_group(&mut self, app_key: &str) {
+        let mut removed_ids = Vec::new();
+        self.notif_history.retain(|item| {
+            if crate::shell_ui::notification_app_key(&item.desktop_entry, &item.app_name) == app_key {
+                if item.id != 0 {
+                    removed_ids.push(item.id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.nc_expanded_groups.remove(app_key);
+        self.model.notif_unread_count = self.notif_history.len();
+        for id in removed_ids {
+            self.start_toast_exit(id);
+            self.pending_notif_actions.push(NotifShellCommand::Dismiss { id, reason: 2 });
+        }
+        self.topbar_dirty = true;
+        self.overlay_dirty = true;
+    }
+
+    /// Processes a full FreeDesktop notification record (`hints`, `urgency`, `expire_timeout`, `actions`).
+    pub fn push_notification_record(&mut self, rec: NotificationRecord) {
+        let (default_action, actions) = parse_notification_actions(&rec.actions);
+        let now = Instant::now();
         let time_label = if self.model.clock_24h {
             current_date_and_time().1
         } else {
@@ -3243,73 +3458,229 @@ impl ShellState {
                 current_date_and_time().1
             }
         };
-        if let Some(existing) = self.notif_history.iter_mut().find(|n| n.id == id && id != 0) {
-            existing.app_name = app_name.clone();
-            existing.summary = summary.clone();
-            existing.body = body.clone();
-            existing.actions = actions.clone();
-            existing.time_label = time_label;
+        let progress = (0..=100).contains(&rec.progress).then_some(rec.progress as u8);
+        let default_ms = (i32::from(self.model.notif_duration_secs.clamp(2, 30))) * 1000;
+        let expire_ms = if rec.urgency >= 2 || rec.expire_timeout == 0 {
+            0
+        } else if rec.expire_timeout > 0 {
+            rec.expire_timeout.clamp(2000, 30_000)
         } else {
-            self.notif_history.insert(
-                0,
-                NotificationHistoryItem {
-                    id,
-                    app_name: app_name.clone(),
-                    summary: summary.clone(),
-                    body: body.clone(),
-                    actions: actions.clone(),
-                    time_label,
-                },
-            );
-            if self.notif_history.len() > 24 {
-                self.notif_history.truncate(24);
+            default_ms
+        };
+        let thumbnail = (!rec.image_path.trim().is_empty())
+            .then(|| load_image_file(Path::new(&rec.image_path), 96, 96, false).map(Arc::new))
+            .flatten();
+
+        let nc_card_w = (self.layout.notification_center.size.w as f32 - 28.0).max(180.0);
+        let (hist_lines, hist_h) = compute_notification_body_and_height(
+            &mut self.fonts,
+            nc_card_w,
+            &rec.body,
+            actions.len(),
+            progress.is_some(),
+            thumbnail.is_some(),
+            3,
+            false,
+        );
+
+        if !rec.transient {
+            if let Some(existing) = self
+                .notif_history
+                .iter_mut()
+                .find(|n| n.id == rec.id && rec.id != 0)
+            {
+                existing.app_name = rec.app_name.clone();
+                existing.app_icon = rec.app_icon.clone();
+                existing.desktop_entry = rec.desktop_entry.clone();
+                existing.image_path = rec.image_path.clone();
+                existing.thumbnail = thumbnail.clone();
+                existing.summary = rec.summary.clone();
+                existing.body = rec.body.clone();
+                existing.body_lines = hist_lines;
+                existing.card_h = hist_h;
+                existing.actions = actions.clone();
+                existing.default_action = default_action.clone();
+                existing.urgency = rec.urgency;
+                existing.resident = rec.resident;
+                existing.progress = progress;
+                existing.category = rec.category.clone();
+                existing.time_label = time_label.clone();
+                existing.created_at = now;
+            } else {
+                self.notif_history.insert(
+                    0,
+                    NotificationHistoryItem {
+                        id: rec.id,
+                        app_name: rec.app_name.clone(),
+                        app_icon: rec.app_icon.clone(),
+                        desktop_entry: rec.desktop_entry.clone(),
+                        image_path: rec.image_path.clone(),
+                        thumbnail: thumbnail.clone(),
+                        summary: rec.summary.clone(),
+                        body: rec.body.clone(),
+                        body_lines: hist_lines,
+                        card_h: hist_h,
+                        actions: actions.clone(),
+                        default_action: default_action.clone(),
+                        urgency: rec.urgency,
+                        resident: rec.resident,
+                        progress,
+                        category: rec.category.clone(),
+                        time_label: time_label.clone(),
+                        created_at: now,
+                    },
+                );
+                if self.notif_history.len() > 48 {
+                    self.notif_history.truncate(48);
+                }
             }
-        }
-        self.model.notif_unread_count = self.notif_history.len();
-        self.topbar_dirty = true;
-        if self.overlay == ActiveOverlay::NotificationCenter {
-            self.overlay_dirty = true;
+            self.model.notif_unread_count = self.notif_history.len();
+            self.topbar_dirty = true;
+            if self.overlay == ActiveOverlay::NotificationCenter {
+                self.overlay_dirty = true;
+            }
         }
 
-        if self.model.dnd_enabled || !self.model.notif_banners {
+        self.refresh_muted_notif_apps();
+        let app_muted = rage_theme::is_notif_app_muted(
+            &self.muted_notif_apps,
+            &rec.desktop_entry,
+            &rec.app_name,
+        );
+        if (app_muted || self.model.dnd_enabled) && rec.urgency < 2 {
             return;
         }
-        if self.overlay == ActiveOverlay::LockScreen && !self.model.notif_lockscreen {
+        if !self.model.notif_banners {
             return;
         }
-        let now = Instant::now();
-        if let Some(existing) = self.toasts.iter_mut().find(|t| t.id == id && id != 0) {
-            existing.app_name = app_name;
-            existing.summary = summary;
-            existing.body = body;
-            existing.actions = actions;
-            existing.created_at = now;
+        let on_lock = self.overlay == ActiveOverlay::LockScreen;
+        let lock_mode = if self.model.notif_lockscreen {
+            self.model.notif_lockscreen_mode
         } else {
+            0
+        };
+        if on_lock && lock_mode == 0 {
+            return;
+        }
+        let redact_lock = on_lock && lock_mode == 1;
+        let (toast_summary, toast_body, toast_actions, toast_def, toast_prog, toast_thumb) =
+            if redact_lock {
+                (
+                    "Notification".to_string(),
+                    "Unlock to view notification".to_string(),
+                    Vec::new(),
+                    None,
+                    None,
+                    None,
+                )
+            } else {
+                (
+                    rec.summary,
+                    rec.body,
+                    actions,
+                    default_action,
+                    progress,
+                    thumbnail,
+                )
+            };
+
+        let (toast_lines, toast_h) = compute_notification_body_and_height(
+            &mut self.fonts,
+            TOAST_WIDTH,
+            &toast_body,
+            toast_actions.len(),
+            toast_prog.is_some(),
+            toast_thumb.is_some(),
+            2,
+            expire_ms > 0,
+        );
+
+        let is_new_toast = if let Some(existing) = self.toasts.iter_mut().find(|t| t.id == rec.id && rec.id != 0) {
+            existing.app_name = rec.app_name;
+            existing.app_icon = rec.app_icon;
+            existing.desktop_entry = rec.desktop_entry;
+            existing.image_path = rec.image_path;
+            existing.thumbnail = toast_thumb;
+            existing.summary = toast_summary;
+            existing.body = toast_body;
+            existing.body_lines = toast_lines;
+            existing.card_h = toast_h;
+            existing.actions = toast_actions;
+            existing.default_action = toast_def;
+            existing.urgency = rec.urgency;
+            existing.expire_ms = expire_ms;
+            existing.transient = rec.transient;
+            existing.resident = rec.resident;
+            existing.progress = toast_prog;
+            existing.category = rec.category;
+            existing.time_label = time_label;
+            existing.exiting = false;
+            existing.elapsed_ms = 0.0;
+            existing.last_timer_bucket = 0;
+            existing.last_tick = now;
+            existing.created_at = now;
+            false
+        } else {
+            let mut next_y = self.layout.topbar.size.h as f32 + 10.0;
+            for t in &self.toasts {
+                if !t.exiting {
+                    next_y += t.card_h + 8.0;
+                }
+            }
             self.toasts.push(ActiveToast {
-                id,
-                app_name,
-                summary,
-                body,
-                actions,
+                id: rec.id,
+                app_name: rec.app_name,
+                app_icon: rec.app_icon,
+                desktop_entry: rec.desktop_entry,
+                image_path: rec.image_path,
+                thumbnail: toast_thumb,
+                summary: toast_summary,
+                body: toast_body,
+                body_lines: toast_lines,
+                card_h: toast_h,
+                actions: toast_actions,
+                default_action: toast_def,
+                urgency: rec.urgency,
+                expire_ms,
+                transient: rec.transient,
+                resident: rec.resident,
+                progress: toast_prog,
+                category: rec.category,
+                time_label,
+                hovered: false,
+                elapsed_ms: 0.0,
+                anim_x: TOAST_WIDTH + 24.0,
+                anim_y: next_y,
+                exiting: false,
+                last_timer_bucket: 0,
+                last_tick: now,
                 created_at: now,
             });
-            if self.toasts.len() > 3 {
-                self.toasts.remove(0);
+            let active_cnt = self.toasts.iter().filter(|t| !t.exiting).count();
+            if active_cnt > 3 {
+                if let Some(oldest) = self.toasts.iter_mut().find(|t| !t.exiting) {
+                    oldest.exiting = true;
+                }
             }
+            if self.toasts.len() > 6 {
+                let extra = self.toasts.len() - 6;
+                self.toasts.drain(0..extra);
+            }
+            true
+        };
+        if !cfg!(test) && is_new_toast && self.model.notif_sound && (!self.model.dnd_enabled || rec.urgency >= 2) {
+            rage_sys::dbus_clients::play_notification_chime();
         }
+        self.toasts_dirty = true;
         self.ui_dirty = true;
     }
 
-    /// Removes a notification from active banners and history (used by `CloseNotification` & UI dismiss).
+    /// Removes a notification from history and smoothly dismisses any visible floating banner.
     pub fn dismiss_notification(&mut self, id: u32) {
-        let prev_t = self.toasts.len();
+        self.start_toast_exit(id);
         let prev_h = self.notif_history.len();
-        self.toasts.retain(|t| t.id != id);
         self.notif_history.retain(|n| n.id != id);
         self.model.notif_unread_count = self.notif_history.len();
-        if self.toasts.len() != prev_t {
-            self.toasts_dirty = true;
-        }
         if self.notif_history.len() != prev_h {
             self.topbar_dirty = true;
             if self.overlay == ActiveOverlay::NotificationCenter {
@@ -3322,10 +3693,15 @@ impl ShellState {
     pub fn clear_notifications(&mut self) {
         for item in self.notif_history.drain(..) {
             if item.id != 0 {
-                self.pending_notif_actions.push((item.id, None));
+                self.pending_notif_actions.push(NotifShellCommand::Dismiss {
+                    id: item.id,
+                    reason: 2,
+                });
             }
         }
         self.toasts.clear();
+        self.nc_scroll_y = 0.0;
+        self.nc_expanded_groups.clear();
         self.model.notif_unread_count = 0;
         self.topbar_dirty = true;
         self.toasts_dirty = true;
@@ -3333,7 +3709,7 @@ impl ShellState {
     }
 
     /// Drains queued user notification dismissals/action invocations for D-Bus dispatch.
-    pub fn take_notif_actions(&mut self) -> Vec<(u32, Option<String>)> {
+    pub fn take_notif_actions(&mut self) -> Vec<NotifShellCommand> {
         std::mem::take(&mut self.pending_notif_actions)
     }
 
@@ -4522,7 +4898,7 @@ impl ShellState {
             ActiveOverlay::NotificationCenter => {
                 let r = self
                     .layout
-                    .notification_center_rect_for(self.model.dnd_enabled, self.notif_history.len());
+                    .notification_center_rect_for(self.model.dnd_enabled, &self.notif_history, &self.nc_expanded_groups);
                 let inside = Rect::new(r.loc.x as f32, r.loc.y as f32, r.size.w as f32, r.size.h as f32)
                     .contains(px, py);
                 if inside || self.last_overlay_hovered {
@@ -4640,6 +5016,52 @@ impl ShellState {
                     self.overlay_dirty = true;
                 }
             }
+        }
+
+        let toasts_visible = !panels_hidden
+            && !self.toasts.is_empty()
+            && self.overlay != ActiveOverlay::ControlCenter
+            && self.overlay != ActiveOverlay::NotificationCenter
+            && (self.overlay != ActiveOverlay::LockScreen || self.model.notif_lockscreen);
+        let new_toast_hover = if toasts_visible {
+            let now = Instant::now();
+            let out_w = self.output_size.w;
+            let mut found = None;
+            for t in &mut self.toasts {
+                if t.exiting {
+                    t.hovered = false;
+                    continue;
+                }
+                let r = Self::toast_rect_xy(out_w, t.anim_x, t.anim_y, t.card_h);
+                let is_hov = r.contains(px, py);
+                if t.hovered != is_hov {
+                    t.hovered = is_hov;
+                    t.last_tick = now;
+                }
+                if is_hov && found.is_none() {
+                    let reg = ToastHitRegions::compute(
+                        r,
+                        t.body_lines.len(),
+                        t.actions.len(),
+                        t.progress.is_some(),
+                        t.thumbnail.is_some(),
+                        t.expire_ms > 0,
+                    );
+                    let hov_cls = reg.close_btn.contains(px, py);
+                    let hov_act = reg.action_btns.iter().position(|ab| ab.contains(px, py));
+                    found = Some((t.id, hov_cls, hov_act));
+                }
+            }
+            found
+        } else {
+            for t in &mut self.toasts {
+                t.hovered = false;
+            }
+            None
+        };
+        if new_toast_hover != self.last_toast_hover {
+            self.last_toast_hover = new_toast_hover;
+            self.toasts_dirty = true;
         }
 
         if !panels_hidden
@@ -4827,6 +5249,20 @@ impl ShellState {
     pub fn handle_pointer_axis(&mut self, delta_y: f64) -> bool {
         if delta_y.abs() < 0.1 {
             return false;
+        }
+        if self.overlay == ActiveOverlay::NotificationCenter {
+            let reg = NotificationCenterRegions::compute(
+                &self.layout,
+                self.model.dnd_enabled,
+                &self.notif_history,
+                &self.nc_expanded_groups,
+                self.nc_scroll_y,
+            );
+            if reg.max_scroll > 0.0 {
+                self.nc_scroll_y = (reg.scroll_y + delta_y as f32 * 2.2).clamp(0.0, reg.max_scroll);
+                self.overlay_dirty = true;
+            }
+            return true;
         }
         if self.overlay == ActiveOverlay::Launcher && self.launchpad_folder_open.is_none() {
             let items = self.build_launchpad_items();
@@ -5361,34 +5797,88 @@ impl ShellState {
             }
         }
 
-        // 0. Floating Notification Toasts (clickable action pill & dismiss)
+        // 0. Floating Notification Toasts (RMB quick-dismiss, action pills, close, default action & app focus)
         if self.overlay != ActiveOverlay::ControlCenter
             && self.overlay != ActiveOverlay::NotificationCenter
             && (self.overlay != ActiveOverlay::LockScreen || self.model.notif_lockscreen)
         {
-            let toast_x = (self.output_size.w as f32 - 344.0).max(12.0);
-            let toast_y0 = self.layout.topbar.size.h as f32 + 10.0;
-            let hit = self.toasts.iter().enumerate().find_map(|(idx, t)| {
-                let r = Rect::new(toast_x, toast_y0 + idx as f32 * 84.0, 330.0, 76.0);
-                let reg = ToastHitRegions::compute(r, !t.actions.is_empty());
+            enum ToastClickKind {
+                Close,
+                Action(String, bool),
+                FocusApp(String),
+                DismissOnly,
+            }
+            let hit = self.toasts.iter().find_map(|t| {
+                if t.exiting {
+                    return None;
+                }
+                let r = self.toast_rect_of(t);
+                let reg = ToastHitRegions::compute(
+                    r,
+                    t.body_lines.len(),
+                    t.actions.len(),
+                    t.progress.is_some(),
+                    t.thumbnail.is_some(),
+                    t.expire_ms > 0,
+                );
                 if !reg.card.contains(px, py) {
                     return None;
                 }
-                let action_key = reg
-                    .action_btn
-                    .filter(|ab| ab.contains(px, py))
-                    .and_then(|_| t.actions.first().map(|(k, _)| k.clone()));
-                Some((t.id, action_key))
+                let kind = if is_right_click || reg.close_btn.contains(px, py) {
+                    ToastClickKind::Close
+                } else if let Some(ai) = reg.action_btns.iter().position(|ab| ab.contains(px, py)) {
+                    let key = t.actions.get(ai).map(|(k, _)| k.clone()).unwrap_or_default();
+                    ToastClickKind::Action(key, t.resident)
+                } else if let Some(def_key) = &t.default_action {
+                    ToastClickKind::Action(def_key.clone(), t.resident)
+                } else if let Some(target) = notification_focus_target(&t.desktop_entry, &t.app_name) {
+                    ToastClickKind::FocusApp(target)
+                } else {
+                    ToastClickKind::DismissOnly
+                };
+                Some((t.id, t.transient, kind))
             });
-            if let Some((id, action_key)) = hit {
-                self.dismiss_notification(id);
-                if id != 0 {
-                    self.pending_notif_actions.push((id, action_key));
-                }
-                return ShellClickResult {
+            if let Some((id, transient, kind)) = hit {
+                let mut res = ShellClickResult {
                     consumed: true,
                     ..Default::default()
                 };
+                match kind {
+                    ToastClickKind::Close => {
+                        self.dismiss_notification(id);
+                        if id != 0 {
+                            self.pending_notif_actions
+                                .push(NotifShellCommand::Dismiss { id, reason: 2 });
+                        }
+                    }
+                    ToastClickKind::Action(key, resident) => {
+                        if !resident {
+                            self.dismiss_notification(id);
+                        }
+                        if id != 0 && !key.is_empty() {
+                            self.pending_notif_actions.push(NotifShellCommand::InvokeAction {
+                                id,
+                                action_key: key,
+                            });
+                        }
+                    }
+                    ToastClickKind::FocusApp(target) => {
+                        self.start_toast_exit(id);
+                        if transient && id != 0 {
+                            self.pending_notif_actions
+                                .push(NotifShellCommand::Dismiss { id, reason: 2 });
+                        }
+                        res.focus_app_id = Some(target);
+                    }
+                    ToastClickKind::DismissOnly => {
+                        self.dismiss_notification(id);
+                        if id != 0 {
+                            self.pending_notif_actions
+                                .push(NotifShellCommand::Dismiss { id, reason: 2 });
+                        }
+                    }
+                }
+                return res;
             }
         }
 
@@ -6114,11 +6604,11 @@ impl ShellState {
             return res;
         }
 
-        // 3b. Notification Center clicks
+        // 3b. Notification Center clicks (DND quick toggle, grouped stacks, scrolled list, actions & app focus)
         if self.overlay == ActiveOverlay::NotificationCenter {
             let r = self
                 .layout
-                .notification_center_rect_for(self.model.dnd_enabled, self.notif_history.len());
+                .notification_center_rect_for(self.model.dnd_enabled, &self.notif_history, &self.nc_expanded_groups);
             let nc_rect = Rect::new(r.loc.x as f32, r.loc.y as f32, r.size.w as f32, r.size.h as f32);
             if !nc_rect.contains(px, py) {
                 self.overlay = ActiveOverlay::None;
@@ -6128,14 +6618,27 @@ impl ShellState {
                     ..Default::default()
                 };
             }
-            let reg = NotificationCenterRegions::compute(&self.layout, self.model.dnd_enabled, &self.notif_history);
+            let reg = NotificationCenterRegions::compute(
+                &self.layout,
+                self.model.dnd_enabled,
+                &self.notif_history,
+                &self.nc_expanded_groups,
+                self.nc_scroll_y,
+            );
+            self.nc_scroll_y = reg.scroll_y;
             let lx = px - nc_rect.x;
             let ly = py - nc_rect.y;
             let mut res = ShellClickResult {
                 consumed: true,
                 ..Default::default()
             };
-            if reg.calendar_btn.contains(lx, ly) {
+            if reg.dnd_btn.contains(lx, ly)
+                || reg.dnd_banner_btn.is_some_and(|br| br.contains(lx, ly))
+            {
+                self.model.dnd_enabled = !self.model.dnd_enabled;
+                self.topbar_dirty = true;
+                res.dnd_changed = Some(self.model.dnd_enabled);
+            } else if reg.calendar_btn.contains(lx, ly) {
                 self.overlay = ActiveOverlay::None;
                 res.launch_exec = Some("rage-calendar".into());
             } else if reg.clock_btn.contains(lx, ly) {
@@ -6143,22 +6646,120 @@ impl ShellState {
                 res.launch_exec = Some("rage-clock".into());
             } else if reg.clear_btn.contains(lx, ly) {
                 self.clear_notifications();
-            } else {
-                let clicked = self.notif_history.iter().zip(reg.items.iter()).find_map(
-                    |(item, (card, _close_btn, action_btn))| {
+            } else if reg.list_rect.contains(lx, ly) {
+                enum NcHitOutcome {
+                    ToggleExpand(String, bool),
+                    ClearGroup(String),
+                    DismissId(u32),
+                    Action(u32, String, bool),
+                    FocusApp(u32, String),
+                }
+                let outcome = reg.entries.iter().find_map(|entry| match entry {
+                    NcRegionEntry::GroupHeader {
+                        app_key,
+                        row,
+                        collapse_btn,
+                        clear_btn,
+                        ..
+                    } => {
+                        if !row.contains(lx, ly) {
+                            return None;
+                        }
+                        if clear_btn.contains(lx, ly) {
+                            Some(NcHitOutcome::ClearGroup(app_key.clone()))
+                        } else if collapse_btn.contains(lx, ly) || row.contains(lx, ly) {
+                            Some(NcHitOutcome::ToggleExpand(app_key.clone(), false))
+                        } else {
+                            None
+                        }
+                    }
+                    NcRegionEntry::CollapsedStack {
+                        app_key,
+                        card,
+                        close_btn,
+                        ..
+                    } => {
                         if !card.contains(lx, ly) {
                             return None;
                         }
-                        let action_key = action_btn
-                            .filter(|ab| ab.contains(lx, ly))
-                            .and_then(|_| item.actions.first().map(|(k, _)| k.clone()));
-                        Some((item.id, action_key))
-                    },
-                );
-                if let Some((id, action_key)) = clicked {
-                    self.dismiss_notification(id);
-                    if id != 0 {
-                        self.pending_notif_actions.push((id, action_key));
+                        if close_btn.contains(lx, ly) {
+                            Some(NcHitOutcome::ClearGroup(app_key.clone()))
+                        } else {
+                            Some(NcHitOutcome::ToggleExpand(app_key.clone(), true))
+                        }
+                    }
+                    NcRegionEntry::Single {
+                        hist_idx,
+                        card,
+                        close_btn,
+                        action_btns,
+                    } => {
+                        if !card.contains(lx, ly) {
+                            return None;
+                        }
+                        let item = &self.notif_history[*hist_idx];
+                        if close_btn.contains(lx, ly) {
+                            Some(NcHitOutcome::DismissId(item.id))
+                        } else if let Some(ai) =
+                            action_btns.iter().position(|ab| ab.contains(lx, ly))
+                        {
+                            let key = item
+                                .actions
+                                .get(ai)
+                                .map(|(k, _)| k.clone())
+                                .unwrap_or_default();
+                            Some(NcHitOutcome::Action(item.id, key, item.resident))
+                        } else if let Some(def_key) = &item.default_action {
+                            Some(NcHitOutcome::Action(item.id, def_key.clone(), item.resident))
+                        } else if let Some(target) =
+                            notification_focus_target(&item.desktop_entry, &item.app_name)
+                        {
+                            Some(NcHitOutcome::FocusApp(item.id, target))
+                        } else {
+                            Some(NcHitOutcome::DismissId(item.id))
+                        }
+                    }
+                });
+
+                if let Some(hit) = outcome {
+                    match hit {
+                        NcHitOutcome::ToggleExpand(key, expand) => {
+                            if expand {
+                                self.nc_expanded_groups.insert(key);
+                            } else {
+                                self.nc_expanded_groups.remove(&key);
+                            }
+                        }
+                        NcHitOutcome::ClearGroup(key) => {
+                            self.dismiss_notif_group(&key);
+                        }
+                        NcHitOutcome::DismissId(id) => {
+                            self.dismiss_notification(id);
+                            if id != 0 {
+                                self.pending_notif_actions
+                                    .push(NotifShellCommand::Dismiss { id, reason: 2 });
+                            }
+                        }
+                        NcHitOutcome::Action(id, key, resident) => {
+                            if !resident {
+                                self.dismiss_notification(id);
+                            }
+                            if id != 0 && !key.is_empty() {
+                                self.pending_notif_actions.push(NotifShellCommand::InvokeAction {
+                                    id,
+                                    action_key: key,
+                                });
+                            }
+                        }
+                        NcHitOutcome::FocusApp(id, target) => {
+                            self.dismiss_notification(id);
+                            if id != 0 {
+                                self.pending_notif_actions
+                                    .push(NotifShellCommand::Dismiss { id, reason: 2 });
+                            }
+                            self.overlay = ActiveOverlay::None;
+                            res.focus_app_id = Some(target);
+                        }
                     }
                 }
             }
@@ -7174,6 +7775,8 @@ impl ShellState {
                         self.polkit_prompt.as_ref(),
                         self.screenshot_select.as_ref(),
                         &self.notif_history,
+                        &self.nc_expanded_groups,
+                        self.nc_scroll_y,
                         &self.ui,
                         Instant::now(),
                     )
@@ -7184,23 +7787,51 @@ impl ShellState {
 
         if self.toasts_dirty {
             self.toast_bufs.clear();
-            for idx in 0..self.toasts.len() {
-                let r = self.toast_rect(idx);
-                let t = &self.toasts[idx];
-                let reg = ToastHitRegions::compute(r, !t.actions.is_empty());
-                let hov_act = reg.action_btn.is_some_and(|ab| ab.contains(self.ui.pointer_x, self.ui.pointer_y));
-                let hov_cls = reg.close_btn.contains(self.ui.pointer_x, self.ui.pointer_y);
+            let now = Instant::now();
+            for t in &self.toasts {
+                let r = self.toast_rect_of(t);
+                let alpha = Self::toast_alpha_of(t);
+                let timer_fraction = (t.expire_ms > 0)
+                    .then(|| (1.0 - t.elapsed_ms / t.expire_ms as f32).clamp(0.0, 1.0));
+                let reg = ToastHitRegions::compute(
+                    r,
+                    t.body_lines.len(),
+                    t.actions.len(),
+                    t.progress.is_some(),
+                    t.thumbnail.is_some(),
+                    timer_fraction.is_some(),
+                );
+                let hov_act = (!t.exiting)
+                    .then(|| {
+                        reg.action_btns
+                            .iter()
+                            .position(|ab| ab.contains(self.ui.pointer_x, self.ui.pointer_y))
+                    })
+                    .flatten();
+                let hov_cls = !t.exiting && reg.close_btn.contains(self.ui.pointer_x, self.ui.pointer_y);
+                let rel_time = format_relative_notif_time(t.created_at, now, &t.time_label);
                 let buf = render_notification_toast(
                     &t.app_name,
+                    &t.app_icon,
+                    &t.desktop_entry,
                     &t.summary,
-                    &t.body,
+                    &t.body_lines,
                     &t.actions,
+                    t.urgency,
+                    t.progress,
+                    t.thumbnail.as_deref(),
+                    &rel_time,
+                    r.w,
+                    r.h,
+                    t.hovered,
                     hov_act,
                     hov_cls,
+                    timer_fraction,
+                    alpha,
                     theme,
                     &mut self.fonts,
                 );
-                self.toast_bufs.push((r, buf));
+                self.toast_bufs.push((r, alpha, buf));
             }
             self.toasts_dirty = false;
         }
@@ -7585,7 +8216,9 @@ impl ShellState {
                 self.toast_shadow_elems.resize_with(self.toast_bufs.len(), || None);
             }
             for idx in 0..self.toast_bufs.len() {
-                let (rect, buf) = &self.toast_bufs[idx];
+                let (rect, alpha, buf) = &self.toast_bufs[idx];
+                let mut card_tint = toast_tint;
+                card_tint[3] *= *alpha;
                 let toast_rect_i = Rectangle::new(
                     (rect.x.round() as i32, rect.y.round() as i32).into(),
                     (rect.w.round() as i32, rect.h.round() as i32).into(),
@@ -7605,7 +8238,7 @@ impl ShellState {
                 if let Some(el) = self.make_frosted_panel(
                     toast_id,
                     toast_rect_i,
-                    toast_tint,
+                    card_tint,
                     no_border,
                     14.0,
                     0.0,
@@ -7623,7 +8256,7 @@ impl ShellState {
                         expand_rect(toast_rect_i, 14, 4),
                         14.0,
                         14.0,
-                        if is_dark { 0.34_f32 } else { 0.22_f32 },
+                        (if is_dark { 0.34_f32 } else { 0.22_f32 }) * *alpha,
                         0.65_f32,
                     );
                     out.push(ShellRenderElement::Glass(sh));
@@ -8031,7 +8664,7 @@ impl ShellState {
             ActiveOverlay::NotificationCenter => {
                 let nc_rect = self
                     .layout
-                    .notification_center_rect_for(self.model.dnd_enabled, self.notif_history.len());
+                    .notification_center_rect_for(self.model.dnd_enabled, &self.notif_history, &self.nc_expanded_groups);
                 if let Some(el) = self.make_frosted_panel(
                     self.nc_id.clone(),
                     nc_rect,
@@ -8637,14 +9270,27 @@ mod tests {
         assert_eq!(shell.toasts.len(), 1);
         assert_eq!(shell.notif_history.len(), 2);
 
-        let toast_x = (shell.output_size.w as f32 - 344.0).max(12.0);
-        let toast_y = shell.layout.topbar.size.h as f32 + 10.0;
-        let toast_reg = ToastHitRegions::compute(Rect::new(toast_x, toast_y, 330.0, 76.0), true);
-        let ab = toast_reg.action_btn.expect("toast action hitbox");
+        let r = shell.toast_rect(0);
+        let t0 = &shell.toasts[0];
+        let toast_reg = ToastHitRegions::compute(
+            r,
+            t0.body_lines.len(),
+            t0.actions.len(),
+            t0.progress.is_some(),
+            t0.thumbnail.is_some(),
+            t0.expire_ms > 0,
+        );
+        let ab = toast_reg.action_btns.first().copied().expect("toast action hitbox");
         let click = shell.handle_pointer_press(ab.x + 8.0, ab.y + 8.0, false, &mut theme);
         assert!(click.consumed);
-        assert!(shell.toasts.is_empty());
-        assert_eq!(shell.take_notif_actions(), vec![(12, Some("view".into()))]);
+        assert!(!shell.toasts.iter().any(|t| !t.exiting));
+        assert_eq!(
+            shell.take_notif_actions(),
+            vec![NotifShellCommand::InvokeAction {
+                id: 12,
+                action_key: "view".into()
+            }]
+        );
 
         // Open Notification Center via TopBar Clock and clear remaining history
         let mut fonts = FontCache::new();
@@ -8652,12 +9298,452 @@ mod tests {
         shell.handle_pointer_press(tb.clock_btn.x + 6.0, tb.clock_btn.y + 8.0, false, &mut theme);
         assert_eq!(shell.overlay, ActiveOverlay::NotificationCenter);
 
-        let nc = NotificationCenterRegions::compute(&shell.layout, shell.model.dnd_enabled, &shell.notif_history);
+        let nc = NotificationCenterRegions::compute(
+            &shell.layout,
+            shell.model.dnd_enabled,
+            &shell.notif_history,
+            &shell.nc_expanded_groups,
+            shell.nc_scroll_y,
+        );
         let cx = shell.layout.notification_center.loc.x as f32 + nc.clear_btn.x + 6.0;
         let cy = shell.layout.notification_center.loc.y as f32 + nc.clear_btn.y + 6.0;
         shell.handle_pointer_press(cx, cy, false, &mut theme);
         assert!(shell.notif_history.is_empty());
-        assert_eq!(shell.take_notif_actions(), vec![(11, None)]);
+        assert_eq!(
+            shell.take_notif_actions(),
+            vec![NotifShellCommand::Dismiss { id: 11, reason: 2 }]
+        );
+    }
+
+    #[test]
+    fn critical_urgency_bypasses_dnd_and_persists() {
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.model.dnd_enabled = true;
+        shell.push_notification_record(NotificationRecord {
+            id: 21,
+            app_name: "System".into(),
+            summary: "Critical Battery".into(),
+            body: "3% remaining".into(),
+            urgency: 2,
+            expire_timeout: 5000,
+            ..NotificationRecord::default()
+        });
+        assert_eq!(shell.toasts.len(), 1);
+        assert_eq!(shell.toasts[0].expire_ms, 0);
+
+        // Simulated aging beyond normal 5s should NOT expire a critical banner.
+        shell.toasts[0].last_tick = Instant::now() - Duration::from_secs(10);
+        shell.tick_animations();
+        assert_eq!(shell.toasts.len(), 1);
+        assert!(!shell.toasts[0].exiting);
+    }
+
+    #[test]
+    fn hover_pauses_expiry_and_transient_emits_expired_dismiss() {
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.push_notification_record(NotificationRecord {
+            id: 31,
+            app_name: "Volume".into(),
+            summary: "Transient".into(),
+            body: "Muted".into(),
+            transient: true,
+            expire_timeout: 2000,
+            ..NotificationRecord::default()
+        });
+        assert!(shell.notif_history.is_empty());
+        assert_eq!(shell.toasts.len(), 1);
+
+        // Hover over toast -> pointer motion sets hovered and tick does not advance elapsed_ms.
+        let r = shell.toast_rect(0);
+        shell.handle_pointer_motion(r.x + 20.0, r.y + 20.0, &theme, false);
+        assert!(shell.toasts[0].hovered);
+        shell.toasts[0].last_tick = Instant::now() - Duration::from_secs(4);
+        shell.tick_animations();
+        assert_eq!(shell.toasts.len(), 1);
+        assert!(!shell.toasts[0].exiting);
+
+        // Leave toast -> elapsed_ms accumulates past expire_ms -> begins exit animation & queues Dismiss(reason=1).
+        shell.handle_pointer_motion(10.0, 10.0, &theme, false);
+        assert!(!shell.toasts[0].hovered);
+        shell.toasts[0].elapsed_ms = 2100.0;
+        shell.toasts[0].last_tick = Instant::now() - Duration::from_millis(50);
+        shell.tick_animations();
+        assert!(shell.toasts[0].exiting);
+        assert_eq!(
+            shell.take_notif_actions(),
+            vec![NotifShellCommand::Dismiss { id: 31, reason: 1 }]
+        );
+        // Advancing slide-out animation removes the expired toast cleanly.
+        for _ in 0..40 {
+            if shell.toasts.is_empty() {
+                break;
+            }
+            shell.toasts[0].last_tick = Instant::now() - Duration::from_millis(32);
+            shell.tick_animations();
+        }
+        assert!(shell.toasts.is_empty());
+    }
+
+    #[test]
+    fn multi_action_default_resident_and_focus_fallback() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.push_notification_record(NotificationRecord {
+            id: 41,
+            app_name: "rage-files".into(),
+            desktop_entry: "org.rageos.Files.desktop".into(),
+            summary: "Archive".into(),
+            body: "Done".into(),
+            resident: true,
+            actions: vec![
+                "default".into(),
+                "".into(),
+                "open".into(),
+                "Open".into(),
+                "reveal".into(),
+                "Show".into(),
+                "copy".into(),
+                "Copy".into(),
+                "ignored".into(),
+                "Extra".into(),
+            ],
+            ..NotificationRecord::default()
+        });
+        assert_eq!(shell.toasts[0].actions.len(), 3);
+        assert_eq!(shell.toasts[0].default_action.as_deref(), Some("default"));
+
+        let r = shell.toast_rect(0);
+        let t0 = &shell.toasts[0];
+        let reg = ToastHitRegions::compute(
+            r,
+            t0.body_lines.len(),
+            t0.actions.len(),
+            t0.progress.is_some(),
+            t0.thumbnail.is_some(),
+            t0.expire_ms > 0,
+        );
+        // Click 2nd pill ("reveal") -> resident keeps toast & history intact.
+        let click2 = shell.handle_pointer_press(
+            reg.action_btns[1].x + 6.0,
+            reg.action_btns[1].y + 6.0,
+            false,
+            &mut theme,
+        );
+        assert!(click2.consumed);
+        assert!(!shell.toasts[0].exiting);
+        assert_eq!(
+            shell.take_notif_actions(),
+            vec![NotifShellCommand::InvokeAction {
+                id: 41,
+                action_key: "reveal".into()
+            }]
+        );
+
+        // Click card body -> fires default action while resident still holds banner.
+        let click_body = shell.handle_pointer_press(r.x + 24.0, r.y + 24.0, false, &mut theme);
+        assert!(click_body.consumed);
+        assert!(!shell.toasts[0].exiting);
+        assert_eq!(
+            shell.take_notif_actions(),
+            vec![NotifShellCommand::InvokeAction {
+                id: 41,
+                action_key: "default".into()
+            }]
+        );
+
+        // Click close button -> starts exit animation and sends Dismiss(reason=2).
+        let click_close = shell.handle_pointer_press(
+            reg.close_btn.x + 4.0,
+            reg.close_btn.y + 4.0,
+            false,
+            &mut theme,
+        );
+        assert!(click_close.consumed);
+        assert!(shell.toasts[0].exiting);
+        assert_eq!(
+            shell.take_notif_actions(),
+            vec![NotifShellCommand::Dismiss { id: 41, reason: 2 }]
+        );
+
+        // Notification without default action focuses desktop_entry app on body click.
+        shell.push_notification_record(NotificationRecord {
+            id: 42,
+            app_name: "Files".into(),
+            desktop_entry: "org.rageos.Files.desktop".into(),
+            summary: "Copy".into(),
+            body: "Finished".into(),
+            ..NotificationRecord::default()
+        });
+        let r2 = shell.toast_rect(shell.toasts.len() - 1);
+        let click_focus = shell.handle_pointer_press(r2.x + 20.0, r2.y + 20.0, false, &mut theme);
+        assert_eq!(click_focus.focus_app_id.as_deref(), Some("org.rageos.Files"));
+    }
+
+    #[test]
+    fn wrap_notification_body_wraps_and_elides_cleanly() {
+        let mut fonts = FontCache::new();
+        let text = "Extracted twelve archive entries cleanly into Documents folder\nReady to inspect next batch of files";
+        let lines = crate::shell_ui::wrap_notification_body(&mut fonts, text, 190.0, 12.0, 2);
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].is_empty());
+        assert!(lines[1].ends_with("..."));
+    }
+
+    #[test]
+    fn notification_card_height_grows_for_multiline_progress_and_actions() {
+        let mut fonts = FontCache::new();
+        let (_, compact_h) = compute_notification_body_and_height(
+            &mut fonts,
+            TOAST_WIDTH,
+            "Short msg",
+            0,
+            false,
+            false,
+            2,
+            true,
+        );
+        let (wrapped, rich_h) = compute_notification_body_and_height(
+            &mut fonts,
+            TOAST_WIDTH,
+            "Long transfer message that definitely wraps across two visible lines in toast",
+            2,
+            true,
+            true,
+            2,
+            true,
+        );
+        assert_eq!(wrapped.len(), 2);
+        assert!(rich_h > compact_h + 30.0, "compact={compact_h}, rich={rich_h}");
+    }
+
+    #[test]
+    fn toast_animations_slide_in_reflow_and_slide_out_on_rmb_dismiss() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.push_notification_record(NotificationRecord {
+            id: 101,
+            app_name: "Files".into(),
+            summary: "First".into(),
+            body: "Done".into(),
+            ..NotificationRecord::default()
+        });
+        shell.push_notification_record(NotificationRecord {
+            id: 102,
+            app_name: "Files".into(),
+            summary: "Second".into(),
+            body: "Downloading update package\nSecond line of text".into(),
+            actions: vec!["open".into(), "Open".into()],
+            ..NotificationRecord::default()
+        });
+        assert!(shell.toasts[0].anim_x > 100.0);
+        // Settle slide-in animation.
+        for _ in 0..40 {
+            for t in &mut shell.toasts {
+                t.last_tick = Instant::now() - Duration::from_millis(24);
+            }
+            if !shell.tick_animations() {
+                break;
+            }
+        }
+        assert!(shell.toasts.iter().all(|t| t.anim_x.abs() < 1.0));
+        let second_y_before = shell.toasts[1].anim_y;
+        assert!(second_y_before > shell.toasts[0].anim_y + 60.0);
+
+        // Right-click first toast triggers smooth slide-out and emits Dismiss(reason=2).
+        let r0 = shell.toast_rect(0);
+        let rmb = shell.handle_pointer_press(r0.x + 20.0, r0.y + 20.0, true, &mut theme);
+        assert!(rmb.consumed);
+        assert!(shell.toasts[0].exiting);
+        assert_eq!(
+            shell.take_notif_actions(),
+            vec![NotifShellCommand::Dismiss { id: 101, reason: 2 }]
+        );
+
+        // Advancing ticks removes exited card and smoothly reflows second card upward to y0.
+        for _ in 0..50 {
+            for t in &mut shell.toasts {
+                t.last_tick = Instant::now() - Duration::from_millis(24);
+            }
+            shell.tick_animations();
+        }
+        assert_eq!(shell.toasts.len(), 1);
+        assert_eq!(shell.toasts[0].id, 102);
+        assert!(shell.toasts[0].anim_y < second_y_before - 40.0);
+    }
+
+    #[test]
+    fn notification_center_grouping_expand_collapse_and_scrolling() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        for (id, app, sum) in [
+            (201, "Files", "Copy 1"),
+            (202, "Files", "Copy 2"),
+            (203, "Files", "Copy 3"),
+            (204, "Store", "Update 1"),
+            (205, "Store", "Update 2"),
+            (206, "System", "Low Disk"),
+            (207, "Monitor", "High CPU"),
+            (208, "Terminal", "Build Finished"),
+        ] {
+            shell.push_notification_record(NotificationRecord {
+                id,
+                app_name: app.into(),
+                summary: sum.into(),
+                body: "Details line for scrollable Notification Center testing".into(),
+                ..NotificationRecord::default()
+            });
+        }
+        shell.overlay = ActiveOverlay::NotificationCenter;
+        let reg0 = NotificationCenterRegions::compute(
+            &shell.layout,
+            shell.model.dnd_enabled,
+            &shell.notif_history,
+            &shell.nc_expanded_groups,
+            shell.nc_scroll_y,
+        );
+        // 5 distinct apps -> 2 collapsed stacks + 3 single cards
+        assert_eq!(reg0.entries.len(), 5);
+        assert!(matches!(
+            reg0.entries.iter().find(|e| matches!(e, NcRegionEntry::CollapsedStack { app_key, .. } if app_key == "files")),
+            Some(NcRegionEntry::CollapsedStack { indices, .. }) if indices.len() == 3
+        ));
+
+        // Clicking collapsed Files stack expands it into GroupHeader + 3 Single items
+        let nc_rect = shell.layout.notification_center_rect_for(
+            shell.model.dnd_enabled,
+            &shell.notif_history,
+            &shell.nc_expanded_groups,
+        );
+        let files_card = reg0
+            .entries
+            .iter()
+            .find_map(|e| match e {
+                NcRegionEntry::CollapsedStack { app_key, card, .. } if app_key == "files" => Some(*card),
+                _ => None,
+            })
+            .unwrap();
+        let expand_click = shell.handle_pointer_press(
+            nc_rect.loc.x as f32 + files_card.x + 24.0,
+            nc_rect.loc.y as f32 + files_card.y + 24.0,
+            false,
+            &mut theme,
+        );
+        assert!(expand_click.consumed);
+        assert!(shell.nc_expanded_groups.contains("files"));
+
+        // Expanded list exceeds NC viewport height and scrolls cleanly on wheel events
+        assert!(shell.handle_pointer_axis(16.0));
+        assert!(shell.nc_scroll_y > 0.0);
+
+        // Scroll back to top and click Clear on Files GroupHeader to dismiss all 3 Files items
+        shell.nc_scroll_y = 0.0;
+        let reg1 = NotificationCenterRegions::compute(
+            &shell.layout,
+            shell.model.dnd_enabled,
+            &shell.notif_history,
+            &shell.nc_expanded_groups,
+            shell.nc_scroll_y,
+        );
+        let clear_files_btn = reg1
+            .entries
+            .iter()
+            .find_map(|e| match e {
+                NcRegionEntry::GroupHeader { app_key, clear_btn, .. } if app_key == "files" => {
+                    Some(*clear_btn)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let nc_rect1 = shell.layout.notification_center_rect_for(
+            shell.model.dnd_enabled,
+            &shell.notif_history,
+            &shell.nc_expanded_groups,
+        );
+        shell.handle_pointer_press(
+            nc_rect1.loc.x as f32 + clear_files_btn.x + 8.0,
+            nc_rect1.loc.y as f32 + clear_files_btn.y + 8.0,
+            false,
+            &mut theme,
+        );
+        assert_eq!(shell.notif_history.len(), 5);
+        assert_eq!(shell.take_notif_actions().len(), 3);
+    }
+
+    #[test]
+    fn notification_center_dnd_toggle_and_lockscreen_privacy_and_muted_app() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.overlay = ActiveOverlay::NotificationCenter;
+        let nc_rect = shell.layout.notification_center_rect_for(
+            shell.model.dnd_enabled,
+            &shell.notif_history,
+            &shell.nc_expanded_groups,
+        );
+        let reg = NotificationCenterRegions::compute(
+            &shell.layout,
+            shell.model.dnd_enabled,
+            &shell.notif_history,
+            &shell.nc_expanded_groups,
+            shell.nc_scroll_y,
+        );
+        let dnd_click = shell.handle_pointer_press(
+            nc_rect.loc.x as f32 + reg.dnd_btn.x + 8.0,
+            nc_rect.loc.y as f32 + reg.dnd_btn.y + 8.0,
+            false,
+            &mut theme,
+        );
+        assert_eq!(dnd_click.dnd_changed, Some(true));
+        assert!(shell.model.dnd_enabled);
+        shell.model.dnd_enabled = false;
+        shell.overlay = ActiveOverlay::None;
+
+        // Per-app mute silences normal banners while preserving Critical & history
+        shell.muted_notif_apps = vec!["store".into()];
+        shell.push_notification_record(NotificationRecord {
+            id: 301,
+            app_name: "Software Store".into(),
+            desktop_entry: "org.rageos.Store".into(),
+            summary: "Promo".into(),
+            body: "Muted banner".into(),
+            ..NotificationRecord::default()
+        });
+        assert!(shell.toasts.is_empty());
+        assert_eq!(shell.notif_history.len(), 1);
+
+        shell.push_notification_record(NotificationRecord {
+            id: 302,
+            app_name: "Software Store".into(),
+            desktop_entry: "org.rageos.Store".into(),
+            summary: "Security Patch".into(),
+            body: "Important fix".into(),
+            urgency: 2,
+            ..NotificationRecord::default()
+        });
+        assert_eq!(shell.toasts.len(), 1);
+        shell.toasts.clear();
+
+        // LockScreen mode 1 (Private) redacts toast content while keeping full history intact
+        shell.muted_notif_apps.clear();
+        shell.overlay = ActiveOverlay::LockScreen;
+        shell.model.notif_lockscreen = true;
+        shell.model.notif_lockscreen_mode = 1;
+        shell.push_notification_record(NotificationRecord {
+            id: 303,
+            app_name: "Mail".into(),
+            summary: "Private Message".into(),
+            body: "Secret code 4910".into(),
+            actions: vec!["reply".into(), "Reply".into()],
+            progress: 50,
+            ..NotificationRecord::default()
+        });
+        assert_eq!(shell.toasts.len(), 1);
+        assert_eq!(shell.toasts[0].summary, "Notification");
+        assert_eq!(shell.toasts[0].body, "Unlock to view notification");
+        assert!(shell.toasts[0].actions.is_empty());
+        assert!(shell.toasts[0].progress.is_none());
+        assert_eq!(shell.notif_history[0].summary, "Private Message");
     }
 
     #[test]
@@ -9100,9 +10186,30 @@ mod tests {
         shell.toasts.push(ActiveToast {
             id: 1,
             app_name: "Test".into(),
+            app_icon: String::new(),
+            desktop_entry: String::new(),
+            image_path: String::new(),
+            thumbnail: None,
             summary: "Title".into(),
             body: "Body".into(),
+            body_lines: vec!["Body".into()],
+            card_h: 76.0,
             actions: Vec::new(),
+            default_action: None,
+            urgency: 1,
+            expire_ms: 5000,
+            transient: false,
+            resident: false,
+            progress: None,
+            category: String::new(),
+            time_label: "now".into(),
+            hovered: false,
+            elapsed_ms: 0.0,
+            anim_x: 0.0,
+            anim_y: 42.0,
+            exiting: false,
+            last_timer_bucket: 0,
+            last_tick: Instant::now(),
             created_at: Instant::now(),
         });
         assert!(shell.needs_medium_deep_tiers());
@@ -9554,19 +10661,35 @@ mod tests {
     }
 }
 
-/// Parses FreeDesktop `[key, label, ...]` action pairs, filtering blank labels.
-fn parse_notification_actions(raw: &[String]) -> Vec<(String, String)> {
-    raw.chunks_exact(2)
-        .filter_map(|pair| {
-            let key = pair[0].trim();
-            let label = pair[1].trim();
-            if key.is_empty() || label.is_empty() {
-                None
-            } else {
-                Some((key.to_string(), label.to_string()))
-            }
-        })
-        .collect()
+/// Parses FreeDesktop `[key, label, ...]` action pairs, extracting an optional `"default"` key and up to 3 buttons.
+fn parse_notification_actions(raw: &[String]) -> (Option<String>, Vec<(String, String)>) {
+    let mut default_action = None;
+    let mut buttons = Vec::new();
+    for pair in raw.chunks_exact(2) {
+        let key = pair[0].trim();
+        let label = pair[1].trim();
+        if key.is_empty() {
+            continue;
+        }
+        if key == "default" {
+            default_action = Some(key.to_string());
+        } else if !label.is_empty() && buttons.len() < 3 {
+            buttons.push((key.to_string(), label.to_string()));
+        }
+    }
+    (default_action, buttons)
+}
+
+fn notification_focus_target(desktop_entry: &str, app_name: &str) -> Option<String> {
+    let de = desktop_entry.trim().trim_end_matches(".desktop");
+    if !de.is_empty() {
+        return Some(de.to_string());
+    }
+    let an = app_name.trim();
+    if !an.is_empty() {
+        return Some(an.to_string());
+    }
+    None
 }
 
 /// Resolves the friendly application name shown in the TopBar instead of window/tab titles.
@@ -9679,6 +10802,9 @@ fn apply_theme_prefs_to_model(model: &mut ShellModel, theme: &RageTheme) {
     model.dnd_enabled = theme.prefs.dnd_enabled;
     model.notif_banners = theme.prefs.notif_banners;
     model.notif_lockscreen = theme.prefs.notif_lockscreen;
+    model.notif_lockscreen_mode = theme.prefs.notif_lockscreen_mode.min(2);
+    model.notif_duration_secs = theme.prefs.notif_duration_secs.clamp(2, 30);
+    model.notif_sound = theme.prefs.notif_sound;
     model.night_color = theme.prefs.night_color;
     model.reduce_transparency = theme.prefs.reduce_transparency;
     if clock_changed {

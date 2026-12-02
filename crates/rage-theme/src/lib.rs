@@ -307,6 +307,11 @@ pub struct DesktopPrefs {
     pub dnd_enabled: bool,
     pub notif_banners: bool,
     pub notif_lockscreen: bool,
+    /// `0` = Off, `1` = Private (hide body), `2` = Full preview.
+    pub notif_lockscreen_mode: u8,
+    /// Auto-dismiss duration for normal banners in seconds (`3 | 5 | 8 | 12`, clamped `2..=30`).
+    pub notif_duration_secs: u8,
+    pub notif_sound: bool,
     pub night_color: bool,
     pub reduce_transparency: bool,
     pub natural_scroll: bool,
@@ -327,6 +332,9 @@ impl Default for DesktopPrefs {
             dnd_enabled: false,
             notif_banners: true,
             notif_lockscreen: true,
+            notif_lockscreen_mode: 2,
+            notif_duration_secs: 5,
+            notif_sound: true,
             night_color: false,
             reduce_transparency: false,
             natural_scroll: true,
@@ -388,7 +396,7 @@ pub fn theme_config_path() -> Option<std::path::PathBuf> {
 /// Serializes `RageTheme` into the canonical key=value `theme.conf` format.
 pub fn serialize_theme_conf(theme: &RageTheme) -> String {
     format!(
-        "dark_mode={}\naccent={}\ndock_floating={}\ndock_auto_hide={}\ndock_magnify={}\ndock_icon_size={}\nbuttons_left={}\ncolored_window_controls={}\nwallpaper={}\nshow_battery={}\nshow_battery_pct={}\nshow_input_name={}\nshow_wifi={}\nshow_search={}\nclock_24h={}\ndnd_enabled={}\nnotif_banners={}\nnotif_lockscreen={}\nnight_color={}\nreduce_transparency={}\nnatural_scroll={}\ntap_to_click={}\npointer_speed={}\ndisplay_scale_pct={}\n",
+        "dark_mode={}\naccent={}\ndock_floating={}\ndock_auto_hide={}\ndock_magnify={}\ndock_icon_size={}\nbuttons_left={}\ncolored_window_controls={}\nwallpaper={}\nshow_battery={}\nshow_battery_pct={}\nshow_input_name={}\nshow_wifi={}\nshow_search={}\nclock_24h={}\ndnd_enabled={}\nnotif_banners={}\nnotif_lockscreen={}\nnotif_lockscreen_mode={}\nnotif_duration_secs={}\nnotif_sound={}\nnight_color={}\nreduce_transparency={}\nnatural_scroll={}\ntap_to_click={}\npointer_speed={}\ndisplay_scale_pct={}\n",
         matches!(theme.mode, ThemeMode::Dark),
         theme.accent as u8,
         matches!(theme.shell.dock_style, DockStyle::Floating),
@@ -407,6 +415,9 @@ pub fn serialize_theme_conf(theme: &RageTheme) -> String {
         theme.prefs.dnd_enabled,
         theme.prefs.notif_banners,
         theme.prefs.notif_lockscreen,
+        theme.prefs.notif_lockscreen_mode,
+        theme.prefs.notif_duration_secs,
+        theme.prefs.notif_sound,
         theme.prefs.night_color,
         theme.prefs.reduce_transparency,
         theme.prefs.natural_scroll,
@@ -419,6 +430,7 @@ pub fn serialize_theme_conf(theme: &RageTheme) -> String {
 /// Parses key=value lines from `theme.conf` on top of `RageTheme::default()`.
 pub fn parse_theme_conf(raw: &str) -> RageTheme {
     let mut theme = RageTheme::default();
+    let mut saw_lock_mode = false;
     for line in raw.lines() {
         let Some((k, v)) = line.trim().split_once('=') else {
             continue;
@@ -471,6 +483,18 @@ pub fn parse_theme_conf(raw: &str) -> RageTheme {
             "dnd_enabled" => theme.prefs.dnd_enabled = val == "true",
             "notif_banners" => theme.prefs.notif_banners = val == "true",
             "notif_lockscreen" => theme.prefs.notif_lockscreen = val == "true",
+            "notif_lockscreen_mode" => {
+                if let Ok(m) = val.parse::<u8>() {
+                    saw_lock_mode = true;
+                    theme.prefs.notif_lockscreen_mode = m.min(2);
+                }
+            }
+            "notif_duration_secs" => {
+                if let Ok(d) = val.parse::<u8>() {
+                    theme.prefs.notif_duration_secs = d.clamp(2, 30);
+                }
+            }
+            "notif_sound" => theme.prefs.notif_sound = val == "true",
             "night_color" => theme.prefs.night_color = val == "true",
             "reduce_transparency" => theme.prefs.reduce_transparency = val == "true",
             "natural_scroll" => theme.prefs.natural_scroll = val == "true",
@@ -487,6 +511,11 @@ pub fn parse_theme_conf(raw: &str) -> RageTheme {
             }
             _ => {}
         }
+    }
+    if !saw_lock_mode && !theme.prefs.notif_lockscreen {
+        theme.prefs.notif_lockscreen_mode = 0;
+    } else if saw_lock_mode {
+        theme.prefs.notif_lockscreen = theme.prefs.notif_lockscreen_mode > 0;
     }
     theme
 }
@@ -526,9 +555,105 @@ pub fn load_greeter_theme() -> RageTheme {
     RageTheme::default()
 }
 
+/// Returns the configuration path for muted notification application identifiers.
+pub fn notif_rules_path() -> Option<std::path::PathBuf> {
+    let base = std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))?;
+    Some(base.join("rageos").join("notif_rules.conf"))
+}
+
+/// Normalizes an application identifier or display name for consistent notification rule matching.
+pub fn normalize_notif_app_key(raw: &str) -> String {
+    let trimmed = raw.trim().trim_end_matches(".desktop").trim();
+    if let Some(tail) = trimmed.rsplit('.').next() {
+        tail.trim().to_ascii_lowercase()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}
+
+/// Loads muted application keys from a specific rules file.
+pub fn load_muted_notif_apps_from(path: &std::path::Path) -> Vec<String> {
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let norm = normalize_notif_app_key(line);
+        if !norm.is_empty() && !out.contains(&norm) {
+            out.push(norm);
+        }
+    }
+    out
+}
+
+/// Loads muted application keys from `~/.config/rageos/notif_rules.conf`.
+pub fn load_muted_notif_apps() -> Vec<String> {
+    notif_rules_path()
+        .map(|p| load_muted_notif_apps_from(&p))
+        .unwrap_or_default()
+}
+
+/// Saves muted application keys to a specific rules file.
+pub fn save_muted_notif_apps_to(path: &std::path::Path, apps: &[String]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut uniq = Vec::new();
+    for a in apps {
+        let norm = normalize_notif_app_key(a);
+        if !norm.is_empty() && !uniq.contains(&norm) {
+            uniq.push(norm);
+        }
+    }
+    uniq.sort();
+    std::fs::write(path, uniq.join("\n"))
+}
+
+/// Saves muted application keys to `~/.config/rageos/notif_rules.conf`.
+pub fn save_muted_notif_apps(apps: &[String]) -> std::io::Result<()> {
+    let Some(path) = notif_rules_path() else {
+        return Ok(());
+    };
+    save_muted_notif_apps_to(&path, apps)
+}
+
+/// Returns `true` when either `desktop_entry` or `app_name` matches the muted app list.
+pub fn is_notif_app_muted(muted: &[String], desktop_entry: &str, app_name: &str) -> bool {
+    let de = normalize_notif_app_key(desktop_entry);
+    let an = normalize_notif_app_key(app_name);
+    muted
+        .iter()
+        .any(|m| (!de.is_empty() && m == &de) || (!an.is_empty() && m == &an))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn roundtrips_notif_prefs_and_muted_app_rules() {
+        let mut theme = RageTheme::default();
+        theme.prefs.notif_lockscreen_mode = 1;
+        theme.prefs.notif_duration_secs = 12;
+        theme.prefs.notif_sound = false;
+        let decoded = parse_theme_conf(&serialize_theme_conf(&theme));
+        assert_eq!(decoded.prefs.notif_lockscreen_mode, 1);
+        assert_eq!(decoded.prefs.notif_duration_secs, 12);
+        assert!(!decoded.prefs.notif_sound);
+
+        let path = std::env::temp_dir().join("rage_theme_notif_rules_test.conf");
+        let _ = std::fs::remove_file(&path);
+        save_muted_notif_apps_to(&path, &["org.rageos.Store.desktop".into(), "  rage-files ".into()])
+            .unwrap();
+        let loaded = load_muted_notif_apps_from(&path);
+        assert!(is_notif_app_muted(&loaded, "org.rageos.Store.desktop", "Store"));
+        assert!(is_notif_app_muted(&loaded, "", "rage-files"));
+        assert!(!is_notif_app_muted(&loaded, "", "Terminal"));
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn resolves_light_and_dark_palettes() {

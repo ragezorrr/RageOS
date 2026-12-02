@@ -236,7 +236,41 @@ impl ThemeService {
         v: bool,
         #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
     ) -> zbus::fdo::Result<()> {
-        self.update_and_emit(&ctxt, |g| g.prefs.notif_lockscreen = v).await
+        self.update_and_emit(&ctxt, |g| {
+            g.prefs.notif_lockscreen = v;
+            g.prefs.notif_lockscreen_mode = if v { 2 } else { 0 };
+        })
+        .await
+    }
+
+    async fn set_notif_lockscreen_mode(
+        &self,
+        v: u8,
+        #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.update_and_emit(&ctxt, |g| {
+            let mode = v.min(2);
+            g.prefs.notif_lockscreen_mode = mode;
+            g.prefs.notif_lockscreen = mode > 0;
+        })
+        .await
+    }
+
+    async fn set_notif_duration_secs(
+        &self,
+        v: u8,
+        #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.update_and_emit(&ctxt, |g| g.prefs.notif_duration_secs = v.clamp(2, 30))
+            .await
+    }
+
+    async fn set_notif_sound(
+        &self,
+        v: bool,
+        #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.update_and_emit(&ctxt, |g| g.prefs.notif_sound = v).await
     }
 
     async fn set_night_color(

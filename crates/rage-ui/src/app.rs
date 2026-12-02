@@ -54,9 +54,10 @@ use crate::{
     canvas::{Canvas, FontCache},
     widgets::{
         collect_focusable_ids, context_menu_total_height, ctx_menu_disabled,
-        draw_context_menu_popup, find_text_input_at, find_text_input_text_by_id,
-        handle_pointer_motion, handle_pointer_press, handle_pointer_release,
-        hit_test_context_menu, ActionValue, Rect, UiInteraction, Widget, WidgetAction, WindowOp,
+        draw_context_menu_items_hovered, draw_context_menu_shell, find_text_input_at,
+        find_text_input_text_by_id, handle_pointer_motion, handle_pointer_press,
+        handle_pointer_release, hit_test_context_menu, ActionValue, Rect, UiInteraction, Widget,
+        WidgetAction, WindowOp,
     },
 };
 
@@ -235,6 +236,9 @@ pub fn apply_theme_snapshot(theme: &mut RageTheme, snap: &ThemeSnapshot) {
     theme.prefs.dnd_enabled = snap.dnd_enabled;
     theme.prefs.notif_banners = snap.notif_banners;
     theme.prefs.notif_lockscreen = snap.notif_lockscreen;
+    theme.prefs.notif_lockscreen_mode = snap.notif_lockscreen_mode.min(2);
+    theme.prefs.notif_duration_secs = snap.notif_duration_secs.clamp(2, 30);
+    theme.prefs.notif_sound = snap.notif_sound;
     theme.prefs.night_color = snap.night_color;
     theme.prefs.reduce_transparency = snap.reduce_transparency;
     theme.prefs.natural_scroll = snap.natural_scroll;
@@ -598,14 +602,15 @@ struct TextInputPopupState {
 
 struct ActiveContextPopup {
     popup: Popup,
-    buffer: Option<Buffer>,
+    buffers: [Option<Buffer>; 2],
     id: String,
     anchor: (i32, i32),
     menu_w: f32,
     menu_h: f32,
     items: Vec<(String, bool)>,
-    pointer_x: f32,
-    pointer_y: f32,
+    hovered_idx: Option<usize>,
+    base_pixels: Option<Vec<u8>>,
+    base_theme_key: Option<(bool, bool)>,
     configured: bool,
 }
 
@@ -841,6 +846,7 @@ impl<A: RageApp + 'static> AppHost<A> {
     }
 
     fn draw_active_popup(&mut self) {
+        let theme = self.app.theme().clone();
         let Some(p) = &mut self.active_popup else {
             return;
         };
@@ -851,30 +857,71 @@ impl<A: RageApp + 'static> AppHost<A> {
         let surf_h = (p.menu_h.ceil() as i32 + POPUP_SHADOW_PAD * 2).max(16);
         let stride = surf_w * 4;
         let needed = (stride * surf_h) as usize;
-        if self.popup_pool.len() < needed {
-            let _ = self.popup_pool.resize(needed);
+        if self.popup_pool.len() < needed * 2 {
+            let _ = self.popup_pool.resize(needed * 2);
         }
-        let buffer = p.buffer.get_or_insert_with(|| {
-            self.popup_pool
-                .create_buffer(surf_w, surf_h, stride, wl_shm::Format::Argb8888)
-                .expect("create popup shm buffer")
-                .0
-        });
-        let pixels = match self.popup_pool.canvas(buffer) {
-            Some(buf) => buf,
+        let free_slot = if p.buffers[0]
+            .as_ref()
+            .is_some_and(|b| self.popup_pool.canvas(b).is_some())
+        {
+            Some(0)
+        } else if p.buffers[1]
+            .as_ref()
+            .is_some_and(|b| self.popup_pool.canvas(b).is_some())
+        {
+            Some(1)
+        } else {
+            None
+        };
+        let slot = match free_slot {
+            Some(idx) => idx,
             None => {
-                let (second, buf) = self
+                let idx = if p.buffers[0].is_none() {
+                    0
+                } else if p.buffers[1].is_none() {
+                    1
+                } else {
+                    0
+                };
+                let (buf, _) = self
                     .popup_pool
                     .create_buffer(surf_w, surf_h, stride, wl_shm::Format::Argb8888)
-                    .expect("create double popup shm buffer");
-                *buffer = second;
-                buf
+                    .expect("create popup shm buffer");
+                p.buffers[idx] = Some(buf);
+                idx
             }
         };
-        let theme = self.app.theme().clone();
+        let pixels = self
+            .popup_pool
+            .canvas(p.buffers[slot].as_ref().expect("popup slot buffer"))
+            .expect("acquired popup buffer canvas");
+        let theme_key = (
+            matches!(theme.mode, rage_theme::ThemeMode::Dark),
+            theme.geometry.continuous_corners,
+        );
+        if p.base_pixels.as_ref().is_none_or(|b| b.len() != needed)
+            || p.base_theme_key != Some(theme_key)
+        {
+            let mut base = vec![0u8; needed];
+            {
+                let mut base_canvas = Canvas::new(surf_w, surf_h, &mut base);
+                draw_context_menu_shell(
+                    &mut base_canvas,
+                    &theme,
+                    POPUP_SHADOW_PAD as f32,
+                    POPUP_SHADOW_PAD as f32,
+                    p.menu_w,
+                    &p.items,
+                );
+            }
+            p.base_pixels = Some(base);
+            p.base_theme_key = Some(theme_key);
+        }
+        if let Some(base) = &p.base_pixels {
+            pixels.copy_from_slice(base);
+        }
         let mut canvas = Canvas::new(surf_w, surf_h, pixels);
-        canvas.clear(rage_theme::Color::from_rgba8(0, 0, 0, 0));
-        draw_context_menu_popup(
+        draw_context_menu_items_hovered(
             &mut canvas,
             &mut self.fonts,
             &theme,
@@ -882,12 +929,13 @@ impl<A: RageApp + 'static> AppHost<A> {
             POPUP_SHADOW_PAD as f32,
             p.menu_w,
             &p.items,
-            POPUP_SHADOW_PAD as f32 + p.pointer_x,
-            POPUP_SHADOW_PAD as f32 + p.pointer_y,
+            p.hovered_idx,
         );
         let surface = p.popup.wl_surface();
         surface.damage_buffer(0, 0, surf_w, surf_h);
-        let _ = buffer.attach_to(surface);
+        if let Some(buf) = p.buffers[slot].as_ref() {
+            let _ = buf.attach_to(surface);
+        }
         surface.commit();
     }
 
@@ -972,11 +1020,24 @@ impl<A: RageApp + 'static> AppHost<A> {
         let menu_w = rect.w.max(120.0);
         let menu_h = context_menu_total_height(&items).max(rect.h);
         let anchor = (rect.x.round() as i32, rect.y.round() as i32);
+        let theme_key = {
+            let t = self.app.theme();
+            (
+                matches!(t.mode, rage_theme::ThemeMode::Dark),
+                t.geometry.continuous_corners,
+            )
+        };
         let unchanged = self.active_popup.as_ref().is_some_and(|p| {
             p.id == id && p.anchor == anchor && p.items == items && (p.menu_w - menu_w).abs() < 0.5
         });
         if unchanged {
-            self.draw_active_popup();
+            let needs_theme_redraw = self
+                .active_popup
+                .as_ref()
+                .is_some_and(|p| p.base_theme_key != Some(theme_key));
+            if needs_theme_redraw {
+                self.draw_active_popup();
+            }
             return;
         }
         self.active_popup = None;
@@ -986,7 +1047,8 @@ impl<A: RageApp + 'static> AppHost<A> {
         let surf_w = menu_w.ceil() as i32 + POPUP_SHADOW_PAD * 2;
         let surf_h = menu_h.ceil() as i32 + POPUP_SHADOW_PAD * 2;
         positioner.set_size(surf_w, surf_h);
-        positioner.set_anchor_rect(anchor.0 - POPUP_SHADOW_PAD, anchor.1 - POPUP_SHADOW_PAD, 1, 1);
+        positioner.set_anchor_rect(anchor.0, anchor.1, 1, 1);
+        positioner.set_offset(-POPUP_SHADOW_PAD, -POPUP_SHADOW_PAD);
         positioner.set_anchor(Anchor::TopLeft);
         positioner.set_gravity(Gravity::BottomRight);
         positioner.set_constraint_adjustment(
@@ -1013,14 +1075,15 @@ impl<A: RageApp + 'static> AppHost<A> {
         popup.wl_surface().commit();
         self.active_popup = Some(ActiveContextPopup {
             popup,
-            buffer: None,
+            buffers: [None, None],
             id,
             anchor,
             menu_w,
             menu_h,
             items,
-            pointer_x: -1.0,
-            pointer_y: -1.0,
+            hovered_idx: None,
+            base_pixels: None,
+            base_theme_key: None,
             configured: false,
         });
     }
@@ -1532,6 +1595,7 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
         _: &wl_pointer::WlPointer,
         events: &[PointerEvent],
     ) {
+        let mut popup_dirty = false;
         for event in events {
             let is_popup_surface = self
                 .active_popup
@@ -1542,20 +1606,28 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                 match event.kind {
                     PointerEventKind::Enter { .. } | PointerEventKind::Motion { .. } => {
                         if let Some(p) = &mut self.active_popup {
-                            p.pointer_x = px - POPUP_SHADOW_PAD as f32;
-                            p.pointer_y = py - POPUP_SHADOW_PAD as f32;
+                            let new_hov = hit_test_context_menu(
+                                &p.items,
+                                p.menu_w,
+                                px - POPUP_SHADOW_PAD as f32,
+                                py - POPUP_SHADOW_PAD as f32,
+                            );
+                            if p.hovered_idx != new_hov {
+                                p.hovered_idx = new_hov;
+                                popup_dirty = true;
+                            }
                         }
-                        self.draw_active_popup();
                     }
                     PointerEventKind::Leave { .. } => {
                         if let Some(p) = &mut self.active_popup {
-                            p.pointer_x = -1.0;
-                            p.pointer_y = -1.0;
+                            if p.hovered_idx.take().is_some() {
+                                popup_dirty = true;
+                            }
                         }
-                        self.draw_active_popup();
                     }
                     PointerEventKind::Press { button, serial, .. } => {
                         self.last_press_serial = Some(serial);
+                        popup_dirty = false;
                         if button == 0x110 {
                             let hit_idx = self.active_popup.as_ref().and_then(|p| {
                                 hit_test_context_menu(
@@ -1802,6 +1874,9 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                     }
                 }
             }
+        }
+        if popup_dirty {
+            self.draw_active_popup();
         }
     }
 }

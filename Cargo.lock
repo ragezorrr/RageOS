@@ -1848,6 +1848,8 @@ name = "rage-daemons"
 version = "0.1.0"
 dependencies = [
  "async-io",
+ "crc32fast",
+ "flate2",
  "futures-lite",
  "rage-proto",
  "rage-sys",

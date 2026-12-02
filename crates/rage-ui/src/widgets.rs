@@ -2812,6 +2812,21 @@ fn draw_context_menu_items(
     pointer_x: f32,
     pointer_y: f32,
 ) {
+    let hovered_idx = hit_test_context_menu(items, width, pointer_x - origin_x, pointer_y - origin_y);
+    draw_context_menu_items_hovered(canvas, fonts, theme, origin_x, origin_y, width, items, hovered_idx);
+}
+
+/// Renders context menu items using a precomputed hovered item index.
+pub(crate) fn draw_context_menu_items_hovered(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    theme: &RageTheme,
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    items: &[(String, bool)],
+    hovered_idx: Option<usize>,
+) {
     let palette = theme.palette();
     let geom = theme.geometry;
     let is_dark = matches!(theme.mode, ThemeMode::Dark);
@@ -2826,7 +2841,7 @@ fn draw_context_menu_items(
         Color::from_rgba8(0, 0, 0, 22)
     };
     let mut y = origin_y + MENU_PAD_Y;
-    for (label, destructive) in items {
+    for (idx, (label, destructive)) in items.iter().enumerate() {
         if is_context_menu_separator(label) {
             canvas.fill_rounded_rect(
                 origin_x + 12.0,
@@ -2847,7 +2862,7 @@ fn draw_context_menu_items(
             (width - MENU_PAD_X * 2.0).max(8.0),
             MENU_ROW_H,
         );
-        if !disabled && r.contains(pointer_x, pointer_y) {
+        if !disabled && hovered_idx == Some(idx) {
             if geom.continuous_corners {
                 canvas.fill_continuous_rect(r.x, r.y, r.w, r.h, MENU_HOVER_RADIUS, hover_wash);
             } else {
@@ -2867,17 +2882,14 @@ fn draw_context_menu_items(
     }
 }
 
-/// Renders a standalone floating context menu card with soft drop shadow for `xdg_popup` surfaces.
-pub(crate) fn draw_context_menu_popup(
+/// Renders the static drop shadow, card background, and rim border for an `xdg_popup` context menu.
+pub(crate) fn draw_context_menu_shell(
     canvas: &mut Canvas<'_>,
-    fonts: &mut FontCache,
     theme: &RageTheme,
     origin_x: f32,
     origin_y: f32,
     width: f32,
     items: &[(String, bool)],
-    pointer_x: f32,
-    pointer_y: f32,
 ) {
     let pop_h = context_menu_total_h(items);
     let pop_r = MENU_OUTER_RADIUS;
@@ -2930,6 +2942,22 @@ pub(crate) fn draw_context_menu_popup(
             rim,
         );
     }
+}
+
+/// Renders a standalone floating context menu card with soft drop shadow for `xdg_popup` surfaces.
+#[allow(dead_code)]
+pub(crate) fn draw_context_menu_popup(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    theme: &RageTheme,
+    origin_x: f32,
+    origin_y: f32,
+    width: f32,
+    items: &[(String, bool)],
+    pointer_x: f32,
+    pointer_y: f32,
+) {
+    draw_context_menu_shell(canvas, theme, origin_x, origin_y, width, items);
     draw_context_menu_items(canvas, fonts, theme, origin_x, origin_y, width, items, pointer_x, pointer_y);
 }
 
@@ -4233,5 +4261,40 @@ mod tests {
         assert_eq!(split_sidebar_hit_index(rect, &items, 40.0, 124.0), None);
         // Item 3 ("USB") starts at y=139..173 -> index 3
         assert_eq!(split_sidebar_hit_index(rect, &items, 40.0, 150.0), Some(3));
+    }
+
+    #[test]
+    fn context_menu_shell_and_hovered_items_render_distinct_hover_states() {
+        let items = vec![
+            ("Open".into(), false),
+            ("---".into(), false),
+            ("Delete".into(), true),
+        ];
+        let theme = RageTheme::default();
+        let mut fonts = FontCache::new();
+        let w = 220;
+        let h = 120;
+        let mut render_state = |hovered_idx: Option<usize>| {
+            let mut buf = vec![0u8; w * h * 4];
+            let mut canvas = Canvas::new(w as i32, h as i32, &mut buf);
+            draw_context_menu_shell(&mut canvas, &theme, 16.0, 16.0, 180.0, &items);
+            draw_context_menu_items_hovered(
+                &mut canvas,
+                &mut fonts,
+                &theme,
+                16.0,
+                16.0,
+                180.0,
+                &items,
+                hovered_idx,
+            );
+            buf
+        };
+        let none_buf = render_state(None);
+        let hov0_buf = render_state(Some(0));
+        let hov2_buf = render_state(Some(2));
+        assert!(none_buf.iter().any(|&b| b != 0), "expected non-empty menu pixels");
+        assert_ne!(none_buf, hov0_buf, "hovering item 0 must highlight its row");
+        assert_ne!(hov0_buf, hov2_buf, "moving hover to item 2 must update row highlight");
     }
 }

@@ -6,7 +6,7 @@ use std::{
 
 use rage_proto::{
     dbus::{POLKIT_INTERFACE, POLKIT_PATH, SHELL_PATH, SHELL_SERVICE, THEME_PATH, THEME_SERVICE},
-    ThemeSnapshot,
+    NotificationRecord, ThemeSnapshot,
 };
 use rage_theme::{
     AccentPreset, DesktopPrefs, DockStyle, RageTheme, ThemeMode, WindowButtonsSide,
@@ -127,6 +127,7 @@ pub struct RageState {
     pub xwayland_loop_handle: Option<calloop::LoopHandle<'static, Self>>,
     theme_rx: mpsc::Receiver<ThemeSnapshot>,
     notif_rx: mpsc::Receiver<NotificationEvent>,
+    notif_cmd_tx: mpsc::Sender<crate::shell::NotifShellCommand>,
     tray_rx: mpsc::Receiver<Vec<TrayItem>>,
     tray_menu_tx: mpsc::Sender<(String, f32, Vec<PopupMenuItem>)>,
     tray_menu_rx: mpsc::Receiver<(String, f32, Vec<PopupMenuItem>)>,
@@ -189,13 +190,7 @@ enum ShellDbusCommand {
 
 #[derive(Debug, Clone)]
 pub enum NotificationEvent {
-    Pushed {
-        id: u32,
-        app_name: String,
-        summary: String,
-        body: String,
-        actions: Vec<String>,
-    },
+    Pushed(NotificationRecord),
     Closed(u32),
 }
 
@@ -240,7 +235,7 @@ impl RageState {
         let xwayland_shell_state =
             smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&display_handle);
         let theme_rx = spawn_theme_sync();
-        let notif_rx = spawn_notification_sync();
+        let (notif_rx, notif_cmd_tx) = spawn_notification_bridge();
         let tray_rx = spawn_tray_sync();
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let screenshot_status = Arc::new(Mutex::new(ScreenshotStatus {
@@ -316,6 +311,7 @@ impl RageState {
             xwayland_loop_handle: None,
             theme_rx,
             notif_rx,
+            notif_cmd_tx,
             tray_rx,
             tray_menu_tx,
             tray_menu_rx,
@@ -390,6 +386,9 @@ impl RageState {
                 dnd_enabled: snap.dnd_enabled,
                 notif_banners: snap.notif_banners,
                 notif_lockscreen: snap.notif_lockscreen,
+                notif_lockscreen_mode: snap.notif_lockscreen_mode.min(2),
+                notif_duration_secs: snap.notif_duration_secs.clamp(2, 30),
+                notif_sound: snap.notif_sound,
                 night_color: snap.night_color,
                 reduce_transparency: snap.reduce_transparency,
                 natural_scroll: snap.natural_scroll,
@@ -414,52 +413,16 @@ impl RageState {
         }
         while let Ok(ev) = self.notif_rx.try_recv() {
             match ev {
-                NotificationEvent::Pushed {
-                    id,
-                    app_name,
-                    summary,
-                    body,
-                    actions,
-                } => {
-                    self.shell
-                        .push_notification(id, app_name, summary, body, actions);
+                NotificationEvent::Pushed(rec) => {
+                    self.shell.push_notification_record(rec);
                 }
                 NotificationEvent::Closed(id) => {
                     self.shell.dismiss_notification(id);
                 }
             }
         }
-        let notif_actions = self.shell.take_notif_actions();
-        if !notif_actions.is_empty() {
-            std::thread::spawn(move || {
-                let _ = futures_lite::future::block_on(async {
-                    let conn = zbus::Connection::session().await?;
-                    for (id, action_key) in notif_actions {
-                        if let Some(key) = action_key {
-                            let _ = conn
-                                .call_method(
-                                    Some(THEME_SERVICE),
-                                    "/org/freedesktop/Notifications",
-                                    Some("org.freedesktop.Notifications"),
-                                    "InvokeAction",
-                                    &(id, key),
-                                )
-                                .await;
-                        } else {
-                            let _ = conn
-                                .call_method(
-                                    Some(THEME_SERVICE),
-                                    "/org/freedesktop/Notifications",
-                                    Some("org.freedesktop.Notifications"),
-                                    "CloseNotification",
-                                    &(id,),
-                                )
-                                .await;
-                        }
-                    }
-                    Ok::<(), zbus::Error>(())
-                });
-            });
+        for cmd in self.shell.take_notif_actions() {
+            let _ = self.notif_cmd_tx.send(cmd);
         }
         while let Ok(items) = self.tray_rx.try_recv() {
             self.shell.set_tray_items(items);
@@ -1167,71 +1130,121 @@ fn spawn_theme_sync() -> mpsc::Receiver<ThemeSnapshot> {
     rx
 }
 
-fn spawn_notification_sync() -> mpsc::Receiver<NotificationEvent> {
+fn spawn_notification_bridge() -> (
+    mpsc::Receiver<NotificationEvent>,
+    mpsc::Sender<crate::shell::NotifShellCommand>,
+) {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let _ = futures_lite::future::block_on(async move {
-            let conn = zbus::Connection::session().await?;
-            let proxy = zbus::Proxy::new(
-                &conn,
-                THEME_SERVICE,
-                "/org/freedesktop/Notifications",
-                "org.freedesktop.Notifications",
-            )
-            .await?;
-            if let Ok(initial) = proxy
-                .call::<_, _, Vec<(u32, String, String, String, Vec<String>)>>("GetNotifications", &())
-                .await
-            {
-                for (id, app_name, summary, body, actions) in initial {
-                    let _ = tx.send(NotificationEvent::Pushed {
-                        id,
-                        app_name,
-                        summary,
-                        body,
-                        actions,
-                    });
+        use futures_lite::StreamExt;
+        let backoffs_ms = [500u64, 1000, 2000, 5000];
+        let mut backoff_idx = 0usize;
+        loop {
+            let receiver_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+            let alive_flag = receiver_alive.clone();
+            let tx_round = tx.clone();
+            let _ = futures_lite::future::block_on(async move {
+                let conn = zbus::Connection::session().await?;
+                let proxy = zbus::Proxy::new(
+                    &conn,
+                    THEME_SERVICE,
+                    "/org/freedesktop/Notifications",
+                    "org.freedesktop.Notifications",
+                )
+                .await?;
+                if let Ok(initial) = proxy
+                    .call::<_, _, Vec<NotificationRecord>>("GetNotifications", &())
+                    .await
+                {
+                    for rec in initial {
+                        if tx_round.send(NotificationEvent::Pushed(rec)).is_err() {
+                            alive_flag.store(false, std::sync::atomic::Ordering::Relaxed);
+                            return Ok::<(), zbus::Error>(());
+                        }
+                    }
+                }
+                let mut pushed = proxy.receive_signal("NotificationPushed").await?;
+                let mut closed = proxy.receive_signal("NotificationClosed").await?;
+                let tx_pushed = tx_round.clone();
+                let tx_closed = tx_round;
+                let alive_p = alive_flag.clone();
+                let alive_c = alive_flag;
+                let push_fut = async move {
+                    while let Some(msg) = pushed.next().await {
+                        if let Ok((rec,)) = msg.body().deserialize::<(NotificationRecord,)>() {
+                            if tx_pushed.send(NotificationEvent::Pushed(rec)).is_err() {
+                                alive_p.store(false, std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                };
+                let close_fut = async move {
+                    while let Some(msg) = closed.next().await {
+                        if let Ok((id, _reason)) = msg.body().deserialize::<(u32, u32)>() {
+                            if tx_closed.send(NotificationEvent::Closed(id)).is_err() {
+                                alive_c.store(false, std::sync::atomic::Ordering::Relaxed);
+                                break;
+                            }
+                        }
+                    }
+                };
+                futures_lite::future::zip(push_fut, close_fut).await;
+                Ok::<(), zbus::Error>(())
+            });
+            if !receiver_alive.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            let wait = backoffs_ms[backoff_idx.min(backoffs_ms.len() - 1)];
+            backoff_idx = (backoff_idx + 1).min(backoffs_ms.len() - 1);
+            std::thread::sleep(Duration::from_millis(wait));
+        }
+    });
+
+    let (cmd_tx, cmd_rx) = mpsc::channel::<crate::shell::NotifShellCommand>();
+    std::thread::spawn(move || {
+        futures_lite::future::block_on(async move {
+            let mut cached_conn: Option<zbus::Connection> = None;
+            while let Ok(cmd) = cmd_rx.recv() {
+                let mut attempts = 0u8;
+                while attempts < 2 {
+                    attempts += 1;
+                    if cached_conn.is_none() {
+                        cached_conn = zbus::Connection::session().await.ok();
+                    }
+                    let Some(conn) = cached_conn.as_ref() else {
+                        break;
+                    };
+                    let res = match &cmd {
+                        crate::shell::NotifShellCommand::InvokeAction { id, action_key } => conn
+                            .call_method(
+                                Some(THEME_SERVICE),
+                                "/org/freedesktop/Notifications",
+                                Some("org.freedesktop.Notifications"),
+                                "InvokeAction",
+                                &(id, action_key.as_str()),
+                            )
+                            .await,
+                        crate::shell::NotifShellCommand::Dismiss { id, reason } => conn
+                            .call_method(
+                                Some(THEME_SERVICE),
+                                "/org/freedesktop/Notifications",
+                                Some("org.freedesktop.Notifications"),
+                                "DismissNotification",
+                                &(id, reason),
+                            )
+                            .await,
+                    };
+                    if res.is_ok() {
+                        break;
+                    }
+                    cached_conn = None;
                 }
             }
-            let mut pushed = proxy.receive_signal("NotificationPushed").await?;
-            let mut closed = proxy.receive_signal("NotificationClosed").await?;
-            let tx_pushed = tx.clone();
-            let tx_closed = tx;
-            use futures_lite::StreamExt;
-            let push_fut = async move {
-                while let Some(msg) = pushed.next().await {
-                    if let Ok((id, app_name, summary, body, actions)) =
-                        msg.body().deserialize::<(u32, String, String, String, Vec<String>)>()
-                    {
-                        if tx_pushed
-                            .send(NotificationEvent::Pushed {
-                                id,
-                                app_name,
-                                summary,
-                                body,
-                                actions,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                }
-            };
-            let close_fut = async move {
-                while let Some(msg) = closed.next().await {
-                    if let Ok((id, _reason)) = msg.body().deserialize::<(u32, u32)>() {
-                        if tx_closed.send(NotificationEvent::Closed(id)).is_err() {
-                            break;
-                        }
-                    }
-                }
-            };
-            futures_lite::future::zip(push_fut, close_fut).await;
-            Ok::<(), zbus::Error>(())
         });
     });
-    rx
+
+    (rx, cmd_tx)
 }
 
 pub fn decode_sni_icon_pixmap(

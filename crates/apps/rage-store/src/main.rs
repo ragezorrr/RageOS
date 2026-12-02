@@ -262,7 +262,30 @@ impl RageStoreApp {
             }
         }
         if let Some(ok) = finished_ok {
+            let task_title = self
+                .active_task
+                .as_ref()
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "Package Task".into());
+            let task_summary = self
+                .active_task
+                .as_ref()
+                .map(|t| t.summary.clone())
+                .unwrap_or_default();
             self.task_rx = None;
+            if !cfg!(test) {
+                rage_sys::dbus_clients::send_desktop_notification(
+                    rage_sys::dbus_clients::DesktopNotification {
+                        app_name: "Software Store".into(),
+                        app_icon: "rage-store".into(),
+                        desktop_entry: "org.rageos.Store".into(),
+                        summary: task_title,
+                        body: task_summary,
+                        urgency: if ok { 1 } else { 2 },
+                        ..Default::default()
+                    },
+                );
+            }
             if ok {
                 rage_sys::dbus_clients::notify_shell_refresh_apps();
                 self.refresh_installed_async();

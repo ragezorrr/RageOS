@@ -25,7 +25,7 @@ use smithay::{
         protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
         Client, Resource,
     },
-    utils::{Logical, Point, Rectangle, Serial},
+    utils::{Logical, Point, Rectangle, Serial, Size},
     wayland::{
         buffer::BufferHandler,
         compositor::{
@@ -139,12 +139,93 @@ impl CompositorHandler for RageState {
                 }
             }
         } else if !panels_hidden {
-            if self.popups.find_popup(surface).is_some() {
-                self.shell.mark_backdrop_content_dirty();
+            if let Some(popup) = self.popups.find_popup(surface) {
+                let overlaps_panels = find_popup_root_surface(&popup)
+                    .ok()
+                    .and_then(|root| {
+                        let win_loc = self
+                            .space
+                            .elements()
+                            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &root))
+                            .and_then(|w| self.space.element_location(w))?;
+                        let (_, rel_loc) =
+                            smithay::desktop::PopupManager::popups_for_surface(&root)
+                                .find(|(p, _)| p.wl_surface() == surface)?;
+                        let rect = Rectangle::new(win_loc + rel_loc, popup.geometry().size);
+                        Some(self.shell.rect_overlaps_frosted_panels(rect, false))
+                    })
+                    .unwrap_or(true);
+                if overlaps_panels {
+                    self.shell.mark_backdrop_content_dirty();
+                } else {
+                    self.shell.mark_backdrop_stale();
+                }
             } else {
                 self.shell.mark_backdrop_stale();
             }
         }
+    }
+}
+
+fn compute_popup_constraint_rect(
+    win_loc: Point<i32, Logical>,
+    output_size: Size<i32, Logical>,
+    topbar_h: i32,
+    dock_y: i32,
+    panels_hidden: bool,
+    dock_hidden: bool,
+) -> Rectangle<i32, Logical> {
+    let top_limit = if panels_hidden { 0 } else { topbar_h.max(0) };
+    let out_w = output_size.w.max(320);
+    let out_h = output_size.h.max(top_limit + 124);
+    let bottom_limit = if panels_hidden || dock_hidden {
+        out_h - 4
+    } else {
+        (dock_y - 4).clamp(top_limit + 120, out_h - 4)
+    };
+    Rectangle::new(
+        (-win_loc.x, top_limit - win_loc.y).into(),
+        (out_w, (bottom_limit - top_limit).max(120)).into(),
+    )
+}
+
+fn constrain_popup_geometry(
+    positioner: &PositionerState,
+    target: Rectangle<i32, Logical>,
+) -> Rectangle<i32, Logical> {
+    let mut geo = positioner.get_unconstrained_geometry(target);
+    if geo.size.w <= target.size.w {
+        let min_x = target.loc.x;
+        let max_x = target.loc.x + target.size.w - geo.size.w;
+        geo.loc.x = geo.loc.x.clamp(min_x, max_x.max(min_x));
+    }
+    if geo.size.h <= target.size.h {
+        let min_y = target.loc.y;
+        let max_y = target.loc.y + target.size.h - geo.size.h;
+        geo.loc.y = geo.loc.y.clamp(min_y, max_y.max(min_y));
+    }
+    geo
+}
+
+impl RageState {
+    fn popup_constraint_rect(&self, popup_kind: &PopupKind) -> Rectangle<i32, Logical> {
+        let win_loc = find_popup_root_surface(popup_kind)
+            .ok()
+            .and_then(|root| {
+                self.space
+                    .elements()
+                    .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &root))
+                    .and_then(|w| self.space.element_location(w))
+            })
+            .unwrap_or_default();
+        compute_popup_constraint_rect(
+            win_loc,
+            self.shell.output_size,
+            self.shell.layout.topbar.size.h,
+            self.shell.layout.dock.loc.y,
+            self.has_fullscreen_window(),
+            self.shell.dock_is_hidden(),
+        )
     }
 }
 
@@ -248,24 +329,9 @@ impl XdgShellHandler for RageState {
 
     fn new_popup(&mut self, surface: PopupSurface, positioner: PositionerState) {
         let popup_kind = PopupKind::Xdg(surface.clone());
-        let win_loc = find_popup_root_surface(&popup_kind)
-            .ok()
-            .and_then(|root| {
-                self.space
-                    .elements()
-                    .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &root))
-                    .and_then(|w| self.space.element_location(w))
-            })
-            .unwrap_or_default();
-        let top_h = self.shell.layout.topbar.size.h;
-        let out_w = self.shell.output_size.w.max(320);
-        let out_h = self.shell.output_size.h.max(top_h + 124);
-        let target = Rectangle::new(
-            (-win_loc.x, top_h - win_loc.y).into(),
-            (out_w, (out_h - top_h - 4).max(120)).into(),
-        );
+        let target = self.popup_constraint_rect(&popup_kind);
         surface.with_pending_state(|state| {
-            state.geometry = positioner.get_unconstrained_geometry(target);
+            state.geometry = constrain_popup_geometry(&positioner, target);
             state.positioner = positioner;
         });
         if let Err(err) = self.popups.track_popup(popup_kind) {
@@ -328,8 +394,10 @@ impl XdgShellHandler for RageState {
         positioner: PositionerState,
         token: u32,
     ) {
+        let popup_kind = PopupKind::Xdg(surface.clone());
+        let target = self.popup_constraint_rect(&popup_kind);
         surface.with_pending_state(|state| {
-            state.geometry = positioner.get_geometry();
+            state.geometry = constrain_popup_geometry(&positioner, target);
             state.positioner = positioner;
         });
         surface.send_repositioned(token);
@@ -2931,5 +2999,58 @@ mod tests {
             .expect("surface_under must hit CSD margin at render_loc");
         assert_eq!(hit_surf, win.wl_surface().unwrap().as_ref().clone());
         assert_eq!(origin, Point::from((76, 82)));
+    }
+
+    #[test]
+    fn popup_constraint_keeps_popups_above_visible_dock_and_relaxes_when_hidden() {
+        use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_positioner::{
+            Anchor, ConstraintAdjustment, Gravity,
+        };
+
+        let win_loc = Point::from((120, 80));
+        let out_sz = Size::from((1280, 800));
+        let dock_y = 724;
+        let topbar_h = 28;
+
+        let visible_target =
+            compute_popup_constraint_rect(win_loc, out_sz, topbar_h, dock_y, false, false);
+        assert_eq!(visible_target.loc.y + win_loc.y, topbar_h);
+        assert_eq!(
+            visible_target.loc.y + visible_target.size.h + win_loc.y,
+            dock_y - 4
+        );
+
+        let hidden_target =
+            compute_popup_constraint_rect(win_loc, out_sz, topbar_h, dock_y, false, true);
+        assert_eq!(
+            hidden_target.loc.y + hidden_target.size.h + win_loc.y,
+            out_sz.h - 4
+        );
+
+        let mut pos = PositionerState::default();
+        pos.rect_size = Size::from((220, 260));
+        pos.anchor_rect = Rectangle::new((180, 560).into(), (1, 1).into());
+        pos.anchor_edges = Anchor::TopLeft;
+        pos.gravity = Gravity::BottomRight;
+        pos.constraint_adjustment =
+            ConstraintAdjustment::FlipY | ConstraintAdjustment::SlideY;
+
+        let geo_flipped = constrain_popup_geometry(&pos, visible_target);
+        let screen_top = geo_flipped.loc.y + win_loc.y;
+        let screen_bottom = screen_top + geo_flipped.size.h;
+        assert!(screen_top >= topbar_h, "popup top {screen_top} overlapped topbar");
+        assert!(
+            screen_bottom <= dock_y - 4,
+            "popup bottom {screen_bottom} dropped under dock at {dock_y}"
+        );
+
+        // Even without SlideY/FlipY flags, safety clamp prevents slipping under Dock.
+        pos.constraint_adjustment = ConstraintAdjustment::empty();
+        let geo_clamped = constrain_popup_geometry(&pos, visible_target);
+        let clamped_bottom = geo_clamped.loc.y + geo_clamped.size.h + win_loc.y;
+        assert!(
+            clamped_bottom <= dock_y - 4,
+            "unconstrained popup bottom {clamped_bottom} still dropped under dock at {dock_y}"
+        );
     }
 }
