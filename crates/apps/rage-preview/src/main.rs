@@ -4,9 +4,9 @@ use std::{fs, path::PathBuf};
 
 use rage_theme::RageTheme;
 use rage_ui::{
-    apply_theme_snapshot, load_image_file, resolve_asset_path, run_app, ActionValue, Canvas,
-    FontCache, Keysym, PremulImage, RageApp, Rect, ThemeSnapshot, UiContext, UiInteraction, Widget,
-    WidgetAction,
+    apply_theme_snapshot, clipboard_set, ctx_menu_disabled, load_image_file, resolve_asset_path,
+    run_app, ActionValue, Canvas, FontCache, Keysym, PremulImage, RageApp, Rect, ThemeSnapshot,
+    UiContext, UiInteraction, Widget, WidgetAction,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -94,6 +94,7 @@ struct PreviewApp {
     zoom_pct: u32,
     fit_mode: bool,
     rotation_steps: u8,
+    ctx_menu: Option<(f32, f32)>,
 }
 
 impl PreviewApp {
@@ -132,6 +133,7 @@ impl PreviewApp {
             zoom_pct: 100,
             fit_mode: true,
             rotation_steps: 0,
+            ctx_menu: None,
         };
         app.load_current();
         app
@@ -159,6 +161,22 @@ impl PreviewApp {
         let len = self.gallery.len() as isize;
         self.gallery_idx = ((self.gallery_idx as isize + delta).rem_euclid(len)) as usize;
         self.load_current();
+    }
+
+    fn adjust_zoom(&mut self, inc: bool) {
+        self.fit_mode = false;
+        self.zoom_pct = if inc {
+            (self.zoom_pct + 25).min(400)
+        } else {
+            self.zoom_pct.saturating_sub(25).max(25)
+        };
+    }
+
+    fn rotate_cw(&mut self) {
+        if let Some(img) = &self.bitmap {
+            self.bitmap = Some(rotate_cw_90(img));
+            self.rotation_steps = (self.rotation_steps + 1) % 4;
+        }
     }
 }
 
@@ -196,7 +214,7 @@ impl RageApp for PreviewApp {
         };
 
         let accent = self.theme.palette().accent;
-        vec![
+        let mut widgets = vec![
             Widget::NavigationButtons {
                 rect: Rect::new(14.0, top, 56.0, 28.0),
                 id: "gal_nav".into(),
@@ -240,7 +258,47 @@ impl RageApp for PreviewApp {
                 size: 12.0,
                 secondary: true,
             },
-        ]
+        ];
+        if let Some((mx, my)) = self.ctx_menu {
+            let has_nav = self.gallery.len() > 1;
+            let has_path = self.current_path().is_some();
+            widgets.push(Widget::ContextMenu {
+                rect: Rect::new(mx, my, 208.0, 0.0),
+                id: "preview_ctx".into(),
+                items: vec![
+                    ("Zoom In".into(), false),
+                    ("Zoom Out".into(), false),
+                    (
+                        if self.fit_mode {
+                            "Actual Size (100%)"
+                        } else {
+                            "Fit to Window"
+                        }
+                        .into(),
+                        false,
+                    ),
+                    ("Rotate 90° Clockwise".into(), false),
+                    ("---".into(), false),
+                    if has_nav {
+                        ("Previous Image".into(), false)
+                    } else {
+                        ctx_menu_disabled("Previous Image")
+                    },
+                    if has_nav {
+                        ("Next Image".into(), false)
+                    } else {
+                        ctx_menu_disabled("Next Image")
+                    },
+                    ("---".into(), false),
+                    if has_path {
+                        ("Copy File Path".into(), false)
+                    } else {
+                        ctx_menu_disabled("Copy File Path")
+                    },
+                ],
+            });
+        }
+        widgets
     }
 
     fn paint_overlay(
@@ -304,6 +362,14 @@ impl RageApp for PreviewApp {
         }
     }
 
+    fn on_viewport_press(&mut self, px: f32, py: f32, button: u32, _width: f32, _height: f32) -> bool {
+        if button == 0x111 {
+            self.ctx_menu = Some((px, py));
+            return true;
+        }
+        self.ctx_menu.take().is_some()
+    }
+
     fn on_shortcut_key(&mut self, sym: Keysym, _ctrl: bool) -> bool {
         match sym {
             Keysym::Left => {
@@ -315,10 +381,7 @@ impl RageApp for PreviewApp {
                 true
             }
             Keysym::r | Keysym::R => {
-                if let Some(img) = &self.bitmap {
-                    self.bitmap = Some(rotate_cw_90(img));
-                    self.rotation_steps = (self.rotation_steps + 1) % 4;
-                }
+                self.rotate_cw();
                 true
             }
             _ => false,
@@ -335,27 +398,34 @@ impl RageApp for PreviewApp {
                     self.zoom_pct = 100;
                 }
             }
-            ("zoom_in", ActionValue::Trigger) => {
-                self.fit_mode = false;
-                self.zoom_pct = (self.zoom_pct + 25).min(400);
-            }
-            ("zoom_out", ActionValue::Trigger) => {
-                self.fit_mode = false;
-                self.zoom_pct = self.zoom_pct.saturating_sub(25).max(25);
-            }
-            ("zoom_step", ActionValue::Bool(inc)) => {
-                self.fit_mode = false;
-                if inc {
-                    self.zoom_pct = (self.zoom_pct + 25).min(400);
-                } else {
-                    self.zoom_pct = self.zoom_pct.saturating_sub(25).max(25);
+            ("zoom_in", ActionValue::Trigger) => self.adjust_zoom(true),
+            ("zoom_out", ActionValue::Trigger) => self.adjust_zoom(false),
+            ("zoom_step", ActionValue::Bool(inc)) => self.adjust_zoom(inc),
+            ("rotate", ActionValue::Trigger) => self.rotate_cw(),
+            ("preview_ctx", ActionValue::Index(idx)) => {
+                self.ctx_menu = None;
+                match idx {
+                    0 => self.adjust_zoom(true),
+                    1 => self.adjust_zoom(false),
+                    2 => {
+                        self.fit_mode = !self.fit_mode;
+                        if self.fit_mode {
+                            self.zoom_pct = 100;
+                        }
+                    }
+                    3 => self.rotate_cw(),
+                    5 => self.step_gallery(-1),
+                    6 => self.step_gallery(1),
+                    8 => {
+                        if let Some(p) = self.current_path() {
+                            clipboard_set(&p.display().to_string());
+                        }
+                    }
+                    _ => {}
                 }
             }
-            ("rotate", ActionValue::Trigger) => {
-                if let Some(img) = &self.bitmap {
-                    self.bitmap = Some(rotate_cw_90(img));
-                    self.rotation_steps = (self.rotation_steps + 1) % 4;
-                }
+            ("preview_ctx", ActionValue::Bool(false)) => {
+                self.ctx_menu = None;
             }
             _ => {}
         }

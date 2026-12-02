@@ -53,7 +53,8 @@ use wayland_client::{
 use crate::{
     canvas::{Canvas, FontCache},
     widgets::{
-        collect_focusable_ids, context_menu_total_height, draw_context_menu_popup,
+        collect_focusable_ids, context_menu_total_height, ctx_menu_disabled,
+        draw_context_menu_popup, find_text_input_at, find_text_input_text_by_id,
         handle_pointer_motion, handle_pointer_press, handle_pointer_release,
         hit_test_context_menu, ActionValue, Rect, UiInteraction, Widget, WidgetAction, WindowOp,
     },
@@ -402,7 +403,14 @@ fn normalize_ctrl_keysym(sym: Keysym) -> Keysym {
     }
 }
 
-const POPUP_SHADOW_PAD: i32 = 14;
+const POPUP_SHADOW_PAD: i32 = 20;
+const TEXT_INPUT_CTX_ID: &str = "__rage_text_input_ctx__";
+
+struct TextInputPopupState {
+    input_id: String,
+    anchor: (f32, f32),
+    items: Vec<(String, bool)>,
+}
 
 struct ActiveContextPopup {
     popup: Popup,
@@ -430,6 +438,7 @@ struct AppHost<A: RageApp> {
     buffer: Option<Buffer>,
     window: Window,
     active_popup: Option<ActiveContextPopup>,
+    text_input_popup: Option<TextInputPopupState>,
     width: u32,
     height: u32,
     maximized: bool,
@@ -505,6 +514,7 @@ pub fn run_app<A: RageApp + 'static>(
         buffer: None,
         window,
         active_popup: None,
+        text_input_popup: None,
         width: initial_width,
         height: initial_height,
         maximized: false,
@@ -697,13 +707,80 @@ impl<A: RageApp + 'static> AppHost<A> {
         surface.commit();
     }
 
-    fn sync_context_popup(&mut self, qh: &QueueHandle<Self>) {
-        let menu = self.cached_widgets.iter().find_map(|w| match w {
-            Widget::ContextMenu { rect, id, items } if !items.is_empty() => {
-                Some((*rect, id.clone(), items.clone()))
+    fn dismiss_active_popup(&mut self) -> bool {
+        self.text_input_popup = None;
+        if let Some(p) = self.active_popup.take() {
+            if p.id != TEXT_INPUT_CTX_ID {
+                self.app.on_action(WidgetAction {
+                    id: p.id,
+                    value: ActionValue::Bool(false),
+                });
             }
-            _ => None,
-        });
+            self.dirty = true;
+            return true;
+        }
+        false
+    }
+
+    fn clear_focused_text_input(&mut self, input_id: &str, count: usize) {
+        for _ in 0..count {
+            self.app.on_text_input(input_id, KeyInput::Backspace);
+        }
+    }
+
+    fn handle_text_input_ctx_action(&mut self, input_id: &str, hit_idx: Option<usize>) {
+        let cur = find_text_input_text_by_id(&self.cached_widgets, input_id).unwrap_or_default();
+        let is_secret = input_id.to_ascii_lowercase().contains("pass");
+        let mut modified = false;
+        match hit_idx {
+            Some(0) if !cur.is_empty() && !is_secret => {
+                clipboard_set(&cur);
+                self.clear_focused_text_input(input_id, cur.chars().count());
+                modified = true;
+            }
+            Some(1) if !cur.is_empty() && !is_secret => {
+                clipboard_set(&cur);
+            }
+            Some(2) => {
+                if let Some(clip) = clipboard_get() {
+                    for ch in clip.chars().filter(|c| !c.is_control()) {
+                        self.app.on_text_input(input_id, KeyInput::Char(ch));
+                        modified = true;
+                    }
+                }
+            }
+            Some(4) if !cur.is_empty() => {
+                self.clear_focused_text_input(input_id, cur.chars().count());
+                modified = true;
+            }
+            _ => {}
+        }
+        if modified {
+            self.ui.reset_caret_blink();
+            self.last_caret_visible = true;
+        }
+        self.dirty = true;
+    }
+
+    fn sync_context_popup(&mut self, qh: &QueueHandle<Self>) {
+        let menu = self
+            .cached_widgets
+            .iter()
+            .find_map(|w| match w {
+                Widget::ContextMenu { rect, id, items } if !items.is_empty() => {
+                    Some((*rect, id.clone(), items.clone()))
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                self.text_input_popup.as_ref().map(|tp| {
+                    (
+                        Rect::new(tp.anchor.0, tp.anchor.1, 188.0, 0.0),
+                        TEXT_INPUT_CTX_ID.to_string(),
+                        tp.items.clone(),
+                    )
+                })
+            });
         let Some((rect, id, items)) = menu else {
             self.active_popup = None;
             return;
@@ -1093,15 +1170,8 @@ impl<A: RageApp + 'static> AppHost<A> {
         } else {
             event.keysym
         };
-        if sym == Keysym::Escape {
-            if let Some(p) = self.active_popup.take() {
-                self.app.on_action(WidgetAction {
-                    id: p.id,
-                    value: ActionValue::Bool(false),
-                });
-                self.dirty = true;
-                return;
-            }
+        if sym == Keysym::Escape && self.dismiss_active_popup() {
+            return;
         }
         if self.app.on_shortcut_key_ex(
             sym,
@@ -1122,15 +1192,33 @@ impl<A: RageApp + 'static> AppHost<A> {
             return;
         }
         if self.ctrl_down {
-            if (sym == Keysym::v || sym == Keysym::V) && self.ui.focused_input_id.is_some() {
-                let input_id = self.ui.focused_input_id.clone().unwrap_or_default();
-                if let Some(clip) = clipboard_get() {
-                    for ch in clip.chars().filter(|c| !c.is_control()) {
-                        self.app.on_text_input(&input_id, KeyInput::Char(ch));
+            if let Some(input_id) = self.ui.focused_input_id.clone() {
+                let is_secret = input_id.to_ascii_lowercase().contains("pass");
+                if (sym == Keysym::c || sym == Keysym::C) && !is_secret {
+                    if let Some(cur) = find_text_input_text_by_id(&self.cached_widgets, &input_id) {
+                        if !cur.is_empty() {
+                            clipboard_set(&cur);
+                        }
                     }
-                    self.ui.reset_caret_blink();
-                    self.last_caret_visible = true;
-                    self.dirty = true;
+                } else if (sym == Keysym::x || sym == Keysym::X) && !is_secret {
+                    if let Some(cur) = find_text_input_text_by_id(&self.cached_widgets, &input_id) {
+                        if !cur.is_empty() {
+                            clipboard_set(&cur);
+                            self.clear_focused_text_input(&input_id, cur.chars().count());
+                            self.ui.reset_caret_blink();
+                            self.last_caret_visible = true;
+                            self.dirty = true;
+                        }
+                    }
+                } else if sym == Keysym::v || sym == Keysym::V {
+                    if let Some(clip) = clipboard_get() {
+                        for ch in clip.chars().filter(|c| !c.is_control()) {
+                            self.app.on_text_input(&input_id, KeyInput::Char(ch));
+                        }
+                        self.ui.reset_caret_blink();
+                        self.last_caret_visible = true;
+                        self.dirty = true;
+                    }
                 }
             }
             return;
@@ -1293,19 +1381,23 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                                 )
                             });
                             let popup_id = self.active_popup.take().map(|p| p.id);
+                            let tp = self.text_input_popup.take();
                             if let Some(id) = popup_id {
-                                let value = hit_idx
-                                    .map(ActionValue::Index)
-                                    .unwrap_or(ActionValue::Bool(false));
-                                self.app.on_action(WidgetAction { id, value });
-                                self.dirty = true;
+                                if id == TEXT_INPUT_CTX_ID {
+                                    if let Some(tp) = tp {
+                                        self.handle_text_input_ctx_action(&tp.input_id, hit_idx);
+                                    }
+                                    self.dirty = true;
+                                } else {
+                                    let value = hit_idx
+                                        .map(ActionValue::Index)
+                                        .unwrap_or(ActionValue::Bool(false));
+                                    self.app.on_action(WidgetAction { id, value });
+                                    self.dirty = true;
+                                }
                             }
-                        } else if let Some(p) = self.active_popup.take() {
-                            self.app.on_action(WidgetAction {
-                                id: p.id,
-                                value: ActionValue::Bool(false),
-                            });
-                            self.dirty = true;
+                        } else {
+                            self.dismiss_active_popup();
                         }
                     }
                     _ => {}
@@ -1349,15 +1441,35 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                 PointerEventKind::Press { serial, button, .. } => {
                     self.last_press_serial = Some(serial);
                     self.ui.keyboard_focus = false;
-                    if let Some(p) = self.active_popup.take() {
-                        self.app.on_action(WidgetAction {
-                            id: p.id,
-                            value: ActionValue::Bool(false),
-                        });
-                        self.dirty = true;
-                    }
+                    self.dismiss_active_popup();
                     const BTN_LEFT: u32 = 0x110;
+                    const BTN_RIGHT: u32 = 0x111;
                     if button != BTN_LEFT {
+                        if button == BTN_RIGHT {
+                            if let Some((input_id, text)) = find_text_input_at(&self.cached_widgets, px, py) {
+                                self.ui.focused_input_id = Some(input_id.clone());
+                                self.ui.focused_widget_id = Some(input_id.clone());
+                                self.ui.reset_caret_blink();
+                                self.last_caret_visible = true;
+                                let is_secret = input_id.to_ascii_lowercase().contains("pass");
+                                let has_text = !text.is_empty();
+                                let has_clip = clipboard_get().is_some_and(|c| !c.is_empty());
+                                let items = vec![
+                                    if has_text && !is_secret { ("Cut".into(), false) } else { ctx_menu_disabled("Cut") },
+                                    if has_text && !is_secret { ("Copy".into(), false) } else { ctx_menu_disabled("Copy") },
+                                    if has_clip { ("Paste".into(), false) } else { ctx_menu_disabled("Paste") },
+                                    ("---".into(), false),
+                                    if has_text { ("Clear".into(), true) } else { ctx_menu_disabled("Clear") },
+                                ];
+                                self.text_input_popup = Some(TextInputPopupState {
+                                    input_id,
+                                    anchor: (px, py),
+                                    items,
+                                });
+                                self.dirty = true;
+                                continue;
+                            }
+                        }
                         let theme = self.app.theme().clone();
                         if py > theme.geometry.titlebar_height
                             && self.app.on_viewport_press(
@@ -1531,13 +1643,7 @@ impl<A: RageApp + 'static> PopupHandler for AppHost<A> {
             .as_ref()
             .is_some_and(|p| p.popup.wl_surface() == popup.wl_surface())
         {
-            if let Some(p) = self.active_popup.take() {
-                self.app.on_action(WidgetAction {
-                    id: p.id,
-                    value: ActionValue::Bool(false),
-                });
-                self.dirty = true;
-            }
+            self.dismiss_active_popup();
         }
     }
 }

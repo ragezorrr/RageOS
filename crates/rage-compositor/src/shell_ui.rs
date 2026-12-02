@@ -1228,11 +1228,15 @@ pub fn render_popup_menu_buffer(
     let palette = theme.palette();
     let is_dark = matches!(theme.mode, ThemeMode::Dark);
     let hover_wash = if is_dark {
-        Color::from_rgba8(235, 235, 245, 34)
+        Color::from_rgba8(255, 255, 255, 31)
     } else {
-        Color::from_rgba8(60, 60, 67, 24)
+        Color::from_rgba8(0, 0, 0, 16)
     };
-    let hover_rim = Color::from_rgb_hex(0xFFFFFF).with_alpha(if is_dark { 0.12 } else { 0.32 });
+    let sep_color = if is_dark {
+        Color::from_rgba8(255, 255, 255, 26)
+    } else {
+        Color::from_rgba8(0, 0, 0, 22)
+    };
 
     let lx = pointer_x - menu.rect.x;
     let ly = pointer_y - menu.rect.y;
@@ -1241,18 +1245,18 @@ pub fn render_popup_menu_buffer(
     for (idx, item) in menu.items.iter().enumerate() {
         let row_h = crate::shell::popup_item_height(item);
         if item.is_separator {
-            canvas.fill_rounded_rect(12.0, y + 4.5, w as f32 - 24.0, 1.0, 0.5, palette.separator);
+            canvas.fill_rounded_rect(12.0, (y + row_h * 0.5).floor(), w as f32 - 24.0, 1.0, 0.5, sep_color);
             y += row_h;
             continue;
         }
-        let row_r = Rect::new(5.0, y, w as f32 - 10.0, row_h);
+        let row_r = Rect::new(6.0, y, w as f32 - 12.0, row_h);
         if let Some(on) = item.toggle_state {
             let hov = !item.disabled && row_r.contains(lx, ly);
             if hov {
-                canvas.fill_rounded_rect(row_r.x, row_r.y, row_r.w, row_r.h, 10.0, hover_wash);
+                canvas.fill_continuous_rect(row_r.x, row_r.y, row_r.w, row_r.h, 14.0, hover_wash);
             }
             let lbl = fonts.elide_text(&item.label, (row_r.w - 64.0).max(40.0), 13.5, true);
-            canvas.draw_text_bold(fonts, &lbl, row_r.x + 11.0, row_r.y + 20.5, 13.5, palette.text_primary);
+            canvas.draw_text_bold(fonts, &lbl, row_r.x + 11.0, row_r.y + row_r.h * 0.5 + 4.5, 13.5, palette.text_primary);
 
             let tw_track = 36.0_f32;
             let th_track = 20.0_f32;
@@ -1281,13 +1285,7 @@ pub fn render_popup_menu_buffer(
         }
         let hov = !item.disabled && row_r.contains(lx, ly);
         if hov {
-            let bg = if item.destructive {
-                palette.destructive.with_alpha(if is_dark { 0.22 } else { 0.14 })
-            } else {
-                hover_wash
-            };
-            canvas.fill_rounded_rect(row_r.x, row_r.y, row_r.w, row_r.h, row_r.h * 0.5, bg);
-            canvas.stroke_rounded_rect(row_r.x, row_r.y, row_r.w, row_r.h, row_r.h * 0.5, 0.75, hover_rim);
+            canvas.fill_continuous_rect(row_r.x, row_r.y, row_r.w, row_r.h, 14.0, hover_wash);
         }
         let fg = if item.disabled {
             palette.text_secondary.with_alpha(0.45)
@@ -1299,8 +1297,8 @@ pub fn render_popup_menu_buffer(
         if let Some(ic) = item.icon {
             draw_glyph_icon(&mut canvas, row_r.x + 16.0, row_r.y + row_r.h * 0.5, 13.5, ic, fg);
         }
-        let lbl = fonts.elide_text(&item.label, max_lbl_w, 13.0, false);
-        canvas.draw_text(fonts, &lbl, row_r.x + text_off, row_r.y + 17.5, 13.0, fg);
+        let lbl = fonts.elide_text(&item.label, max_lbl_w, 13.5, false);
+        canvas.draw_text(fonts, &lbl, row_r.x + text_off, row_r.y + row_r.h * 0.5 + 4.5, 13.5, fg);
         y += row_h;
     }
 

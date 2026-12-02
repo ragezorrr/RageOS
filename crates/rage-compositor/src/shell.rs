@@ -460,11 +460,11 @@ impl PopupMenuItem {
 /// Shared row height for popup layout, hit-testing, and rendering.
 pub(crate) fn popup_item_height(item: &PopupMenuItem) -> f32 {
     if item.is_separator {
-        10.0
-    } else if item.toggle_state.is_some() {
-        32.0
-    } else {
+        14.0
+    } else if item.is_header {
         26.0
+    } else {
+        34.0
     }
 }
 
@@ -507,7 +507,7 @@ impl PopupMenu {
                 y += row_h;
                 continue;
             }
-            let row = Rect::new(5.0, y, self.rect.w - 10.0, row_h);
+            let row = Rect::new(6.0, y, self.rect.w - 12.0, row_h);
             if row.contains(lx, ly) {
                 return if item.is_header || item.disabled { None } else { Some(idx) };
             }
@@ -7035,23 +7035,33 @@ impl ShellState {
                     (menu.rect.x.round() as i32, menu.rect.y.round() as i32).into(),
                     (menu.rect.w.round() as i32, menu.rect.h.round() as i32).into(),
                 );
-                let palette = theme.palette();
+                let is_dark = matches!(theme.mode, ThemeMode::Dark);
                 if let Some(el) = &mut self.popup_elem {
                     el.resize(rect_i, None);
+                    let bg = if is_dark {
+                        rage_theme::Color::from_rgba8(28, 30, 36, 178)
+                    } else {
+                        rage_theme::Color::from_rgba8(255, 255, 255, 224)
+                    };
+                    let rim = if is_dark {
+                        rage_theme::Color::from_rgba8(255, 255, 255, 42)
+                    } else {
+                        rage_theme::Color::from_rgba8(0, 0, 0, 18)
+                    };
                     el.update_uniforms(vec![
-                        Uniform::new("u_bg_color", palette.elevated_bg.to_array()),
-                        Uniform::new("u_border_color", palette.shell_border.to_array()),
-                        Uniform::new("u_radius", 16.0_f32),
-                        Uniform::new("u_border_width", theme.geometry.border_width),
+                        Uniform::new("u_bg_color", bg.to_array()),
+                        Uniform::new("u_border_color", rim.to_array()),
+                        Uniform::new("u_radius", 20.0_f32),
+                        Uniform::new("u_border_width", 1.0_f32),
                     ]);
                 }
                 if let Some(sh) = &mut self.popup_shadow_elem {
-                    sh.resize(expand_rect(rect_i, 16, 4), None);
+                    sh.resize(expand_rect(rect_i, 18, 6), None);
                     sh.update_uniforms(vec![
-                        Uniform::new("u_radius", 16.0_f32),
-                        Uniform::new("u_spread", 16.0_f32),
-                        Uniform::new("u_opacity", 0.30_f32),
-                        Uniform::new("u_contact", 0.70_f32),
+                        Uniform::new("u_radius", 20.0_f32),
+                        Uniform::new("u_spread", 18.0_f32),
+                        Uniform::new("u_opacity", if is_dark { 0.34_f32 } else { 0.14_f32 }),
+                        Uniform::new("u_contact", if is_dark { 0.55_f32 } else { 0.25_f32 }),
                     ]);
                 }
                 render_popup_menu_buffer(menu, &self.ui, theme, &mut self.fonts, self.ui.pointer_x, self.ui.pointer_y)
@@ -7336,7 +7346,7 @@ impl ShellState {
         };
         let cc_tint = if is_dark { [0.12, 0.13, 0.16, 0.38] } else { [0.98, 0.99, 1.0, 0.34] };
         let cc_optics = [16.0_f32, 24.0, 1.58, 1.12];
-        let popup_tint = if is_dark { [0.14, 0.15, 0.18, 0.46] } else { [0.98, 0.99, 1.0, 0.42] };
+        let popup_tint = if is_dark { [0.11, 0.12, 0.15, 0.44] } else { [1.0, 1.0, 1.0, 0.72] };
         let popup_optics = [14.0_f32, 20.0, 1.52, 1.08];
         let osd_tint = if is_dark { [0.11, 0.12, 0.15, 0.42] } else { [0.96, 0.97, 0.99, 0.36] };
         let toast_tint = if is_dark { [0.13, 0.14, 0.17, 0.42] } else { [0.98, 0.99, 1.0, 0.38] };
@@ -7459,7 +7469,7 @@ impl ShellState {
                 menu_rect_i,
                 popup_tint,
                 no_border,
-                16.0,
+                20.0,
                 0.0,
                 popup_optics,
                 panel_lens,
@@ -9255,7 +9265,7 @@ mod tests {
         // Header (row 0) and disabled item (row 2) must not dispatch click targets
         assert_eq!(menu.item_index_at(140.0, 106.0 + 10.0), None);
         assert_eq!(menu.item_index_at(140.0, 106.0 + 26.0 + 10.0), Some(1));
-        assert_eq!(menu.item_index_at(140.0, 106.0 + 52.0 + 10.0), None);
+        assert_eq!(menu.item_index_at(140.0, 106.0 + 26.0 + 34.0 + 10.0), None);
         let _buf = render_popup_menu_buffer(&menu, &shell.ui, &theme, &mut shell.fonts, 140.0, 106.0 + 36.0);
     }
 

@@ -8,8 +8,9 @@ use std::{
 
 use rage_theme::{Color, RageTheme, ThemeMode};
 use rage_ui::{
-    apply_theme_snapshot, draw_glyph_icon, run_app, ActionValue, Canvas, FontCache, IconKind,
-    Keysym, RageApp, Rect, ThemeSnapshot, UiContext, UiInteraction, Widget, WidgetAction,
+    apply_theme_snapshot, clipboard_set, ctx_menu_disabled, draw_glyph_icon, run_app, ActionValue,
+    Canvas, FontCache, IconKind, Keysym, RageApp, Rect, ThemeSnapshot, UiContext, UiInteraction,
+    Widget, WidgetAction,
 };
 
 struct PlayerApp {
@@ -22,6 +23,7 @@ struct PlayerApp {
     play_started: Instant,
     child: Option<Child>,
     status: String,
+    ctx_menu: Option<(f32, f32)>,
 }
 
 impl Drop for PlayerApp {
@@ -51,6 +53,7 @@ impl PlayerApp {
             play_started: Instant::now(),
             child: None,
             status,
+            ctx_menu: None,
         }
     }
 
@@ -130,7 +133,7 @@ impl RageApp for PlayerApp {
         let bar_x = (ctx.width - bar_w) * 0.5;
         let bar_y = ctx.height - 96.0;
 
-        vec![
+        let mut widgets = vec![
             Widget::GlassButton {
                 rect: Rect::new(bar_x + 14.0, bar_y + 14.0, 64.0, 28.0),
                 id: "mute".into(),
@@ -159,7 +162,25 @@ impl RageApp for PlayerApp {
                 id: "seek".into(),
                 value: self.progress,
             },
-        ]
+        ];
+        if let Some((mx, my)) = self.ctx_menu {
+            widgets.push(Widget::ContextMenu {
+                rect: Rect::new(mx, my, 204.0, 0.0),
+                id: "player_ctx".into(),
+                items: vec![
+                    (if self.playing { "Pause" } else { "Play" }.into(), false),
+                    (if self.muted { "Unmute" } else { "Mute" }.into(), false),
+                    ("Restart from Beginning".into(), false),
+                    ("---".into(), false),
+                    if self.media_path.is_some() {
+                        ("Copy File Path".into(), false)
+                    } else {
+                        ctx_menu_disabled("Copy File Path")
+                    },
+                ],
+            });
+        }
+        widgets
     }
 
     fn paint_overlay(
@@ -238,7 +259,12 @@ impl RageApp for PlayerApp {
         );
     }
 
-    fn on_viewport_press(&mut self, px: f32, py: f32, _button: u32, width: f32, height: f32) -> bool {
+    fn on_viewport_press(&mut self, px: f32, py: f32, button: u32, width: f32, height: f32) -> bool {
+        if button == 0x111 {
+            self.ctx_menu = Some((px, py));
+            return true;
+        }
+        let had_menu = self.ctx_menu.take().is_some();
         let cx = width * 0.5;
         let stage_h = (height - self.theme.geometry.titlebar_height - 114.0).max(120.0);
         let cy = self.theme.geometry.titlebar_height + 6.0 + stage_h * 0.40;
@@ -247,7 +273,7 @@ impl RageApp for PlayerApp {
             self.toggle_play();
             return true;
         }
-        false
+        had_menu
     }
 
     fn on_shortcut_key(&mut self, sym: Keysym, _ctrl: bool) -> bool {
@@ -267,6 +293,26 @@ impl RageApp for PlayerApp {
                 self.muted = false;
             }
             ("seek", ActionValue::Float(p)) => self.progress = p,
+            ("player_ctx", ActionValue::Index(idx)) => {
+                self.ctx_menu = None;
+                match idx {
+                    0 => self.toggle_play(),
+                    1 => self.muted = !self.muted,
+                    2 => {
+                        self.progress = 0.0;
+                        self.play_started = Instant::now();
+                    }
+                    4 => {
+                        if let Some(p) = &self.media_path {
+                            clipboard_set(&p.display().to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            ("player_ctx", ActionValue::Bool(false)) => {
+                self.ctx_menu = None;
+            }
             _ => {}
         }
     }

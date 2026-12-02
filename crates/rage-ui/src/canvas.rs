@@ -1974,19 +1974,35 @@ impl<'a> Canvas<'a> {
 
     /// Draws a soft multi-step rounded shadow behind an elevated card or window in a single composite pass.
     pub fn draw_shadow(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, spread: i32) {
-        if spread <= 0 || w <= 0.0 || h <= 0.0 {
+        self.draw_soft_shadow(x, y, w, h, radius, spread, 2.0, 0.035);
+    }
+
+    /// Draws a configurable multi-step rounded shadow with custom vertical offset and per-step opacity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw_soft_shadow(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        spread: i32,
+        offset_y: f32,
+        step_alpha: f32,
+    ) {
+        if spread <= 0 || w <= 0.0 || h <= 0.0 || step_alpha <= 0.0 {
             return;
         }
         let s_f = spread as f32;
-        let cy = y + 2.0 + h * 0.5;
+        let cy = y + offset_y + h * 0.5;
         let cx = x + w * 0.5;
         let half_w = w * 0.5;
         let half_h = h * 0.5;
 
         let min_x = ((x - s_f).floor() as i32 - 1).max(self.clip.0);
-        let min_y = ((y + 2.0 - s_f).floor() as i32 - 1).max(self.clip.1);
+        let min_y = ((y + offset_y - s_f).floor() as i32 - 1).max(self.clip.1);
         let max_x = ((x + w + s_f).ceil() as i32 + 1).min(self.clip.2 - 1);
-        let max_y = ((y + 2.0 + h + s_f).ceil() as i32 + 1).min(self.clip.3 - 1);
+        let max_y = ((y + offset_y + h + s_f).ceil() as i32 + 1).min(self.clip.3 - 1);
         if min_x > max_x || min_y > max_y {
             return;
         }
@@ -1994,7 +2010,7 @@ impl<'a> Canvas<'a> {
         let black = Color::from_rgba8(0, 0, 0, 255);
         let mut inside_rem = 1.0_f32;
         for i in 1..=spread {
-            let a = 0.035 * (1.0 - (i as f32 / (s_f + 1.0)));
+            let a = step_alpha * (1.0 - (i as f32 / (s_f + 1.0)));
             inside_rem *= 1.0 - a;
         }
         let full_inside_alpha = 1.0 - inside_rem;
@@ -2002,12 +2018,12 @@ impl<'a> Canvas<'a> {
         let max_ext = ((radius + s_f) * 1.5).clamp(0.0, (half_w + s_f).min(half_h + s_f));
         let inner_x0 = ((x - 1.0 + 1.0).ceil() as i32).max(min_x);
         let inner_x1 = ((x + w).floor() as i32 - 1).min(max_x);
-        let inner_y0 = (y + 3.0).ceil() as i32;
-        let inner_y1 = (y + 1.0 + h).floor() as i32;
+        let inner_y0 = (y + offset_y + 1.0).ceil() as i32;
+        let inner_y1 = (y + offset_y - 1.0 + h).floor() as i32;
         let safe_x0 = ((x + max_ext + 1.0).ceil() as i32).max(min_x);
         let safe_x1 = ((x + w - max_ext - 1.0).floor() as i32).min(max_x);
-        let safe_y0 = (y + 2.0 + max_ext + 1.0).ceil() as i32;
-        let safe_y1 = (y + 2.0 + h - max_ext - 1.0).floor() as i32;
+        let safe_y0 = (y + offset_y + max_ext + 1.0).ceil() as i32;
+        let safe_y1 = (y + offset_y + h - max_ext - 1.0).floor() as i32;
 
         let blend_shadow_px = |this: &mut Self, px: i32, py: i32| {
             let rx = (px as f32 + 0.5) - cx;
@@ -2015,7 +2031,7 @@ impl<'a> Canvas<'a> {
             let mut rem = 1.0_f32;
             for i in 1..=spread {
                 let expand = i as f32;
-                let a = 0.035 * (1.0 - (expand / (s_f + 1.0)));
+                let a = step_alpha * (1.0 - (expand / (s_f + 1.0)));
                 let d = superellipse_box_sdf(
                     rx,
                     ry,

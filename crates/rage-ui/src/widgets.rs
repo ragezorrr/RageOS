@@ -2392,7 +2392,7 @@ impl Widget {
             }
             Self::ContextMenu { rect, items, .. } if !items.is_empty() => {
                 let pop_h = context_menu_total_h(items).max(rect.h);
-                let pop_r = geom.card_radius.max(20.0);
+                let pop_r = MENU_OUTER_RADIUS;
                 canvas.draw_shadow(rect.x, rect.y, rect.w, pop_h, pop_r, 12);
                 let glass_tint = palette.elevated_bg.with_alpha(if is_dark { 0.56 } else { 0.64 });
                 canvas.fill_glass_surface(
@@ -2684,9 +2684,27 @@ pub fn handle_pointer_press(
 
 const COMBO_ROW_H: f32 = 30.0;
 const COMBO_PAD_Y: f32 = 6.0;
-const MENU_ROW_H: f32 = 30.0;
-const MENU_SEP_H: f32 = 10.0;
+const MENU_ROW_H: f32 = 34.0;
+const MENU_SEP_H: f32 = 14.0;
 const MENU_PAD_Y: f32 = 6.0;
+const MENU_PAD_X: f32 = 6.0;
+const MENU_OUTER_RADIUS: f32 = 20.0;
+const MENU_HOVER_RADIUS: f32 = 14.0;
+
+/// Returns `true` when a context menu item represents a horizontal divider.
+pub fn is_context_menu_separator(label: &str) -> bool {
+    label == "---" || label.is_empty()
+}
+
+/// Returns `true` when a context menu item is marked non-interactive (`~` prefix).
+pub fn is_context_menu_disabled(label: &str) -> bool {
+    label.starts_with('~')
+}
+
+/// Formats a non-interactive (disabled) entry for `Widget::ContextMenu`.
+pub fn ctx_menu_disabled(label: &str) -> (String, bool) {
+    (format!("~{label}"), false)
+}
 
 fn combobox_popup_rect(rect: Rect, option_count: usize, viewport_h: f32) -> Rect {
     let pop_h = option_count as f32 * COMBO_ROW_H + COMBO_PAD_Y * 2.0;
@@ -2709,14 +2727,19 @@ pub(crate) fn hit_test_context_menu(
     local_x: f32,
     local_y: f32,
 ) -> Option<usize> {
-    if local_x < 6.0 || local_x > (width - 6.0).max(6.0) {
+    if local_x < MENU_PAD_X || local_x > (width - MENU_PAD_X).max(MENU_PAD_X) {
         return None;
     }
     let mut y = MENU_PAD_Y;
     for (idx, (label, _)) in items.iter().enumerate() {
-        let h = if label == "---" { MENU_SEP_H } else { MENU_ROW_H };
-        if label != "---" && local_y >= y && local_y < y + h {
-            return Some(idx);
+        let sep = is_context_menu_separator(label);
+        let h = if sep { MENU_SEP_H } else { MENU_ROW_H };
+        if local_y >= y && local_y < y + h {
+            return if sep || is_context_menu_disabled(label) {
+                None
+            } else {
+                Some(idx)
+            };
         }
         y += h;
     }
@@ -2738,46 +2761,53 @@ fn draw_context_menu_items(
     let geom = theme.geometry;
     let is_dark = matches!(theme.mode, ThemeMode::Dark);
     let hover_wash = if is_dark {
-        Color::from_rgba8(235, 235, 245, 34)
+        Color::from_rgba8(255, 255, 255, 31)
     } else {
-        Color::from_rgba8(60, 60, 67, 24)
+        Color::from_rgba8(0, 0, 0, 16)
+    };
+    let sep_color = if is_dark {
+        Color::from_rgba8(255, 255, 255, 26)
+    } else {
+        Color::from_rgba8(0, 0, 0, 22)
     };
     let mut y = origin_y + MENU_PAD_Y;
     for (label, destructive) in items {
-        if label == "---" {
+        if is_context_menu_separator(label) {
             canvas.fill_rounded_rect(
                 origin_x + 12.0,
-                y + 4.5,
+                (y + MENU_SEP_H * 0.5).floor(),
                 (width - 24.0).max(8.0),
-                0.75,
-                0.35,
-                palette.separator,
+                1.0,
+                0.5,
+                sep_color,
             );
             y += MENU_SEP_H;
             continue;
         }
-        let r = Rect::new(origin_x + 6.0, y, (width - 12.0).max(8.0), MENU_ROW_H);
-        if r.contains(pointer_x, pointer_y) {
-            let bg = if *destructive {
-                palette.destructive.with_alpha(if is_dark { 0.22 } else { 0.14 })
+        let disabled = is_context_menu_disabled(label);
+        let display_label = label.strip_prefix('~').unwrap_or(label);
+        let r = Rect::new(
+            origin_x + MENU_PAD_X,
+            y,
+            (width - MENU_PAD_X * 2.0).max(8.0),
+            MENU_ROW_H,
+        );
+        if !disabled && r.contains(pointer_x, pointer_y) {
+            if geom.continuous_corners {
+                canvas.fill_continuous_rect(r.x, r.y, r.w, r.h, MENU_HOVER_RADIUS, hover_wash);
             } else {
-                hover_wash
-            };
-            let rr = r.h * 0.5;
-            let is_capsule = rr >= r.w.min(r.h) * 0.5 - 0.5;
-            if geom.continuous_corners && !is_capsule {
-                canvas.fill_continuous_rect(r.x, r.y, r.w, r.h, rr, bg);
-            } else {
-                canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, rr, bg);
+                canvas.fill_rounded_rect(r.x, r.y, r.w, r.h, MENU_HOVER_RADIUS, hover_wash);
             }
         }
-        let fg = if *destructive {
+        let fg = if disabled {
+            palette.text_secondary.with_alpha(0.45)
+        } else if *destructive {
             palette.destructive
         } else {
             palette.text_primary
         };
-        let elided = fonts.elide_text(label, (r.w - 22.0).max(16.0), 12.5, false);
-        canvas.draw_text(fonts, &elided, r.x + 11.0, r.y + 19.0, 12.5, fg);
+        let elided = fonts.elide_text(display_label, (r.w - 22.0).max(16.0), 13.5, false);
+        canvas.draw_text(fonts, &elided, r.x + 11.0, r.y + r.h * 0.5 + 4.5, 13.5, fg);
         y += MENU_ROW_H;
     }
 }
@@ -2795,36 +2825,55 @@ pub(crate) fn draw_context_menu_popup(
     pointer_y: f32,
 ) {
     let pop_h = context_menu_total_h(items);
-    let pop_r = 14.0_f32;
+    let pop_r = MENU_OUTER_RADIUS;
     let is_dark = matches!(theme.mode, ThemeMode::Dark);
     let geom = theme.geometry;
 
-    canvas.draw_shadow(origin_x, origin_y, width, pop_h, pop_r, 12);
+    canvas.draw_soft_shadow(
+        origin_x,
+        origin_y,
+        width,
+        pop_h,
+        pop_r,
+        14,
+        5.0,
+        if is_dark { 0.028 } else { 0.011 },
+    );
     let card_bg = if is_dark {
-        Color::from_rgba8(34, 36, 42, 240)
+        Color::from_rgba8(30, 32, 38, 184)
     } else {
-        Color::from_rgba8(248, 249, 252, 240)
+        Color::from_rgba8(255, 255, 255, 224)
     };
     if geom.continuous_corners {
         canvas.fill_continuous_rect(origin_x, origin_y, width, pop_h, pop_r, card_bg);
     } else {
         canvas.fill_rounded_rect(origin_x, origin_y, width, pop_h, pop_r, card_bg);
     }
-    let outer_edge = Color::from_rgba8(0, 0, 0, if is_dark { 150 } else { 30 });
-    let inner_rim = Color::from_rgba8(255, 255, 255, if is_dark { 38 } else { 185 });
+    let rim = if is_dark {
+        Color::from_rgba8(255, 255, 255, 42)
+    } else {
+        Color::from_rgba8(0, 0, 0, 18)
+    };
     if geom.continuous_corners {
         canvas.stroke_continuous_rect(
-            origin_x + 1.0,
-            origin_y + 1.0,
-            (width - 2.0).max(1.0),
-            (pop_h - 2.0).max(1.0),
-            (pop_r - 1.0).max(0.0),
+            origin_x + 0.5,
+            origin_y + 0.5,
+            (width - 1.0).max(1.0),
+            (pop_h - 1.0).max(1.0),
+            (pop_r - 0.5).max(0.0),
             1.0,
-            inner_rim,
+            rim,
         );
-        canvas.stroke_continuous_rect(origin_x, origin_y, width, pop_h, pop_r, 0.75, outer_edge);
     } else {
-        canvas.stroke_rounded_rect(origin_x, origin_y, width, pop_h, pop_r, 0.75, outer_edge);
+        canvas.stroke_rounded_rect(
+            origin_x + 0.5,
+            origin_y + 0.5,
+            (width - 1.0).max(1.0),
+            (pop_h - 1.0).max(1.0),
+            (pop_r - 0.5).max(0.0),
+            1.0,
+            rim,
+        );
     }
     draw_context_menu_items(canvas, fonts, theme, origin_x, origin_y, width, items, pointer_x, pointer_y);
 }
@@ -2833,8 +2882,59 @@ fn context_menu_total_h(items: &[(String, bool)]) -> f32 {
     MENU_PAD_Y * 2.0
         + items
             .iter()
-            .map(|(l, _)| if l == "---" { MENU_SEP_H } else { MENU_ROW_H })
+            .map(|(l, _)| if is_context_menu_separator(l) { MENU_SEP_H } else { MENU_ROW_H })
             .sum::<f32>()
+}
+
+/// Finds the topmost `Widget::TextInput` under `(px, py)`, returning `(id, current_text)`.
+pub(crate) fn find_text_input_at(widgets: &[Widget], px: f32, py: f32) -> Option<(String, String)> {
+    for w in widgets.iter().rev() {
+        match w {
+            Widget::Modal { children, .. } | Widget::Sheet { children, .. } => {
+                return find_text_input_at(children, px, py);
+            }
+            Widget::ScrollArea { rect, children } => {
+                if rect.contains(px, py) {
+                    if let Some(hit) = find_text_input_at(children, px, py) {
+                        return Some(hit);
+                    }
+                }
+            }
+            Widget::Card { children, .. }
+            | Widget::Grid { children, .. }
+            | Widget::Popover { children, .. } => {
+                if let Some(hit) = find_text_input_at(children, px, py) {
+                    return Some(hit);
+                }
+            }
+            Widget::TextInput { rect, id, text, .. } if rect.contains(px, py) => {
+                return Some((id.clone(), text.clone()));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Looks up the current text of a `Widget::TextInput` by `id`.
+pub(crate) fn find_text_input_text_by_id(widgets: &[Widget], target_id: &str) -> Option<String> {
+    for w in widgets.iter().rev() {
+        match w {
+            Widget::Modal { children, .. }
+            | Widget::Sheet { children, .. }
+            | Widget::ScrollArea { children, .. }
+            | Widget::Card { children, .. }
+            | Widget::Grid { children, .. }
+            | Widget::Popover { children, .. } => {
+                if let Some(t) = find_text_input_text_by_id(children, target_id) {
+                    return Some(t);
+                }
+            }
+            Widget::TextInput { id, text, .. } if id == target_id => return Some(text.clone()),
+            _ => {}
+        }
+    }
+    None
 }
 
 fn context_menu_item_at(rect: Rect, items: &[(String, bool)], px: f32, py: f32) -> Option<usize> {
@@ -3929,5 +4029,141 @@ mod tests {
             }
             let _ = crate::media::save_rgba_png(std::path::Path::new(&path), out_w as u32, out_h as u32, &rgba, false);
         }
+    }
+
+    #[test]
+    fn context_menu_layout_disabled_and_hover_neutral_fill() {
+        let items = vec![
+            ("Cut".into(), false),
+            ("Copy".into(), false),
+            ctx_menu_disabled("Paste"),
+            ("---".into(), false),
+            ("Delete".into(), true),
+        ];
+        // 6 + 34 + 34 + 34 + 14 + 34 + 6 = 162
+        assert!((context_menu_total_height(&items) - 162.0).abs() < 0.01);
+        assert_eq!(hit_test_context_menu(&items, 200.0, 20.0, 6.0 + 10.0), Some(0));
+        assert_eq!(hit_test_context_menu(&items, 200.0, 20.0, 6.0 + 34.0 + 10.0), Some(1));
+        assert_eq!(hit_test_context_menu(&items, 200.0, 20.0, 6.0 + 68.0 + 10.0), None);
+        assert_eq!(hit_test_context_menu(&items, 200.0, 20.0, 6.0 + 102.0 + 5.0), None);
+        assert_eq!(hit_test_context_menu(&items, 200.0, 20.0, 6.0 + 116.0 + 10.0), Some(4));
+
+        // Verify destructive hovered row renders neutral hover background (not red tint)
+        let mut fonts = FontCache::new();
+        let w = 240_i32;
+        let h = 210_i32;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        let mut light_theme = RageTheme::default();
+        light_theme.mode = ThemeMode::Light;
+        {
+            let mut canvas = Canvas::new(w, h, &mut buf);
+            canvas.clear(Color::from_rgba8(245, 245, 248, 255));
+            draw_context_menu_popup(
+                &mut canvas,
+                &mut fonts,
+                &light_theme,
+                20.0,
+                20.0,
+                200.0,
+                &items,
+                40.0,
+                20.0 + 6.0 + 116.0 + 10.0,
+            );
+        }
+        // Sample inside destructive hovered row far right (x=200, y=148) away from text
+        let px = ((148 * w + 200) * 4) as usize;
+        let (b, g, r) = (buf[px], buf[px + 1], buf[px + 2]);
+        assert!(
+            (r as i32 - g as i32).abs() <= 6 && (g as i32 - b as i32).abs() <= 6,
+            "expected neutral hover wash without red tint, got RGB=({r},{g},{b})"
+        );
+
+        if let Ok(path) = std::env::var("RAGE_DUMP_CTX_PNG") {
+            let cw = 256_i32;
+            let ch = 224_i32;
+            let out_w = cw * 2;
+            let mut out = vec![0u8; (out_w * ch * 4) as usize];
+            for (col, dark) in [(0, false), (1, true)] {
+                let mut cell = vec![0u8; (cw * ch * 4) as usize];
+                if dark {
+                    for py in 0..ch {
+                        for px in 0..cw {
+                            let u = px as f32 / cw as f32;
+                            let v = py as f32 / ch as f32;
+                            let idx = ((py * cw + px) * 4) as usize;
+                            let r = (224.0 * (1.0 - u) + 34.0 * u * (1.0 - v) + 84.0 * v).clamp(0.0, 255.0) as u8;
+                            let g = (108.0 * (1.0 - u) + 30.0 * v + 42.0 * (1.0 - v)).clamp(0.0, 255.0) as u8;
+                            let b = (28.0 * (1.0 - u) + 88.0 * u * (1.0 - v) + 64.0 * v).clamp(0.0, 255.0) as u8;
+                            cell[idx] = b;
+                            cell[idx + 1] = g;
+                            cell[idx + 2] = r;
+                            cell[idx + 3] = 255;
+                        }
+                    }
+                } else {
+                    let mut bg_c = Canvas::new(cw, ch, &mut cell);
+                    bg_c.clear(Color::from_rgba8(245, 245, 248, 255));
+                }
+                let mut t = RageTheme::default();
+                t.mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+                let hover_y = if dark { 24.0 + 6.0 + 10.0 } else { 24.0 + 6.0 + 116.0 + 10.0 };
+                {
+                    let mut c = Canvas::new(cw, ch, &mut cell);
+                    draw_context_menu_popup(&mut c, &mut fonts, &t, 28.0, 24.0, 200.0, &items, 64.0, hover_y);
+                }
+                for y in 0..ch {
+                    for x in 0..cw {
+                        let si = ((y * cw + x) * 4) as usize;
+                        let di = ((y * out_w + col * cw + x) * 4) as usize;
+                        out[di..di + 4].copy_from_slice(&[cell[si + 2], cell[si + 1], cell[si], 255]);
+                    }
+                }
+            }
+            let _ = crate::media::save_rgba_png(std::path::Path::new(&path), out_w as u32, ch as u32, &out, false);
+        }
+    }
+
+    #[test]
+    fn find_text_input_at_handles_containers_and_modals() {
+        let widgets = vec![
+            Widget::ScrollArea {
+                rect: Rect::new(0.0, 40.0, 400.0, 300.0),
+                children: vec![Widget::Card {
+                    rect: Rect::new(20.0, 60.0, 360.0, 100.0),
+                    children: vec![Widget::TextInput {
+                        rect: Rect::new(30.0, 80.0, 200.0, 32.0),
+                        id: "search".into(),
+                        text: "hello".into(),
+                        placeholder: String::new(),
+                    }],
+                }],
+            },
+        ];
+        assert_eq!(
+            find_text_input_at(&widgets, 50.0, 95.0),
+            Some(("search".into(), "hello".into()))
+        );
+        assert_eq!(find_text_input_at(&widgets, 50.0, 20.0), None);
+
+        let with_modal = vec![
+            widgets[0].clone(),
+            Widget::Modal {
+                rect: Rect::new(100.0, 100.0, 300.0, 200.0),
+                id: "dlg".into(),
+                title: "Modal".into(),
+                children: vec![Widget::TextInput {
+                    rect: Rect::new(120.0, 180.0, 220.0, 32.0),
+                    id: "modal_in".into(),
+                    text: "world".into(),
+                    placeholder: String::new(),
+                }],
+            },
+        ];
+        // Background input blocked when modal is open; modal input resolves cleanly
+        assert_eq!(find_text_input_at(&with_modal, 50.0, 95.0), None);
+        assert_eq!(
+            find_text_input_at(&with_modal, 150.0, 195.0),
+            Some(("modal_in".into(), "world".into()))
+        );
     }
 }

@@ -1,13 +1,22 @@
 //! RageOS Disk Utility (`rage-disks`): pure-Rust block device & mounted filesystem inspector.
 
+use std::process::Command;
+
 use rage_sys::system_info::{
     sample_disk_mounts, scan_block_devices, BlockDeviceInfo, DiskMountInfo,
 };
 use rage_theme::{Color, RageTheme};
 use rage_ui::{
-    apply_theme_snapshot, run_app, ActionValue, Canvas, FontCache, RageApp, Rect, ThemeSnapshot,
-    UiContext, UiInteraction, Widget, WidgetAction,
+    apply_theme_snapshot, clipboard_set, run_app, ActionValue, Canvas, FontCache, RageApp, Rect,
+    ThemeSnapshot, UiContext, UiInteraction, Widget, WidgetAction,
 };
+
+#[derive(Clone)]
+enum DiskCtxTarget {
+    Mount(String),
+    Device(String),
+    Empty,
+}
 
 struct DisksApp {
     theme: RageTheme,
@@ -16,6 +25,8 @@ struct DisksApp {
     selected_dev: usize,
     scroll_y: f32,
     max_scroll: f32,
+    hit_targets: Vec<(Rect, DiskCtxTarget)>,
+    ctx_menu: Option<(f32, f32, DiskCtxTarget)>,
 }
 
 impl Default for DisksApp {
@@ -27,6 +38,8 @@ impl Default for DisksApp {
             selected_dev: 0,
             scroll_y: 0.0,
             max_scroll: 0.0,
+            hit_targets: Vec::new(),
+            ctx_menu: None,
         };
         app.refresh();
         app
@@ -63,7 +76,7 @@ impl RageApp for DisksApp {
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
         let top = ctx.titlebar_height + 8.0;
         let w = (ctx.width - 28.0).max(260.0);
-        vec![
+        let mut widgets = vec![
             Widget::Label {
                 rect: Rect::new(16.0, top + 4.0, w - 110.0, 22.0),
                 text: format!(
@@ -83,7 +96,29 @@ impl RageApp for DisksApp {
                 destructive: false,
                 loading: false,
             },
-        ]
+        ];
+        if let Some((mx, my, target)) = &self.ctx_menu {
+            let items = match target {
+                DiskCtxTarget::Mount(_) => vec![
+                    ("Open in Files".into(), false),
+                    ("Copy Mount Path".into(), false),
+                    ("---".into(), false),
+                    ("Refresh".into(), false),
+                ],
+                DiskCtxTarget::Device(_) => vec![
+                    ("Copy Device Path".into(), false),
+                    ("---".into(), false),
+                    ("Refresh".into(), false),
+                ],
+                DiskCtxTarget::Empty => vec![("Refresh".into(), false)],
+            };
+            widgets.push(Widget::ContextMenu {
+                rect: Rect::new(*mx, *my, 200.0, 0.0),
+                id: "disks_ctx".into(),
+                items,
+            });
+        }
+        widgets
     }
 
     fn paint_overlay(
@@ -94,6 +129,7 @@ impl RageApp for DisksApp {
         width: f32,
         height: f32,
     ) {
+        self.hit_targets.clear();
         let palette = self.theme.palette();
         let top = self.theme.geometry.titlebar_height + 46.0;
         let w = (width - 28.0).max(260.0);
@@ -112,6 +148,8 @@ impl RageApp for DisksApp {
             for dev in &self.devices {
                 let r = Rect::new(14.0, y, w, 54.0);
                 if r.y + r.h >= top && r.y <= height {
+                    self.hit_targets
+                        .push((r, DiskCtxTarget::Device(format!("/dev/{}", dev.name))));
                     canvas.fill_continuous_rect(r.x, r.y, r.w, r.h, 12.0, palette.elevated_bg);
                     canvas.stroke_continuous_rect(r.x, r.y, r.w, r.h, 12.0, 1.0, palette.separator);
                     let dev_title = fonts.elide_text(
@@ -149,6 +187,8 @@ impl RageApp for DisksApp {
         for m in &self.mounts {
             let r = Rect::new(14.0, y, w, 62.0);
             if r.y + r.h >= top && r.y <= height {
+                self.hit_targets
+                    .push((r, DiskCtxTarget::Mount(m.mount.clone())));
                 canvas.fill_continuous_rect(r.x, r.y, r.w, r.h, 12.0, palette.elevated_bg);
                 canvas.stroke_continuous_rect(r.x, r.y, r.w, r.h, 12.0, 1.0, palette.separator);
 
@@ -200,13 +240,53 @@ impl RageApp for DisksApp {
         self.scroll_y = self.scroll_y.clamp(0.0, self.max_scroll);
     }
 
+    fn on_viewport_press(&mut self, px: f32, py: f32, button: u32, _width: f32, _height: f32) -> bool {
+        if button == 0x111 {
+            let target = self
+                .hit_targets
+                .iter()
+                .rev()
+                .find(|(r, _)| r.contains(px, py))
+                .map(|(_, t)| t.clone())
+                .unwrap_or(DiskCtxTarget::Empty);
+            self.ctx_menu = Some((px, py, target));
+            return true;
+        }
+        self.ctx_menu.take().is_some()
+    }
+
     fn on_scroll(&mut self, delta_y: f64) {
         self.scroll_y = (self.scroll_y + delta_y as f32 * 0.6).clamp(0.0, self.max_scroll);
     }
 
     fn on_action(&mut self, action: WidgetAction) {
-        if action.id == "refresh" && matches!(action.value, ActionValue::Trigger) {
-            self.refresh();
+        match (action.id.as_str(), action.value) {
+            ("refresh", ActionValue::Trigger) => self.refresh(),
+            ("disks_ctx", ActionValue::Index(idx)) => {
+                if let Some((_, _, target)) = self.ctx_menu.take() {
+                    match target {
+                        DiskCtxTarget::Mount(mount) => match idx {
+                            0 => {
+                                let _ = Command::new("rage-files").arg(&mount).spawn();
+                            }
+                            1 => clipboard_set(&mount),
+                            3 => self.refresh(),
+                            _ => {}
+                        },
+                        DiskCtxTarget::Device(dev) => match idx {
+                            0 => clipboard_set(&dev),
+                            2 => self.refresh(),
+                            _ => {}
+                        },
+                        DiskCtxTarget::Empty if idx == 0 => self.refresh(),
+                        _ => {}
+                    }
+                }
+            }
+            ("disks_ctx", ActionValue::Bool(false)) => {
+                self.ctx_menu = None;
+            }
+            _ => {}
         }
     }
 }

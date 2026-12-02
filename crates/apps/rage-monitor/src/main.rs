@@ -5,8 +5,9 @@ use std::fs;
 use rage_sys::system_info::{read_memory_info, sample_disk_mounts, terminate_process, DiskMountInfo};
 use rage_theme::{Color, RageTheme, ThemeMode};
 use rage_ui::{
-    apply_theme_snapshot, draw_glyph_icon, run_app, ActionValue, Canvas, FontCache, IconKind,
-    KeyInput, Keysym, RageApp, Rect, ThemeSnapshot, UiContext, UiInteraction, Widget, WidgetAction,
+    apply_theme_snapshot, clipboard_set, draw_glyph_icon, run_app, ActionValue, Canvas, FontCache,
+    IconKind, KeyInput, Keysym, RageApp, Rect, ThemeSnapshot, UiContext, UiInteraction, Widget,
+    WidgetAction,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -112,6 +113,7 @@ struct MonitorApp {
     proc_filter: String,
     selected_pid: Option<u32>,
     confirm_end_pid: Option<(u32, String)>,
+    ctx_menu: Option<(f32, f32, u32)>,
     scroll_row: usize,
     status: String,
     prev_cpu: Option<(u64, u64)>,
@@ -135,6 +137,7 @@ impl MonitorApp {
             proc_filter: String::new(),
             selected_pid: None,
             confirm_end_pid: None,
+            ctx_menu: None,
             scroll_row: 0,
             status: "Live metrics (auto-refresh 1s)".into(),
             prev_cpu: None,
@@ -413,6 +416,18 @@ impl RageApp for MonitorApp {
                 });
             }
         }
+        if let Some((mx, my, _pid)) = self.ctx_menu {
+            widgets.push(Widget::ContextMenu {
+                rect: Rect::new(mx, my, 196.0, 0.0),
+                id: "proc_ctx".into(),
+                items: vec![
+                    ("Copy PID".into(), false),
+                    ("Copy Process Name".into(), false),
+                    ("---".into(), false),
+                    ("End Process".into(), true),
+                ],
+            });
+        }
         if let Some((pid, name)) = &self.confirm_end_pid {
             let dw = 328.0_f32.min((ctx.width - 32.0).max(240.0));
             let dh = 148.0;
@@ -636,9 +651,10 @@ impl RageApp for MonitorApp {
         }
     }
 
-    fn on_viewport_press(&mut self, px: f32, py: f32, _button: u32, width: f32, height: f32) -> bool {
+    fn on_viewport_press(&mut self, px: f32, py: f32, button: u32, width: f32, height: f32) -> bool {
+        let had_menu = self.ctx_menu.take().is_some();
         let sb_w = 220.0;
-        if px < sb_w {
+        if button != 0x111 && px < sb_w {
             for (i, p) in MonitorPage::ALL.iter().enumerate() {
                 let r = Rect::new(12.0, 54.0 + i as f32 * 88.0, sb_w - 24.0, 76.0);
                 if r.contains(px, py) {
@@ -647,7 +663,7 @@ impl RageApp for MonitorApp {
                     return true;
                 }
             }
-            return false;
+            return had_menu;
         }
         if self.page == MonitorPage::Processes {
             let top = self.theme.geometry.titlebar_height + 10.0;
@@ -667,12 +683,15 @@ impl RageApp for MonitorApp {
                     if let Some((pid, name)) = picked {
                         self.selected_pid = Some(pid);
                         self.status = format!("Selected {name} (PID {pid})");
+                        if button == 0x111 {
+                            self.ctx_menu = Some((px, py, pid));
+                        }
                         return true;
                     }
                 }
             }
         }
-        false
+        had_menu
     }
 
     fn on_scroll(&mut self, delta_y: f64) {
@@ -725,6 +744,33 @@ impl RageApp for MonitorApp {
                         .unwrap_or_else(|| format!("PID {pid}"));
                     self.confirm_end_pid = Some((pid, name));
                 }
+            }
+            ("proc_ctx", ActionValue::Index(idx)) => {
+                if let Some((_, _, pid)) = self.ctx_menu.take() {
+                    let proc_name = self
+                        .procs
+                        .iter()
+                        .find(|p| p.pid == pid)
+                        .map(|p| p.name.clone())
+                        .unwrap_or_else(|| format!("PID {pid}"));
+                    match idx {
+                        0 => {
+                            clipboard_set(&pid.to_string());
+                            self.status = format!("Copied PID {pid}");
+                        }
+                        1 => {
+                            clipboard_set(&proc_name);
+                            self.status = format!("Copied name: {proc_name}");
+                        }
+                        3 => {
+                            self.confirm_end_pid = Some((pid, proc_name));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            ("proc_ctx", ActionValue::Bool(false)) => {
+                self.ctx_menu = None;
             }
             ("confirm_end_task", ActionValue::Bool(confirmed)) => {
                 if let Some((pid, _)) = self.confirm_end_pid.take() {
