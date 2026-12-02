@@ -996,6 +996,136 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    fn fill_dual_pill_sdf(
+        &mut self,
+        bx0: f32,
+        by0: f32,
+        bx1: f32,
+        by1: f32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        ox: f32,
+        oy: f32,
+        ow: f32,
+        oh: f32,
+        o_radius: f32,
+        mode_exclude: Option<f32>,
+        color: Color,
+    ) {
+        if w <= 0.0 || h <= 0.0 || ow <= 0.0 || oh <= 0.0 || color.a <= 0.001 {
+            return;
+        }
+        let min_x = (bx0.floor() as i32 - 1).max(self.clip.0);
+        let min_y = (by0.floor() as i32 - 1).max(self.clip.1);
+        let max_x = (bx1.ceil() as i32 + 1).min(self.clip.2 - 1);
+        let max_y = (by1.ceil() as i32 + 1).min(self.clip.3 - 1);
+        if min_x > max_x || min_y > max_y {
+            return;
+        }
+        let (hw, hh) = (w * 0.5, h * 0.5);
+        let (cx, cy) = (x + hw, y + hh);
+        let (ohw, ohh) = (ow * 0.5, oh * 0.5);
+        let (ocx, ocy) = (ox + ohw, oy + ohh);
+
+        for py in min_y..=max_y {
+            let py_f = py as f32 + 0.5;
+            for px in min_x..=max_x {
+                let px_f = px as f32 + 0.5;
+                let d_main = superellipse_box_sdf(px_f - cx, py_f - cy, hw, hh, radius, false);
+                let main_cov = (0.75 - d_main).clamp(0.0, 1.0);
+                if main_cov <= 0.0 {
+                    continue;
+                }
+                let d_other = superellipse_box_sdf(px_f - ocx, py_f - ocy, ohw, ohh, o_radius, false);
+                let other_cov = (0.75 - d_other).clamp(0.0, 1.0);
+                let cov = if let Some(ex_alpha) = mode_exclude {
+                    (main_cov * (1.0 - other_cov * ex_alpha.clamp(0.0, 1.0))).clamp(0.0, 1.0)
+                } else {
+                    main_cov.min(other_cov)
+                };
+                if cov > 0.004 {
+                    self.blend_pixel(px, py, color, cov);
+                }
+            }
+        }
+    }
+
+    /// Fills a rounded pill while punching out a second rounded pill silhouette (`exclusion cutout`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_rounded_rect_excluding_pill(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        ex: f32,
+        ey: f32,
+        ew: f32,
+        eh: f32,
+        e_radius: f32,
+        exclude_alpha: f32,
+        color: Color,
+    ) {
+        self.fill_dual_pill_sdf(
+            x,
+            y,
+            x + w,
+            y + h,
+            x,
+            y,
+            w,
+            h,
+            radius,
+            ex,
+            ey,
+            ew,
+            eh,
+            e_radius,
+            Some(exclude_alpha),
+            color,
+        );
+    }
+
+    /// Fills a rounded pill clipped strictly inside another rounded pill silhouette.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fill_pill_clipped_pill(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        cx: f32,
+        cy: f32,
+        cw: f32,
+        ch: f32,
+        c_radius: f32,
+        color: Color,
+    ) {
+        self.fill_dual_pill_sdf(
+            x.max(cx),
+            y.max(cy),
+            (x + w).min(cx + cw),
+            (y + h).min(cy + ch),
+            x,
+            y,
+            w,
+            h,
+            radius,
+            cx,
+            cy,
+            cw,
+            ch,
+            c_radius,
+            None,
+            color,
+        );
+    }
+
     /// Draws an anti-aliased filled circle.
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
         if radius <= 0.0 {

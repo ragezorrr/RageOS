@@ -7,9 +7,9 @@ use std::time::Instant;
 use rage_sys::desktop_apps::DesktopEntry;
 use rage_theme::{Color, RageTheme, ThemeMode};
 use rage_ui::{
-    draw_desktop_app_icon, draw_desktop_app_icon_cached, draw_glass_pill_lens, draw_glyph_icon,
-    draw_squircle_icon, draw_squircle_icon_cached, render_auth_screen, AuthModel, Canvas,
-    FontCache, IconKind, PremulImage, Rect, UiInteraction,
+    draw_animated_switch, draw_desktop_app_icon, draw_desktop_app_icon_cached,
+    draw_glass_pill_lens, draw_glyph_icon, draw_squircle_icon, draw_squircle_icon_cached,
+    render_auth_screen, AuthModel, Canvas, FontCache, IconKind, PremulImage, Rect, UiInteraction,
 };
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
@@ -1215,6 +1215,7 @@ impl LaunchpadMetrics {
 /// Renders floating dropdown / context menu popup (`PopupMenu`).
 pub fn render_popup_menu_buffer(
     menu: &PopupMenu,
+    ui: &UiInteraction,
     theme: &RageTheme,
     fonts: &mut FontCache,
     pointer_x: f32,
@@ -1237,7 +1238,7 @@ pub fn render_popup_menu_buffer(
     let ly = pointer_y - menu.rect.y;
     let has_icons = menu.items.iter().any(|i| i.icon.is_some());
     let mut y = 6.0;
-    for item in &menu.items {
+    for (idx, item) in menu.items.iter().enumerate() {
         let row_h = crate::shell::popup_item_height(item);
         if item.is_separator {
             canvas.fill_rounded_rect(12.0, y + 4.5, w as f32 - 24.0, 1.0, 0.5, palette.separator);
@@ -1257,28 +1258,16 @@ pub fn render_popup_menu_buffer(
             let th_track = 20.0_f32;
             let tr_x = row_r.x + row_r.w - 10.0 - tw_track;
             let tr_y = row_r.y + (row_r.h - th_track) * 0.5;
-            let off_track = if is_dark {
-                Color::from_rgba8(235, 235, 245, 76)
-            } else {
-                Color::from_rgba8(120, 120, 128, 72)
-            };
-            let on_col = if is_dark {
-                Color::from_rgb_hex(0x30D158)
-            } else {
-                Color::from_rgb_hex(0x34C759)
-            };
-            canvas.fill_rounded_rect(
-                tr_x,
-                tr_y,
-                tw_track,
-                th_track,
-                th_track * 0.5,
-                if on { on_col } else { off_track },
+            draw_animated_switch(
+                &mut canvas,
+                ui,
+                &format!("popup:{}:{idx}", menu.tag),
+                Rect::new(tr_x, tr_y, tw_track, th_track),
+                on,
+                is_dark,
+                palette.accent,
+                false,
             );
-            let th = th_track - 4.0;
-            let tw = (tw_track * 0.58).round().clamp(th, tw_track - 4.0);
-            let tx = if on { tr_x + tw_track - 2.0 - tw } else { tr_x + 2.0 };
-            draw_glass_pill_lens(&mut canvas, Rect::new(tx, tr_y + 2.0, tw, th), 0.0, is_dark);
             y += row_h;
             continue;
         }
@@ -1677,28 +1666,16 @@ pub fn render_overlay_buffer(
                 canvas.draw_text(fonts, hint, 24.0, card_y + 48.0, 11.5, palette.text_secondary);
 
                 let tr = reg.sub_primary_toggle;
-                let off_track = if is_dark {
-                    Color::from_rgba8(235, 235, 245, 76)
-                } else {
-                    Color::from_rgba8(120, 120, 128, 72)
-                };
-                let on_col = if is_dark {
-                    Color::from_rgb_hex(0x30D158)
-                } else {
-                    Color::from_rgb_hex(0x34C759)
-                };
-                canvas.fill_rounded_rect(
-                    tr.x,
-                    tr.y,
-                    tr.w,
-                    tr.h,
-                    tr.h * 0.5,
-                    if enabled { on_col } else { off_track },
+                draw_animated_switch(
+                    &mut canvas,
+                    ui,
+                    &format!("cc_sub:{subpanel:?}"),
+                    tr,
+                    enabled,
+                    is_dark,
+                    palette.accent,
+                    false,
                 );
-                let th = (tr.h - 4.0).max(10.0);
-                let tw = (tr.w * 0.597).round().clamp(th, tr.w - 4.0);
-                let tx = if enabled { tr.x + tr.w - 2.0 - tw } else { tr.x + 2.0 };
-                draw_glass_pill_lens(&mut canvas, Rect::new(tx, tr.y + 2.0, tw, th), 0.0, is_dark);
 
                 let sr = reg.sub_open_settings.h * 0.5;
                 let s_hov = reg.sub_open_settings.contains(lx, ly);
@@ -2776,7 +2753,9 @@ pub fn render_overlay_buffer(
         ActiveOverlay::WindowSwitcher
         | ActiveOverlay::Overview
         | ActiveOverlay::ClipboardHistory
-        | ActiveOverlay::NotResponding => None,
+        | ActiveOverlay::NotResponding
+        | ActiveOverlay::ConfirmDialog
+        | ActiveOverlay::WifiPassword => None,
     }
 }
 

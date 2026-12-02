@@ -142,6 +142,20 @@ impl AnimationState {
         }
     }
 
+    /// Snaps `key` immediately to `value` without running an animation curve.
+    pub fn set_immediate(&mut self, key: &str, value: f32, now: Instant) {
+        self.floats.insert(
+            key.to_string(),
+            AnimatedValue {
+                start_val: value,
+                target_val: value,
+                start_time: now,
+                duration_ms: 0.0,
+                easing: Easing::Linear,
+            },
+        );
+    }
+
     pub fn any_active(&self, now: Instant) -> bool {
         self.floats.values().any(|v| v.is_active(now))
     }

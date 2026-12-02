@@ -54,8 +54,8 @@ use crate::{
     canvas::{Canvas, FontCache},
     widgets::{
         collect_focusable_ids, context_menu_total_height, draw_context_menu_popup,
-        handle_pointer_motion, handle_pointer_press, hit_test_context_menu, ActionValue, Rect,
-        UiInteraction, Widget, WidgetAction, WindowOp,
+        handle_pointer_motion, handle_pointer_press, handle_pointer_release,
+        hit_test_context_menu, ActionValue, Rect, UiInteraction, Widget, WidgetAction, WindowOp,
     },
 };
 
@@ -1330,6 +1330,7 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                         || matches!(event.kind, PointerEventKind::Enter { .. })
                         || self.ui.hovered_id != prev_hovered
                         || self.ui.active_slider_id.is_some()
+                        || self.ui.active_switch.is_some()
                         || self.ui.pressed_id.is_some()
                         || self.app.hover_motion_needs_redraw(px, py, w, h)
                     {
@@ -1340,6 +1341,7 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                     self.ui.hovered_id = None;
                     self.ui.pressed_id = None;
                     self.ui.active_slider_id = None;
+                    self.ui.active_switch = None;
                     self.ui.pointer_x = -1.0;
                     self.ui.pointer_y = -1.0;
                     self.dirty = true;
@@ -1467,8 +1469,9 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                     }
                 }
                 PointerEventKind::Release { button, .. } => {
-                    self.ui.pressed_id = None;
-                    self.ui.active_slider_id = None;
+                    if let Some(act) = handle_pointer_release(&mut self.ui) {
+                        self.app.on_action(act);
+                    }
                     let _ = self.app.on_viewport_release(
                         px,
                         py,

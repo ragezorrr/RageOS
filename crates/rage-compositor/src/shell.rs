@@ -61,9 +61,11 @@ use crate::{
         TopBarRegions, DOCK_HORIZ_OVERHANG, DOCK_TOOLTIP_HEADROOM,
     },
     wm_ui::{
-        render_clipboard_buffer, render_not_responding_buffer, render_overview_buffer,
-        render_switcher_buffer, ClipboardEntry, ClipboardLayout, HotCorner, NotRespondingLayout,
-        NotRespondingState, OverviewCard, OverviewLayout, SwitcherEntry, SwitcherLayout,
+        render_clipboard_buffer, render_confirm_dialog_buffer, render_not_responding_buffer,
+        render_overview_buffer, render_switcher_buffer, render_wifi_modal_buffer, ClipboardEntry,
+        ClipboardLayout, ConfirmDialogKind, ConfirmDialogLayout, ConfirmDialogState, HotCorner,
+        NotRespondingLayout, NotRespondingState, OverviewCard, OverviewLayout, SwitcherEntry,
+        SwitcherLayout, WifiModalLayout, WifiPasswordState,
     },
 };
 #[cfg(test)]
@@ -91,6 +93,8 @@ pub enum ActiveOverlay {
     Overview,
     ClipboardHistory,
     NotResponding,
+    ConfirmDialog,
+    WifiPassword,
 }
 
 /// Interactive capture target mode inside `ActiveOverlay::ScreenshotSelect`.
@@ -548,6 +552,31 @@ pub struct TrayClickAction {
     pub is_right_click: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WifiNetworkEntry {
+    pub active: bool,
+    pub ssid: String,
+    pub signal: u8,
+    pub security: String,
+    pub saved: bool,
+}
+
+impl WifiNetworkEntry {
+    pub fn is_secured(&self) -> bool {
+        let s = self.security.trim();
+        !s.is_empty() && s != "--" && !s.eq_ignore_ascii_case("open")
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WifiConnectResult {
+    ssid: String,
+    security: String,
+    ok: bool,
+    error_msg: Option<String>,
+    was_saved_attempt: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct ShellModel {
     pub clock_text: String,
@@ -560,7 +589,7 @@ pub struct ShellModel {
     pub battery_present: bool,
     pub battery_status_text: String,
     pub power_profile: String,
-    pub wifi_networks: Vec<(bool, String, u8)>,
+    pub wifi_networks: Vec<WifiNetworkEntry>,
     pub top_light_fg: bool,
     pub top_gradient: bool,
     pub wifi_enabled: bool,
@@ -928,6 +957,8 @@ pub struct ShellState {
     overview_id: Id,
     clipboard_id: Id,
     not_resp_id: Id,
+    confirm_id: Id,
+    wifi_modal_id: Id,
     snap_preview_id: Id,
     toast_ids: Vec<Id>,
     screenshot_preview_id: Id,
@@ -948,6 +979,8 @@ pub struct ShellState {
     switcher_shadow_elem: Option<CachedShadowElem>,
     clipboard_shadow_elem: Option<CachedShadowElem>,
     not_resp_shadow_elem: Option<CachedShadowElem>,
+    confirm_shadow_elem: Option<CachedShadowElem>,
+    wifi_modal_shadow_elem: Option<CachedShadowElem>,
     folder_shadow_elem: Option<CachedShadowElem>,
     topbar_elem: Option<PixelShaderElement>,
     dock_elem: Option<PixelShaderElement>,
@@ -1022,6 +1055,13 @@ pub struct ShellState {
     last_clipboard_hover: Option<usize>,
     pub not_responding: Option<NotRespondingState>,
     last_not_resp_hover: Option<u8>,
+    pub confirm_dialog: Option<ConfirmDialogState>,
+    last_confirm_hover: Option<u8>,
+    pending_confirmed_power: Option<PowerAction>,
+    pending_confirmed_logout: bool,
+    pub wifi_password: Option<WifiPasswordState>,
+    last_wifi_modal_hover: Option<u8>,
+    last_wifi_caret_visible: bool,
     pub pending_focus_window_key: Option<u32>,
     pub pending_clipboard_select: Option<String>,
     pub pending_hot_corner: Option<HotCorner>,
@@ -1036,9 +1076,11 @@ pub struct ShellState {
     last_focused_raw_title: String,
     power_rx: mpsc::Receiver<BatteryInfo>,
     net_rx: mpsc::Receiver<NetworkBarStatus>,
-    wifi_scan_tx: mpsc::Sender<(Option<bool>, Vec<(bool, String, u8)>)>,
-    wifi_scan_rx: mpsc::Receiver<(Option<bool>, Vec<(bool, String, u8)>)>,
+    wifi_scan_tx: mpsc::Sender<(Option<bool>, Vec<WifiNetworkEntry>)>,
+    wifi_scan_rx: mpsc::Receiver<(Option<bool>, Vec<WifiNetworkEntry>)>,
     wifi_scan_in_flight: bool,
+    wifi_connect_tx: mpsc::Sender<WifiConnectResult>,
+    wifi_connect_rx: mpsc::Receiver<WifiConnectResult>,
     power_profile_rx: mpsc::Receiver<String>,
     init_vol_rx: mpsc::Receiver<f32>,
     volume_tx: mpsc::Sender<(f32, Option<bool>)>,
@@ -1117,33 +1159,103 @@ fn spawn_network_watcher(initial: NetworkBarStatus) -> mpsc::Receiver<NetworkBar
     rx
 }
 
-fn scan_wifi_networks_nmcli() -> (Option<bool>, Vec<(bool, String, u8)>) {
+fn unescape_nmcli_field(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            if let Some(next) = chars.next() {
+                out.push(next);
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_nmcli_wifi_list(
+    raw: &str,
+    saved: &std::collections::HashSet<String>,
+) -> Vec<WifiNetworkEntry> {
+    let mut by_ssid: std::collections::HashMap<String, WifiNetworkEntry> =
+        std::collections::HashMap::new();
+    for line in raw.lines() {
+        let mut parts = line.splitn(4, ':');
+        let active = parts.next().is_some_and(|s| s.trim() == "yes");
+        let signal = parts
+            .next()
+            .and_then(|s| s.trim().parse::<u8>().ok())
+            .unwrap_or(0);
+        let security = parts.next().unwrap_or("").trim().to_string();
+        let ssid_raw = parts.next().unwrap_or("").trim();
+        let ssid = unescape_nmcli_field(ssid_raw);
+        if ssid.is_empty() {
+            continue;
+        }
+        let is_saved = saved.contains(&ssid);
+        let entry = WifiNetworkEntry {
+            active,
+            ssid: ssid.clone(),
+            signal,
+            security,
+            saved: is_saved,
+        };
+        match by_ssid.get_mut(&ssid) {
+            Some(existing) => {
+                if (entry.active && !existing.active)
+                    || (entry.active == existing.active && entry.signal > existing.signal)
+                {
+                    *existing = entry;
+                }
+            }
+            None => {
+                by_ssid.insert(ssid, entry);
+            }
+        }
+    }
+    let mut nets: Vec<WifiNetworkEntry> = by_ssid.into_values().collect();
+    nets.sort_by(|a, b| {
+        b.active
+            .cmp(&a.active)
+            .then_with(|| b.signal.cmp(&a.signal))
+            .then_with(|| a.ssid.cmp(&b.ssid))
+    });
+    nets.truncate(8);
+    nets
+}
+
+fn scan_wifi_networks_nmcli() -> (Option<bool>, Vec<WifiNetworkEntry>) {
     let enabled = futures_lite::future::block_on(async {
         let conn = system_bus().await.ok()?;
         let proxy = NetworkManagerProxy::new(&conn).await.ok()?;
         proxy.wireless_enabled().await.ok()
     });
-    let mut nets: Vec<(bool, String, u8)> = Vec::new();
+    let mut saved = std::collections::HashSet::new();
     if let Ok(out) = Command::new("nmcli")
-        .args(["-t", "-f", "ACTIVE,SSID,SIGNAL", "dev", "wifi", "list"])
+        .args(["-t", "-f", "NAME,TYPE", "connection", "show"])
         .output()
     {
         if out.status.success() {
-            let mut seen = std::collections::HashSet::new();
             for line in String::from_utf8_lossy(&out.stdout).lines() {
-                let mut parts = line.splitn(3, ':');
-                let active = parts.next().is_some_and(|s| s == "yes");
-                let ssid = parts.next().unwrap_or("").trim();
-                let sig = parts
-                    .next()
-                    .and_then(|s| s.trim().parse::<u8>().ok())
-                    .unwrap_or(0);
-                if !ssid.is_empty() && seen.insert(ssid.to_string()) {
-                    nets.push((active, ssid.to_string(), sig));
+                if let Some((name, ctype)) = line.rsplit_once(':') {
+                    if ctype.trim() == "802-11-wireless" {
+                        let clean = unescape_nmcli_field(name.trim());
+                        if !clean.is_empty() {
+                            saved.insert(clean);
+                        }
+                    }
                 }
             }
-            nets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
-            nets.truncate(6);
+        }
+    }
+    let mut nets = Vec::new();
+    if let Ok(out) = Command::new("nmcli")
+        .args(["-t", "-f", "ACTIVE,SIGNAL,SECURITY,SSID", "dev", "wifi", "list"])
+        .output()
+    {
+        if out.status.success() {
+            nets = parse_nmcli_wifi_list(&String::from_utf8_lossy(&out.stdout), &saved);
         }
     }
     (enabled, nets)
@@ -1257,6 +1369,7 @@ impl ShellState {
         };
         let net_rx = spawn_network_watcher(init_net);
         let (wifi_scan_tx, wifi_scan_rx) = mpsc::channel();
+        let (wifi_connect_tx, wifi_connect_rx) = mpsc::channel();
         let (power_profile_tx, power_profile_rx) = mpsc::channel();
         if !cfg!(test) {
             let w_tx = wifi_scan_tx.clone();
@@ -1331,6 +1444,8 @@ impl ShellState {
             overview_id: Id::new(),
             clipboard_id: Id::new(),
             not_resp_id: Id::new(),
+            confirm_id: Id::new(),
+            wifi_modal_id: Id::new(),
             snap_preview_id: Id::new(),
             toast_ids: (0..6).map(|_| Id::new()).collect(),
             screenshot_preview_id: Id::new(),
@@ -1351,6 +1466,8 @@ impl ShellState {
             switcher_shadow_elem: None,
             clipboard_shadow_elem: None,
             not_resp_shadow_elem: None,
+            confirm_shadow_elem: None,
+            wifi_modal_shadow_elem: None,
             folder_shadow_elem: None,
             topbar_elem: None,
             dock_elem: None,
@@ -1425,6 +1542,13 @@ impl ShellState {
             last_clipboard_hover: None,
             not_responding: None,
             last_not_resp_hover: None,
+            confirm_dialog: None,
+            last_confirm_hover: None,
+            pending_confirmed_power: None,
+            pending_confirmed_logout: false,
+            wifi_password: None,
+            last_wifi_modal_hover: None,
+            last_wifi_caret_visible: true,
             pending_focus_window_key: None,
             pending_clipboard_select: None,
             pending_hot_corner: None,
@@ -1442,6 +1566,8 @@ impl ShellState {
             wifi_scan_tx,
             wifi_scan_rx,
             wifi_scan_in_flight: false,
+            wifi_connect_tx,
+            wifi_connect_rx,
             power_profile_rx,
             init_vol_rx,
             volume_tx,
@@ -1682,6 +1808,8 @@ impl ShellState {
         self.last_overview_hover = None;
         self.last_clipboard_hover = None;
         self.last_not_resp_hover = None;
+        self.last_confirm_hover = None;
+        self.last_wifi_modal_hover = None;
         self.last_overlay_hovered = false;
         self.hot_corner_enter = None;
         self.lock_auth_rx = None;
@@ -1694,6 +1822,12 @@ impl ShellState {
             if let Some(p) = self.polkit_prompt.take() {
                 self.pending_polkit_cancel = Some(p.cookie);
             }
+        }
+        if self.overlay == ActiveOverlay::ConfirmDialog && next != ActiveOverlay::ConfirmDialog {
+            self.confirm_dialog = None;
+        }
+        if self.overlay == ActiveOverlay::WifiPassword && next != ActiveOverlay::WifiPassword {
+            self.wifi_password = None;
         }
         if self.overlay == ActiveOverlay::ScreenshotSelect && next != ActiveOverlay::ScreenshotSelect {
             self.screenshot_select = None;
@@ -2031,11 +2165,11 @@ impl ShellState {
             items.push(PopupMenuItem::header("Scanning networks..."));
             items.push(PopupMenuItem::separator());
         } else {
-            for (active, ssid, sig) in &self.model.wifi_networks {
-                let prefix = if *active { "✓" } else { "  " };
+            for net in &self.model.wifi_networks {
+                let prefix = if net.active { "✓" } else { "  " };
                 items.push(PopupMenuItem::item(
-                    format!("{prefix} {ssid} ({sig}%)"),
-                    PopupAction::ConnectWifi(ssid.clone()),
+                    format!("{prefix} {} ({}%)", net.ssid, net.signal),
+                    PopupAction::ConnectWifi(net.ssid.clone()),
                 ));
             }
             items.push(PopupMenuItem::separator());
@@ -2221,6 +2355,22 @@ impl ShellState {
         {
             overlay_changed = true;
         }
+        if self.overlay == ActiveOverlay::WifiPassword {
+            self.ui.now = now;
+            let caret_vis = self.ui.caret_visible();
+            if caret_vis != self.last_wifi_caret_visible {
+                self.last_wifi_caret_visible = caret_vis;
+                overlay_changed = true;
+            }
+            if self
+                .wifi_password
+                .as_ref()
+                .and_then(|w| w.shake_start)
+                .is_some_and(|s| now.duration_since(s).as_secs_f32() < 0.45)
+            {
+                overlay_changed = true;
+            }
+        }
         if self.overlay == ActiveOverlay::Launcher {
             self.ui.now = now;
             let caret_vis = self.ui.caret_visible();
@@ -2362,15 +2512,15 @@ impl ShellState {
                     status_changed = true;
                 }
             }
-            if let Some((_, _, sig)) = nets.iter().find(|n| n.0) {
+            if let Some(active) = nets.iter().find(|n| n.active) {
                 let prev_kind = IconKind::wifi_for_signal(
                     self.model.wifi_enabled,
                     self.model.wifi_connected,
                     self.model.wifi_signal_pct,
                 );
-                let next_kind = IconKind::wifi_for_signal(self.model.wifi_enabled, true, *sig);
+                let next_kind = IconKind::wifi_for_signal(self.model.wifi_enabled, true, active.signal);
                 self.model.wifi_connected = true;
-                self.model.wifi_signal_pct = *sig;
+                self.model.wifi_signal_pct = active.signal;
                 if prev_kind != next_kind {
                     self.topbar_dirty = true;
                     status_changed = true;
@@ -2395,6 +2545,40 @@ impl ShellState {
                     ));
                     self.popup_dirty = true;
                 }
+            }
+        }
+        while let Ok(res) = self.wifi_connect_rx.try_recv() {
+            if res.ok {
+                if self.overlay == ActiveOverlay::WifiPassword
+                    && self.wifi_password.as_ref().is_some_and(|w| w.ssid == res.ssid)
+                {
+                    self.wifi_password = None;
+                    self.overlay = ActiveOverlay::None;
+                    self.ui_dirty = true;
+                }
+                self.topbar_dirty = true;
+                status_changed = true;
+            } else if res.was_saved_attempt {
+                self.open_wifi_password_modal(
+                    res.ssid,
+                    res.security,
+                    res.error_msg
+                        .or_else(|| Some("Could not connect with saved credentials".into())),
+                );
+                status_changed = true;
+            } else if self.overlay == ActiveOverlay::WifiPassword
+                && self.wifi_password.as_ref().is_some_and(|w| w.ssid == res.ssid)
+            {
+                if let Some(w) = &mut self.wifi_password {
+                    w.connecting = false;
+                    w.error = Some(
+                        res.error_msg
+                            .unwrap_or_else(|| "Incorrect password or connection failed".into()),
+                    );
+                    w.shake_start = Some(Instant::now());
+                }
+                self.overlay_dirty = true;
+                status_changed = true;
             }
         }
         while let Ok(prof) = self.power_profile_rx.try_recv() {
@@ -2447,6 +2631,19 @@ impl ShellState {
         if dock_changed {
             self.dock_dirty = true;
         }
+        self.ui.now = now;
+        let ui_anim_active = self.ui.any_animations_active() || self.ui.active_switch.is_some();
+        if ui_anim_active {
+            if self.open_menu.is_some() {
+                self.popup_dirty = true;
+            }
+            if matches!(
+                self.overlay,
+                ActiveOverlay::WifiPassword | ActiveOverlay::ControlCenter
+            ) {
+                overlay_changed = true;
+            }
+        }
         if overlay_changed {
             self.overlay_dirty = true;
         }
@@ -2457,6 +2654,7 @@ impl ShellState {
             self.osd_dirty = true;
         }
         dock_changed
+            || ui_anim_active
             || waiting_dwell
             || hot_corner_waiting
             || overlay_changed
@@ -2616,6 +2814,105 @@ impl ShellState {
         }
     }
 
+    pub fn open_confirm_dialog(&mut self, kind: ConfirmDialogKind) {
+        if self.overlay == ActiveOverlay::LockScreen {
+            return;
+        }
+        self.open_menu = None;
+        self.confirm_dialog = Some(ConfirmDialogState { kind });
+        self.last_confirm_hover = None;
+        self.pending_confirmed_power = None;
+        self.pending_confirmed_logout = false;
+        self.overlay = ActiveOverlay::ConfirmDialog;
+        self.overlay_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    pub fn open_wifi_password_modal(
+        &mut self,
+        ssid: String,
+        security: String,
+        error: Option<String>,
+    ) {
+        if self.overlay == ActiveOverlay::LockScreen {
+            return;
+        }
+        self.open_menu = None;
+        let shake_start = error.as_ref().map(|_| Instant::now());
+        self.wifi_password = Some(WifiPasswordState {
+            ssid,
+            security,
+            password: String::new(),
+            show_password: false,
+            connecting: false,
+            error,
+            shake_start,
+        });
+        self.last_wifi_modal_hover = None;
+        self.ui.reset_caret_blink();
+        self.last_wifi_caret_visible = true;
+        self.overlay = ActiveOverlay::WifiPassword;
+        self.overlay_dirty = true;
+        self.ui_dirty = true;
+    }
+
+    pub fn take_confirmed_power_action(&mut self) -> Option<PowerAction> {
+        self.pending_confirmed_power.take()
+    }
+
+    pub fn take_confirmed_logout(&mut self) -> bool {
+        std::mem::take(&mut self.pending_confirmed_logout)
+    }
+
+    fn submit_wifi_password(&mut self) {
+        let Some(modal) = &mut self.wifi_password else {
+            return;
+        };
+        if modal.connecting {
+            return;
+        }
+        if modal.password.is_empty() {
+            modal.error = Some("Password cannot be empty".into());
+            modal.shake_start = Some(Instant::now());
+            self.overlay_dirty = true;
+            return;
+        }
+        modal.connecting = true;
+        modal.error = None;
+        let ssid = modal.ssid.clone();
+        let security = modal.security.clone();
+        let pass = modal.password.clone();
+        self.overlay_dirty = true;
+        if !cfg!(test) {
+            let scan_tx = self.wifi_scan_tx.clone();
+            let conn_tx = self.wifi_connect_tx.clone();
+            std::thread::spawn(move || {
+                let out = Command::new("nmcli")
+                    .args(["dev", "wifi", "connect", &ssid, "password", &pass])
+                    .output();
+                let (ok, error_msg) = match out {
+                    Ok(o) if o.status.success() => (true, None),
+                    Ok(o) => {
+                        let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                        let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                        let msg = if !stderr.is_empty() { stderr } else { stdout };
+                        (false, (!msg.is_empty()).then_some(msg))
+                    }
+                    Err(e) => (false, Some(e.to_string())),
+                };
+                let _ = conn_tx.send(WifiConnectResult {
+                    ssid,
+                    security,
+                    ok,
+                    error_msg,
+                    was_saved_attempt: false,
+                });
+                let res = scan_wifi_networks_nmcli();
+                let _ = scan_tx.send(res);
+            });
+        }
+    }
+
     fn toast_rect(&self, idx: usize) -> Rect {
         let toast_x = (self.output_size.w as f32 - 344.0).max(12.0);
         let toast_y0 = self.layout.topbar.size.h as f32 + 10.0;
@@ -2690,6 +2987,8 @@ impl ShellState {
             | ActiveOverlay::WindowSwitcher
             | ActiveOverlay::ClipboardHistory
             | ActiveOverlay::NotResponding
+            | ActiveOverlay::ConfirmDialog
+            | ActiveOverlay::WifiPassword
             | ActiveOverlay::ScreenshotSelect => return true,
             ActiveOverlay::ControlCenter => {
                 if rects_overlap(rect, self.layout.control_center) {
@@ -4094,9 +4393,25 @@ impl ShellState {
                     | ActiveOverlay::WindowSwitcher
                     | ActiveOverlay::ClipboardHistory
                     | ActiveOverlay::NotResponding
+                    | ActiveOverlay::ConfirmDialog
+                    | ActiveOverlay::WifiPassword
             )
         {
             self.blur_commit.increment();
+        }
+        if self.ui.update_switch_drag(px) {
+            if self
+                .ui
+                .active_switch
+                .as_ref()
+                .is_some_and(|s| s.id.starts_with("popup:"))
+            {
+                self.popup_dirty = true;
+            } else {
+                self.overlay_dirty = true;
+            }
+            self.blur_commit.increment();
+            return true;
         }
         if let Some(menu) = &self.open_menu {
             let ph = menu.item_index_at(px, py);
@@ -4243,6 +4558,44 @@ impl ShellState {
                     self.overlay_dirty = true;
                 }
             }
+            ActiveOverlay::ConfirmDialog => {
+                let cl = ConfirmDialogLayout::compute(
+                    self.output_size.w as f32,
+                    self.output_size.h as f32,
+                );
+                let hov = if cl.cancel_btn.contains(px, py) {
+                    Some(1)
+                } else if cl.confirm_btn.contains(px, py) {
+                    Some(2)
+                } else {
+                    None
+                };
+                if hov != self.last_confirm_hover {
+                    self.last_confirm_hover = hov;
+                    self.overlay_dirty = true;
+                }
+            }
+            ActiveOverlay::WifiPassword => {
+                let wl = WifiModalLayout::compute(
+                    self.output_size.w as f32,
+                    self.output_size.h as f32,
+                );
+                let hov = if wl.close_btn.contains(px, py) {
+                    Some(1)
+                } else if wl.cancel_btn.contains(px, py) {
+                    Some(2)
+                } else if wl.connect_btn.contains(px, py) {
+                    Some(3)
+                } else if wl.toggle_row.contains(px, py) {
+                    Some(4)
+                } else {
+                    None
+                };
+                if hov != self.last_wifi_modal_hover {
+                    self.last_wifi_modal_hover = hov;
+                    self.overlay_dirty = true;
+                }
+            }
         }
 
         if !panels_hidden
@@ -4317,14 +4670,14 @@ impl ShellState {
             || (!panels_hidden && (now_in_top || (self.dock_hide_offset < 18.0 && now_in_dock)))
     }
 
-    pub fn handle_pointer_release(&mut self) {
+    pub fn handle_pointer_release(&mut self, theme: &mut RageTheme) -> Option<ShellClickResult> {
         if self.overlay == ActiveOverlay::ScreenshotSelect {
             let out_w = self.output_size.w.max(1) as f32;
             let out_h = self.output_size.h.max(1) as f32;
             if let Some(sel) = &mut self.screenshot_select {
                 if sel.active_handle.take().is_some() {
                     self.overlay_dirty = true;
-                    return;
+                    return None;
                 }
                 if sel.mode == ScreenshotSelectMode::Region && sel.drag_start.is_some() {
                     let finalized = sel
@@ -4338,11 +4691,82 @@ impl ShellState {
                     self.overlay_dirty = true;
                 }
             }
-            return;
+            return None;
         }
         if self.dock_pressed_idx.take().is_some() {
             self.dock_dirty = true;
             self.blur_commit.increment();
+        }
+        if let Some((sw_id, new_checked, changed)) = self.ui.finish_switch_drag() {
+            let mut out_click = None;
+            if sw_id == "wifi_modal:show_pass" {
+                if let Some(w) = &mut self.wifi_password {
+                    if changed {
+                        w.show_password = new_checked;
+                    }
+                }
+                self.overlay_dirty = true;
+            } else if sw_id.starts_with("cc_sub:") {
+                if changed {
+                    match self.cc_subpanel {
+                        ControlCenterSubpanel::Wifi => {
+                            self.model.wifi_enabled = new_checked;
+                            if !cfg!(test) {
+                                std::thread::spawn(move || {
+                                    let _ = futures_lite::future::block_on(set_wifi_enabled_dbus(
+                                        new_checked,
+                                    ));
+                                });
+                            }
+                        }
+                        ControlCenterSubpanel::Bluetooth => {
+                            self.model.bluetooth_enabled = new_checked;
+                            if !cfg!(test) {
+                                std::thread::spawn(move || {
+                                    let _ = futures_lite::future::block_on(
+                                        set_bluetooth_powered_dbus(new_checked),
+                                    );
+                                });
+                            }
+                        }
+                        ControlCenterSubpanel::Sound => {
+                            self.model.volume = if new_checked { 0.60 } else { 0.0 };
+                        }
+                        ControlCenterSubpanel::Main => {}
+                    }
+                    self.topbar_dirty = true;
+                }
+                self.overlay_dirty = true;
+            } else if let Some(rest) = sw_id.strip_prefix("popup:") {
+                if changed {
+                    if let Some((tag, idx_str)) = rest.rsplit_once(':') {
+                        if let Ok(idx) = idx_str.parse::<usize>() {
+                            if let Some(menu) = self.open_menu.clone() {
+                                if menu.tag == tag {
+                                    if let Some(item) = menu.items.get(idx) {
+                                        let click = self.execute_popup_action(item.action.clone(), theme);
+                                        if let Some(items) = self.rebuild_open_popup_for_tag(&menu.tag) {
+                                            self.open_menu = Some(PopupMenu::new(
+                                                menu.tag,
+                                                menu.rect.x,
+                                                menu.rect.y,
+                                                menu.rect.w,
+                                                self.output_size,
+                                                items,
+                                            ));
+                                        }
+                                        self.topbar_dirty = true;
+                                        out_click = Some(click);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.popup_dirty = true;
+            }
+            self.blur_commit.increment();
+            return out_click;
         }
         if self.ui.pressed_id.is_some() || self.ui.active_slider_id.is_some() {
             if self.ui.active_slider_id.is_some() && self.overlay == ActiveOverlay::ControlCenter {
@@ -4353,6 +4777,7 @@ impl ShellState {
             self.ui_dirty = true;
             self.blur_commit.increment();
         }
+        None
     }
 
     pub fn handle_pointer_axis(&mut self, delta_y: f64) -> bool {
@@ -4664,6 +5089,68 @@ impl ShellState {
             return res;
         }
 
+        if self.overlay == ActiveOverlay::ConfirmDialog {
+            let cl = ConfirmDialogLayout::compute(
+                self.output_size.w as f32,
+                self.output_size.h as f32,
+            );
+            let mut res = ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+            if cl.confirm_btn.contains(px, py) {
+                if let Some(dialog) = self.confirm_dialog.take() {
+                    match dialog.kind {
+                        ConfirmDialogKind::Restart => res.power_action = Some(PowerAction::Restart),
+                        ConfirmDialogKind::PowerOff => res.power_action = Some(PowerAction::PowerOff),
+                        ConfirmDialogKind::Logout => res.logout = true,
+                    }
+                }
+                self.overlay = ActiveOverlay::None;
+                self.ui_dirty = true;
+            } else if cl.cancel_btn.contains(px, py) || !cl.panel_rect.contains(px, py) {
+                self.confirm_dialog = None;
+                self.overlay = ActiveOverlay::None;
+                self.ui_dirty = true;
+            }
+            return res;
+        }
+
+        if self.overlay == ActiveOverlay::WifiPassword {
+            let wl = WifiModalLayout::compute(
+                self.output_size.w as f32,
+                self.output_size.h as f32,
+            );
+            let connecting = self.wifi_password.as_ref().is_some_and(|w| w.connecting);
+            if wl.close_btn.contains(px, py)
+                || wl.cancel_btn.contains(px, py)
+                || (!connecting && !wl.panel_rect.contains(px, py))
+            {
+                if !connecting {
+                    self.wifi_password = None;
+                    self.overlay = ActiveOverlay::None;
+                    self.ui_dirty = true;
+                }
+            } else if wl.toggle_switch.contains(px, py) {
+                let checked = self.wifi_password.as_ref().is_some_and(|w| w.show_password);
+                self.ui
+                    .begin_switch_drag("wifi_modal:show_pass", wl.toggle_switch, checked, px);
+                self.overlay_dirty = true;
+            } else if wl.toggle_row.contains(px, py) {
+                if let Some(w) = &mut self.wifi_password {
+                    w.show_password = !w.show_password;
+                    self.ui.now = Instant::now();
+                    self.overlay_dirty = true;
+                }
+            } else if wl.connect_btn.contains(px, py) {
+                self.submit_wifi_password();
+            }
+            return ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+        }
+
         if self.overlay == ActiveOverlay::WindowSwitcher {
             let sl = SwitcherLayout::compute(
                 self.output_size.w as f32,
@@ -4759,8 +5246,34 @@ impl ShellState {
         // Open floating PopupMenu gets priority over panels underneath
         let mut dismissed_menu_tag: Option<String> = None;
         if let Some(menu) = self.open_menu.clone() {
-            if let Some(item) = menu.item_at(px, py) {
+            if let Some(item_idx) = menu.item_index_at(px, py) {
+                let item = &menu.items[item_idx];
                 let action = item.action.clone();
+                if let Some(on) = item.toggle_state {
+                    let y_off: f32 = 6.0 + menu.items[..item_idx].iter().map(popup_item_height).sum::<f32>();
+                    let row_h = popup_item_height(item);
+                    let tw_track = 36.0_f32;
+                    let th_track = 20.0_f32;
+                    let sw_rect = Rect::new(
+                        menu.rect.x + menu.rect.w - 15.0 - tw_track,
+                        menu.rect.y + y_off + (row_h - th_track) * 0.5,
+                        tw_track,
+                        th_track,
+                    );
+                    if sw_rect.contains(px, py) {
+                        self.ui.begin_switch_drag(
+                            &format!("popup:{}:{item_idx}", menu.tag),
+                            sw_rect,
+                            on,
+                            px,
+                        );
+                        self.popup_dirty = true;
+                        return ShellClickResult {
+                            consumed: true,
+                            ..Default::default()
+                        };
+                    }
+                }
                 let is_toggle = item.toggle_state.is_some();
                 let res = self.execute_popup_action(action, theme);
                 if is_toggle {
@@ -4920,7 +5433,7 @@ impl ShellState {
                     PopupMenuItem::item("Restart...", PopupAction::Restart),
                     PopupMenuItem::destructive("Shut Down...", PopupAction::PowerOff),
                     PopupMenuItem::separator(),
-                    PopupMenuItem::destructive("Log Out", PopupAction::Logout),
+                    PopupMenuItem::destructive("Log Out...", PopupAction::Logout),
                 ];
                 self.open_menu = Some(PopupMenu::new("user", reg.user_btn.x, top_y, 200.0, self.output_size, items));
             } else if reg.kbd_btn.contains(px, py) {
@@ -5434,16 +5947,27 @@ impl ShellState {
                 if reg.sub_back.contains(lx, ly) {
                     self.cc_subpanel = ControlCenterSubpanel::Main;
                 } else if reg.sub_primary_toggle.contains(lx, ly) {
-                    match self.cc_subpanel {
-                        ControlCenterSubpanel::Wifi => self.model.wifi_enabled = !self.model.wifi_enabled,
-                        ControlCenterSubpanel::Bluetooth => {
-                            self.model.bluetooth_enabled = !self.model.bluetooth_enabled
-                        }
-                        ControlCenterSubpanel::Sound => {
-                            self.model.volume = if self.model.volume > 0.01 { 0.0 } else { 0.60 };
-                        }
-                        ControlCenterSubpanel::Main => {}
-                    }
+                    let enabled = match self.cc_subpanel {
+                        ControlCenterSubpanel::Wifi => self.model.wifi_enabled,
+                        ControlCenterSubpanel::Bluetooth => self.model.bluetooth_enabled,
+                        ControlCenterSubpanel::Sound => self.model.volume > 0.01,
+                        ControlCenterSubpanel::Main => false,
+                    };
+                    let cc_rect = self.layout.control_center;
+                    let global_tr = Rect::new(
+                        cc_rect.loc.x as f32 + reg.sub_primary_toggle.x,
+                        cc_rect.loc.y as f32 + reg.sub_primary_toggle.y,
+                        reg.sub_primary_toggle.w,
+                        reg.sub_primary_toggle.h,
+                    );
+                    self.ui.begin_switch_drag(
+                        &format!("cc_sub:{:?}", self.cc_subpanel),
+                        global_tr,
+                        enabled,
+                        px,
+                    );
+                    self.overlay_dirty = true;
+                    return res;
                 } else if reg.sub_open_settings.contains(lx, ly) {
                     let tab = match self.cc_subpanel {
                         ControlCenterSubpanel::Wifi => "wifi",
@@ -5884,14 +6408,61 @@ impl ShellState {
                 }
             }
             PopupAction::ConnectWifi(ssid) => {
+                let entry = self
+                    .model
+                    .wifi_networks
+                    .iter()
+                    .find(|n| n.ssid == ssid)
+                    .cloned();
+                if entry.as_ref().is_some_and(|e| e.active) {
+                    return ShellClickResult {
+                        consumed: true,
+                        ..Default::default()
+                    };
+                }
+                if let Some(e) = &entry {
+                    if e.is_secured() && !e.saved {
+                        self.open_wifi_password_modal(e.ssid.clone(), e.security.clone(), None);
+                        return ShellClickResult {
+                            consumed: true,
+                            ..Default::default()
+                        };
+                    }
+                }
+                let security = entry.as_ref().map(|e| e.security.clone()).unwrap_or_default();
+                let was_saved_attempt = entry.as_ref().is_some_and(|e| e.is_secured() && e.saved);
                 if !cfg!(test) {
-                    let tx = self.wifi_scan_tx.clone();
+                    let scan_tx = self.wifi_scan_tx.clone();
+                    let conn_tx = self.wifi_connect_tx.clone();
                     std::thread::spawn(move || {
-                        let _ = Command::new("nmcli")
-                            .args(["dev", "wifi", "connect", &ssid])
-                            .output();
+                        let out = if was_saved_attempt {
+                            Command::new("nmcli")
+                                .args(["connection", "up", &ssid])
+                                .output()
+                        } else {
+                            Command::new("nmcli")
+                                .args(["dev", "wifi", "connect", &ssid])
+                                .output()
+                        };
+                        let (ok, error_msg) = match out {
+                            Ok(o) if o.status.success() => (true, None),
+                            Ok(o) => {
+                                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
+                                let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
+                                let msg = if !stderr.is_empty() { stderr } else { stdout };
+                                (false, (!msg.is_empty()).then_some(msg))
+                            }
+                            Err(e) => (false, Some(e.to_string())),
+                        };
+                        let _ = conn_tx.send(WifiConnectResult {
+                            ssid,
+                            security,
+                            ok,
+                            error_msg,
+                            was_saved_attempt,
+                        });
                         let res = scan_wifi_networks_nmcli();
-                        let _ = tx.send(res);
+                        let _ = scan_tx.send(res);
                     });
                 }
                 self.topbar_dirty = true;
@@ -6019,21 +6590,27 @@ impl ShellState {
                 power_action: Some(PowerAction::Sleep),
                 ..Default::default()
             },
-            PopupAction::Restart => ShellClickResult {
-                consumed: true,
-                power_action: Some(PowerAction::Restart),
-                ..Default::default()
-            },
-            PopupAction::PowerOff => ShellClickResult {
-                consumed: true,
-                power_action: Some(PowerAction::PowerOff),
-                ..Default::default()
-            },
-            PopupAction::Logout => ShellClickResult {
-                consumed: true,
-                logout: true,
-                ..Default::default()
-            },
+            PopupAction::Restart => {
+                self.open_confirm_dialog(ConfirmDialogKind::Restart);
+                ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
+            PopupAction::PowerOff => {
+                self.open_confirm_dialog(ConfirmDialogKind::PowerOff);
+                ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
+            PopupAction::Logout => {
+                self.open_confirm_dialog(ConfirmDialogKind::Logout);
+                ShellClickResult {
+                    consumed: true,
+                    ..Default::default()
+                }
+            }
             PopupAction::Noop => ShellClickResult {
                 consumed: true,
                 ..Default::default()
@@ -6293,6 +6870,61 @@ impl ShellState {
                 }
                 true
             }
+            ActiveOverlay::ConfirmDialog => {
+                if sym == keysyms::KEY_Escape.into() {
+                    self.confirm_dialog = None;
+                    self.overlay = ActiveOverlay::None;
+                    self.ui_dirty = true;
+                } else if sym == keysyms::KEY_Return.into() || sym == keysyms::KEY_KP_Enter.into() {
+                    if let Some(dialog) = self.confirm_dialog.take() {
+                        match dialog.kind {
+                            ConfirmDialogKind::Restart => {
+                                self.pending_confirmed_power = Some(PowerAction::Restart);
+                            }
+                            ConfirmDialogKind::PowerOff => {
+                                self.pending_confirmed_power = Some(PowerAction::PowerOff);
+                            }
+                            ConfirmDialogKind::Logout => {
+                                self.pending_confirmed_logout = true;
+                            }
+                        }
+                    }
+                    self.overlay = ActiveOverlay::None;
+                    self.ui_dirty = true;
+                }
+                true
+            }
+            ActiveOverlay::WifiPassword => {
+                let connecting = self.wifi_password.as_ref().is_some_and(|w| w.connecting);
+                if sym == keysyms::KEY_Escape.into() {
+                    if !connecting {
+                        self.wifi_password = None;
+                        self.overlay = ActiveOverlay::None;
+                        self.ui_dirty = true;
+                    }
+                } else if sym == keysyms::KEY_Return.into() || sym == keysyms::KEY_KP_Enter.into() {
+                    self.submit_wifi_password();
+                } else if !connecting {
+                    if sym == keysyms::KEY_BackSpace.into() {
+                        if let Some(w) = &mut self.wifi_password {
+                            w.password.pop();
+                            w.error = None;
+                        }
+                        self.ui.reset_caret_blink();
+                        self.last_wifi_caret_visible = true;
+                        self.overlay_dirty = true;
+                    } else if let Some(c) = ch.filter(|c| !c.is_control()) {
+                        if let Some(w) = &mut self.wifi_password {
+                            w.password.push(c);
+                            w.error = None;
+                        }
+                        self.ui.reset_caret_blink();
+                        self.last_wifi_caret_visible = true;
+                        self.overlay_dirty = true;
+                    }
+                }
+                true
+            }
         }
     }
 
@@ -6370,7 +7002,7 @@ impl ShellState {
                         Uniform::new("u_contact", 0.70_f32),
                     ]);
                 }
-                render_popup_menu_buffer(menu, theme, &mut self.fonts, self.ui.pointer_x, self.ui.pointer_y)
+                render_popup_menu_buffer(menu, &self.ui, theme, &mut self.fonts, self.ui.pointer_x, self.ui.pointer_y)
             });
             self.popup_dirty = false;
         }
@@ -6421,6 +7053,29 @@ impl ShellState {
                         out_h,
                         nr,
                         self.last_not_resp_hover,
+                        theme,
+                        &mut self.fonts,
+                    )
+                }),
+                ActiveOverlay::ConfirmDialog => self.confirm_dialog.as_ref().map(|cd| {
+                    render_confirm_dialog_buffer(
+                        out_w,
+                        out_h,
+                        cd,
+                        self.last_confirm_hover,
+                        theme,
+                        &mut self.fonts,
+                    )
+                }),
+                ActiveOverlay::WifiPassword => self.wifi_password.as_ref().map(|wm| {
+                    render_wifi_modal_buffer(
+                        out_w,
+                        out_h,
+                        wm,
+                        self.last_wifi_modal_hover,
+                        self.last_wifi_caret_visible,
+                        self.ui.now,
+                        &self.ui,
                         theme,
                         &mut self.fonts,
                     )
@@ -7181,6 +7836,78 @@ impl ShellState {
                     out.push(ShellRenderElement::Glass(sh));
                 }
             }
+            ActiveOverlay::ConfirmDialog => {
+                let cl = ConfirmDialogLayout::compute(
+                    self.output_size.w as f32,
+                    self.output_size.h as f32,
+                );
+                let area = Rectangle::new(
+                    (cl.panel_rect.x.round() as i32, cl.panel_rect.y.round() as i32).into(),
+                    (cl.panel_rect.w.round() as i32, cl.panel_rect.h.round() as i32).into(),
+                );
+                if let Some(el) = self.make_frosted_panel(
+                    self.confirm_id.clone(),
+                    area,
+                    popup_tint,
+                    no_border,
+                    24.0,
+                    0.0,
+                    panel_optics,
+                    panel_lens,
+                    BackdropTier::Medium,
+                    None,
+                ) {
+                    out.push(el);
+                }
+                if let Some(prog) = self.shaders.as_ref().map(|s| s.drop_shadow.clone()) {
+                    let sh = sync_cached_shadow(
+                        &mut self.confirm_shadow_elem,
+                        &prog,
+                        expand_rect(area, 22, 6),
+                        24.0,
+                        22.0,
+                        0.44,
+                        0.68,
+                    );
+                    out.push(ShellRenderElement::Glass(sh));
+                }
+            }
+            ActiveOverlay::WifiPassword => {
+                let wl = WifiModalLayout::compute(
+                    self.output_size.w as f32,
+                    self.output_size.h as f32,
+                );
+                let area = Rectangle::new(
+                    (wl.panel_rect.x.round() as i32, wl.panel_rect.y.round() as i32).into(),
+                    (wl.panel_rect.w.round() as i32, wl.panel_rect.h.round() as i32).into(),
+                );
+                if let Some(el) = self.make_frosted_panel(
+                    self.wifi_modal_id.clone(),
+                    area,
+                    popup_tint,
+                    no_border,
+                    26.0,
+                    0.0,
+                    panel_optics,
+                    panel_lens,
+                    BackdropTier::Medium,
+                    None,
+                ) {
+                    out.push(el);
+                }
+                if let Some(prog) = self.shaders.as_ref().map(|s| s.drop_shadow.clone()) {
+                    let sh = sync_cached_shadow(
+                        &mut self.wifi_modal_shadow_elem,
+                        &prog,
+                        expand_rect(area, 24, 8),
+                        26.0,
+                        24.0,
+                        0.46,
+                        0.70,
+                    );
+                    out.push(ShellRenderElement::Glass(sh));
+                }
+            }
             ActiveOverlay::ControlCenter => {
                 if let Some(el) = self.make_frosted_panel(
                     self.cc_id.clone(),
@@ -7871,7 +8598,7 @@ mod tests {
         let press = shell.handle_pointer_press_masked(120.0, 180.0, false, &mut theme, false);
         assert!(press.consumed);
         assert!(shell.handle_pointer_motion(420.0, 380.0, &theme, false));
-        shell.handle_pointer_release();
+        shell.handle_pointer_release(&mut theme);
 
         // Release locks an adjustable selection box with 8 handles instead of immediately closing.
         assert_eq!(shell.overlay, ActiveOverlay::ScreenshotSelect);
@@ -7890,7 +8617,7 @@ mod tests {
         );
         shell.handle_pointer_press_masked(420.0, 380.0, false, &mut theme, false);
         shell.handle_pointer_motion(470.0, 410.0, &theme, false);
-        shell.handle_pointer_release();
+        shell.handle_pointer_release(&mut theme);
         assert!(shell.handle_overlay_key(keysyms::KEY_Right.into(), None));
 
         // Enter commits final adjusted crop.
@@ -8457,7 +9184,7 @@ mod tests {
         assert_eq!(menu.item_index_at(140.0, 106.0 + 10.0), None);
         assert_eq!(menu.item_index_at(140.0, 106.0 + 26.0 + 10.0), Some(1));
         assert_eq!(menu.item_index_at(140.0, 106.0 + 52.0 + 10.0), None);
-        let _buf = render_popup_menu_buffer(&menu, &theme, &mut shell.fonts, 140.0, 106.0 + 36.0);
+        let _buf = render_popup_menu_buffer(&menu, &shell.ui, &theme, &mut shell.fonts, 140.0, 106.0 + 36.0);
     }
 
     #[test]
@@ -8548,6 +9275,9 @@ mod tests {
             &mut theme,
         );
         assert!(toggle_res.consumed);
+        assert!(shell.ui.active_switch.is_some(), "pressing switch pill should start drag/lift");
+        assert!(shell.model.wifi_enabled, "wifi should remain until pointer release");
+        shell.handle_pointer_release(&mut theme);
         assert!(!shell.model.wifi_enabled);
         let updated_menu = shell.open_menu.as_ref().expect("toggle keeps wifi popover open");
         assert_eq!(updated_menu.items[0].toggle_state, Some(false));
@@ -8580,6 +9310,142 @@ mod tests {
             shell.open_menu.as_ref().unwrap().items[pct_idx].toggle_state,
             Some(true)
         );
+    }
+
+    #[test]
+    fn power_and_logout_menu_items_require_confirmation_dialog() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+
+        // Restart popup action opens ConfirmDialog instead of immediate reboot
+        let res = shell.execute_popup_action(PopupAction::Restart, &mut theme);
+        assert!(res.consumed);
+        assert!(res.power_action.is_none());
+        assert_eq!(shell.overlay, ActiveOverlay::ConfirmDialog);
+        assert_eq!(
+            shell.confirm_dialog.as_ref().map(|d| d.kind),
+            Some(ConfirmDialogKind::Restart)
+        );
+
+        // Cancel button aborts without emitting PowerAction
+        let cl = ConfirmDialogLayout::compute(1280.0, 800.0);
+        let cancel = shell.handle_pointer_press(
+            cl.cancel_btn.x + 10.0,
+            cl.cancel_btn.y + 10.0,
+            false,
+            &mut theme,
+        );
+        assert!(cancel.consumed);
+        assert!(cancel.power_action.is_none());
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+
+        // Shut Down opens destructive ConfirmDialog and clicking confirm returns PowerOff
+        let res_off = shell.execute_popup_action(PopupAction::PowerOff, &mut theme);
+        assert!(res_off.power_action.is_none());
+        assert_eq!(shell.overlay, ActiveOverlay::ConfirmDialog);
+        assert!(shell.confirm_dialog.as_ref().unwrap().is_destructive());
+        let confirm = shell.handle_pointer_press(
+            cl.confirm_btn.x + 10.0,
+            cl.confirm_btn.y + 10.0,
+            false,
+            &mut theme,
+        );
+        assert_eq!(confirm.power_action, Some(PowerAction::PowerOff));
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+
+        // Log Out confirms via Return key and Escape dismisses
+        let res_lo = shell.execute_popup_action(PopupAction::Logout, &mut theme);
+        assert!(!res_lo.logout);
+        assert_eq!(shell.overlay, ActiveOverlay::ConfirmDialog);
+        assert!(shell.handle_overlay_key(keysyms::KEY_Return.into(), Some('\r')));
+        assert!(shell.take_confirmed_logout());
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+
+        shell.open_confirm_dialog(ConfirmDialogKind::Restart);
+        assert!(shell.handle_overlay_key(keysyms::KEY_Escape.into(), None));
+        assert!(shell.take_confirmed_power_action().is_none());
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+    }
+
+    #[test]
+    fn wifi_connect_opens_password_modal_for_unsaved_secured_network() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.model.wifi_networks = vec![
+            WifiNetworkEntry {
+                active: false,
+                ssid: "Home_5G".into(),
+                signal: 88,
+                security: "WPA2".into(),
+                saved: false,
+            },
+            WifiNetworkEntry {
+                active: false,
+                ssid: "Cafe_Free".into(),
+                signal: 72,
+                security: "--".into(),
+                saved: false,
+            },
+        ];
+
+        // Open network does not open password modal
+        shell.execute_popup_action(PopupAction::ConnectWifi("Cafe_Free".into()), &mut theme);
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+
+        // Unsaved WPA2 network opens WifiPassword modal
+        shell.execute_popup_action(PopupAction::ConnectWifi("Home_5G".into()), &mut theme);
+        assert_eq!(shell.overlay, ActiveOverlay::WifiPassword);
+        assert_eq!(
+            shell.wifi_password.as_ref().map(|w| w.ssid.as_str()),
+            Some("Home_5G")
+        );
+
+        // Toggle show_password by label, and verify switch press-hold lifts without immediate flip until release
+        let wl = WifiModalLayout::compute(1280.0, 800.0);
+        shell.handle_pointer_press(wl.toggle_row.x + 12.0, wl.toggle_row.y + 8.0, false, &mut theme);
+        assert!(shell.wifi_password.as_ref().unwrap().show_password);
+        shell.handle_pointer_press(
+            wl.toggle_switch.x + wl.toggle_switch.w * 0.5,
+            wl.toggle_switch.y + wl.toggle_switch.h * 0.5,
+            false,
+            &mut theme,
+        );
+        assert!(shell.ui.active_switch.is_some());
+        assert!(shell.wifi_password.as_ref().unwrap().show_password);
+        shell.handle_pointer_release(&mut theme);
+        assert!(!shell.wifi_password.as_ref().unwrap().show_password);
+        shell.handle_pointer_press(wl.toggle_row.x + 12.0, wl.toggle_row.y + 8.0, false, &mut theme);
+        assert!(shell.wifi_password.as_ref().unwrap().show_password);
+        shell.handle_overlay_key(keysyms::KEY_a.into(), Some('s'));
+        shell.handle_overlay_key(keysyms::KEY_b.into(), Some('e'));
+        shell.handle_overlay_key(keysyms::KEY_c.into(), Some('c'));
+        shell.handle_overlay_key(keysyms::KEY_Return.into(), Some('\r'));
+        assert_eq!(shell.wifi_password.as_ref().unwrap().password, "sec");
+        assert!(shell.wifi_password.as_ref().unwrap().connecting);
+
+        // Close via Close button when not connecting
+        shell.wifi_password.as_mut().unwrap().connecting = false;
+        shell.handle_pointer_press(wl.close_btn.x + 12.0, wl.close_btn.y + 12.0, false, &mut theme);
+        assert_eq!(shell.overlay, ActiveOverlay::None);
+        assert!(shell.wifi_password.is_none());
+    }
+
+    #[test]
+    fn parse_nmcli_wifi_list_handles_colons_security_and_saved_profiles() {
+        let raw = "yes:90:WPA2:Home\\:Net\nno:65:WPA2 WPA3:Office_5G\nno:40:--:Cafe_Free\n";
+        let mut saved = std::collections::HashSet::new();
+        saved.insert("Home:Net".to_string());
+        let nets = parse_nmcli_wifi_list(raw, &saved);
+        assert_eq!(nets.len(), 3);
+        assert_eq!(nets[0].ssid, "Home:Net");
+        assert!(nets[0].active);
+        assert!(nets[0].saved);
+        assert!(nets[0].is_secured());
+        assert_eq!(nets[1].ssid, "Office_5G");
+        assert!(!nets[1].saved);
+        assert!(nets[1].is_secured());
+        assert_eq!(nets[2].ssid, "Cafe_Free");
+        assert!(!nets[2].is_secured());
     }
 }
 

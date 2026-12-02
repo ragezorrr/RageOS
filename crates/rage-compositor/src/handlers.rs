@@ -1228,6 +1228,7 @@ impl RageState {
             }
         }
         self.flush_polkit_actions(serial);
+        self.flush_shell_dialog_actions(serial);
         self.flush_screenshot_selection(serial);
         click.consumed
     }
@@ -1374,7 +1375,12 @@ impl RageState {
                 }
             }
         } else if state == ButtonState::Released {
-            self.shell.handle_pointer_release();
+            let mut theme = self.theme.clone();
+            let release_click = self.shell.handle_pointer_release(&mut theme);
+            self.theme = theme;
+            if let Some(click) = release_click {
+                self.apply_shell_click(click, serial, socket_name);
+            }
             self.flush_screenshot_selection(serial);
             if self.session_locked || self.shell_pointer_capture {
                 self.shell_pointer_capture = false;

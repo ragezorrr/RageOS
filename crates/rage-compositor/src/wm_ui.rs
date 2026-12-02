@@ -1,8 +1,13 @@
 //! Pure-Rust Liquid Glass overlays for window switching, overview/workspaces,
-//! clipboard history, and unresponsive-client prompts.
+//! clipboard history, unresponsive-client prompts, confirmation dialogs, and modals.
 
-use rage_theme::{RageTheme, ThemeMode};
-use rage_ui::{draw_desktop_app_icon, draw_glyph_icon, Canvas, FontCache, IconKind, Rect};
+use std::time::Instant;
+
+use rage_theme::{Color, RageTheme, ThemeMode};
+use rage_ui::{
+    draw_animated_switch, draw_desktop_app_icon, draw_glyph_icon, Canvas, FontCache, IconKind,
+    Rect, UiInteraction,
+};
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
     utils::Transform,
@@ -609,7 +614,6 @@ pub fn render_not_responding_buffer(
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     let mut canvas = Canvas::new(w, h, &mut pixels);
     let palette = theme.palette();
-    let white = rage_theme::Color::from_rgb_hex(0xFFFFFF);
 
     let title_app = fonts.elide_text(&state.title, w as f32 - 140.0, 14.5, true);
     let heading = format!("\"{title_app}\" is not responding");
@@ -625,69 +629,559 @@ pub fn render_not_responding_buffer(
 
     let is_dark = matches!(theme.mode, ThemeMode::Dark);
     let wr = layout.wait_btn;
-    let wr_rad = wr.h * 0.5;
-    let wait_hov = hovered_btn == Some(1);
-    let wait_bg = if is_dark {
-        rage_theme::Color::from_rgba8(135, 135, 140, if wait_hov { 112 } else { 89 })
-    } else if wait_hov {
-        rage_theme::Color::from_rgba8(242, 242, 246, 196)
-    } else {
-        rage_theme::Color::from_rgba8(252, 252, 252, 168)
-    };
-    canvas.fill_rounded_rect(wr.x - r.x, wr.y - r.y, wr.w, wr.h, wr_rad, wait_bg);
-    canvas.stroke_rounded_rect(
-        wr.x - r.x,
-        wr.y - r.y,
-        wr.w,
-        wr.h,
-        wr_rad,
-        0.75,
-        rage_theme::Color::from_rgba8(0, 0, 0, if is_dark { 51 } else { 18 }),
-    );
-    canvas.stroke_rounded_rect(
-        wr.x - r.x + 0.5,
-        wr.y - r.y + 0.5,
-        wr.w - 1.0,
-        wr.h - 1.0,
-        wr_rad - 0.5,
-        0.75,
-        white.with_alpha(if is_dark { 0.24 } else { 0.72 }),
-    );
-    let wlbl = fonts.measure_width_bold("Wait", 13.0);
-    canvas.draw_text_bold(
+    draw_frosted_action_pill(
+        &mut canvas,
         fonts,
+        Rect::new(wr.x - r.x, wr.y - r.y, wr.w, wr.h),
         "Wait",
-        (wr.x - r.x) + (wr.w - wlbl) * 0.5,
-        (wr.y - r.y) + 20.5,
         13.0,
+        hovered_btn == Some(1),
+        is_dark,
         palette.text_primary,
     );
 
     let fr = layout.force_quit_btn;
-    let fr_rad = fr.h * 0.5;
-    let red = if hovered_btn == Some(2) {
-        palette.destructive.with_alpha(0.90)
-    } else {
-        palette.destructive
-    };
-    canvas.fill_rounded_rect(fr.x - r.x, fr.y - r.y, fr.w, fr.h, fr_rad, red);
-    canvas.stroke_rounded_rect(
-        fr.x - r.x + 0.5,
-        fr.y - r.y + 0.5,
-        fr.w - 1.0,
-        fr.h - 1.0,
-        fr_rad - 0.5,
-        0.75,
-        white.with_alpha(0.32),
+    draw_solid_action_pill(
+        &mut canvas,
+        fonts,
+        Rect::new(fr.x - r.x, fr.y - r.y, fr.w, fr.h),
+        "Force Quit",
+        13.0,
+        hovered_btn == Some(2),
+        palette.destructive,
+        true,
     );
-    let flbl = fonts.measure_width_bold("Force Quit", 13.0);
+
+    let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+    (r, buf)
+}
+
+fn draw_frosted_action_pill(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    local: Rect,
+    label: &str,
+    font_size: f32,
+    hovered: bool,
+    is_dark: bool,
+    text_color: Color,
+) {
+    let white = Color::from_rgb_hex(0xFFFFFF);
+    let rad = local.h * 0.5;
+    let bg = if is_dark {
+        Color::from_rgba8(135, 135, 140, if hovered { 118 } else { 89 })
+    } else if hovered {
+        Color::from_rgba8(242, 242, 246, 206)
+    } else {
+        Color::from_rgba8(252, 252, 252, 168)
+    };
+    canvas.fill_rounded_rect(local.x, local.y, local.w, local.h, rad, bg);
+    canvas.stroke_rounded_rect(
+        local.x,
+        local.y,
+        local.w,
+        local.h,
+        rad,
+        0.75,
+        Color::from_rgba8(0, 0, 0, if is_dark { 51 } else { 18 }),
+    );
+    canvas.stroke_rounded_rect(
+        local.x + 0.5,
+        local.y + 0.5,
+        local.w - 1.0,
+        local.h - 1.0,
+        (rad - 0.5).max(0.5),
+        0.75,
+        white.with_alpha(if is_dark { 0.24 } else { 0.72 }),
+    );
+    if !label.is_empty() {
+        let lw = fonts.measure_width_bold(label, font_size);
+        canvas.draw_text_bold(
+            fonts,
+            label,
+            local.x + (local.w - lw) * 0.5,
+            local.y + local.h * 0.5 + font_size * 0.36,
+            font_size,
+            text_color,
+        );
+    }
+}
+
+fn draw_solid_action_pill(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    local: Rect,
+    label: &str,
+    font_size: f32,
+    hovered: bool,
+    base_color: Color,
+    enabled: bool,
+) {
+    let white = Color::from_rgb_hex(0xFFFFFF);
+    let rad = local.h * 0.5;
+    let fill = if !enabled {
+        base_color.with_alpha(0.55)
+    } else if hovered {
+        base_color.with_alpha(0.90)
+    } else {
+        base_color
+    };
+    canvas.fill_rounded_rect(local.x, local.y, local.w, local.h, rad, fill);
+    canvas.stroke_rounded_rect(
+        local.x + 0.5,
+        local.y + 0.5,
+        local.w - 1.0,
+        local.h - 1.0,
+        (rad - 0.5).max(0.5),
+        0.75,
+        white.with_alpha(if enabled { 0.32 } else { 0.16 }),
+    );
+    let lw = fonts.measure_width_bold(label, font_size);
     canvas.draw_text_bold(
         fonts,
-        "Force Quit",
-        (fr.x - r.x) + (fr.w - flbl) * 0.5,
-        (fr.y - r.y) + 20.5,
+        label,
+        local.x + (local.w - lw) * 0.5,
+        local.y + local.h * 0.5 + font_size * 0.36,
+        font_size,
+        white.with_alpha(if enabled { 1.0 } else { 0.78 }),
+    );
+}
+
+fn wrap_two_lines(fonts: &mut FontCache, text: &str, max_w: f32, size: f32) -> (String, String) {
+    if fonts.measure_width(text, size) <= max_w {
+        return (text.to_string(), String::new());
+    }
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let mut l1 = String::new();
+    let mut split_at = words.len();
+    for (i, w) in words.iter().enumerate() {
+        let cand = if l1.is_empty() {
+            (*w).to_string()
+        } else {
+            format!("{l1} {w}")
+        };
+        if fonts.measure_width(&cand, size) <= max_w {
+            l1 = cand;
+        } else {
+            split_at = i;
+            break;
+        }
+    }
+    if split_at == 0 {
+        return (fonts.elide_text(text, max_w, size, false), String::new());
+    }
+    let rest = words[split_at..].join(" ");
+    (l1, fonts.elide_text(&rest, max_w, size, false))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmDialogKind {
+    Restart,
+    PowerOff,
+    Logout,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfirmDialogState {
+    pub kind: ConfirmDialogKind,
+}
+
+impl ConfirmDialogState {
+    pub fn title(&self) -> &'static str {
+        match self.kind {
+            ConfirmDialogKind::Restart => "Restart RageOS?",
+            ConfirmDialogKind::PowerOff => "Shut Down RageOS?",
+            ConfirmDialogKind::Logout => "Log Out?",
+        }
+    }
+
+    pub fn description(&self) -> &'static str {
+        match self.kind {
+            ConfirmDialogKind::Restart => {
+                "Your computer will restart now. Unsaved changes in open apps may be lost."
+            }
+            ConfirmDialogKind::PowerOff => {
+                "Your computer will turn off now. Unsaved changes in open apps may be lost."
+            }
+            ConfirmDialogKind::Logout => {
+                "You will be signed out of this session and open applications will close."
+            }
+        }
+    }
+
+    pub fn confirm_label(&self) -> &'static str {
+        match self.kind {
+            ConfirmDialogKind::Restart => "Restart",
+            ConfirmDialogKind::PowerOff => "Shut Down",
+            ConfirmDialogKind::Logout => "Log Out",
+        }
+    }
+
+    pub fn is_destructive(&self) -> bool {
+        matches!(self.kind, ConfirmDialogKind::PowerOff | ConfirmDialogKind::Logout)
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ConfirmDialogLayout {
+    pub panel_rect: Rect,
+    pub cancel_btn: Rect,
+    pub confirm_btn: Rect,
+}
+
+impl ConfirmDialogLayout {
+    pub fn compute(output_w: f32, output_h: f32) -> Self {
+        let pw = (output_w - 32.0).clamp(280.0, 324.0);
+        let ph = 158.0;
+        let px = ((output_w - pw) * 0.5).max(16.0);
+        let py = ((output_h - ph) * 0.42).max(48.0);
+        let pad = 20.0;
+        let btn_h = 38.0;
+        let gap = 10.0;
+        let btn_w = ((pw - pad * 2.0 - gap) * 0.5).max(100.0);
+        let by = py + ph - pad - btn_h;
+        Self {
+            panel_rect: Rect::new(px, py, pw, ph),
+            cancel_btn: Rect::new(px + pad, by, btn_w, btn_h),
+            confirm_btn: Rect::new(px + pw - pad - btn_w, by, btn_w, btn_h),
+        }
+    }
+}
+
+pub fn render_confirm_dialog_buffer(
+    output_w: f32,
+    output_h: f32,
+    state: &ConfirmDialogState,
+    hovered_btn: Option<u8>,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+) -> (Rect, MemoryRenderBuffer) {
+    let layout = ConfirmDialogLayout::compute(output_w, output_h);
+    let r = layout.panel_rect;
+    let w = r.w.round().max(1.0) as i32;
+    let h = r.h.round().max(1.0) as i32;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let mut canvas = Canvas::new(w, h, &mut pixels);
+    let palette = theme.palette();
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
+    let white = Color::from_rgb_hex(0xFFFFFF);
+
+    canvas.stroke_rounded_rect(
+        0.5,
+        0.5,
+        w as f32 - 1.0,
+        h as f32 - 1.0,
+        23.5,
+        1.0,
+        white.with_alpha(if is_dark { 0.16 } else { 0.42 }),
+    );
+
+    canvas.draw_text_bold(fonts, state.title(), 20.0, 36.0, 14.5, palette.text_primary);
+    let (line1, line2) = wrap_two_lines(fonts, state.description(), w as f32 - 40.0, 12.5);
+    canvas.draw_text(fonts, &line1, 20.0, 60.0, 12.5, palette.text_secondary);
+    if !line2.is_empty() {
+        canvas.draw_text(fonts, &line2, 20.0, 78.0, 12.5, palette.text_secondary);
+    }
+
+    let cr = layout.cancel_btn;
+    draw_frosted_action_pill(
+        &mut canvas,
+        fonts,
+        Rect::new(cr.x - r.x, cr.y - r.y, cr.w, cr.h),
+        "Cancel",
+        13.5,
+        hovered_btn == Some(1),
+        is_dark,
+        palette.text_primary,
+    );
+
+    let ar = layout.confirm_btn;
+    let action_col = if state.is_destructive() {
+        palette.destructive
+    } else {
+        palette.accent
+    };
+    draw_solid_action_pill(
+        &mut canvas,
+        fonts,
+        Rect::new(ar.x - r.x, ar.y - r.y, ar.w, ar.h),
+        state.confirm_label(),
+        13.5,
+        hovered_btn == Some(2),
+        action_col,
+        true,
+    );
+
+    let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+    (r, buf)
+}
+
+#[derive(Debug, Clone)]
+pub struct WifiPasswordState {
+    pub ssid: String,
+    pub security: String,
+    pub password: String,
+    pub show_password: bool,
+    pub connecting: bool,
+    pub error: Option<String>,
+    pub shake_start: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct WifiModalLayout {
+    pub panel_rect: Rect,
+    pub close_btn: Rect,
+    pub input_box: Rect,
+    pub toggle_row: Rect,
+    pub toggle_switch: Rect,
+    pub cancel_btn: Rect,
+    pub connect_btn: Rect,
+}
+
+impl WifiModalLayout {
+    pub fn compute(output_w: f32, output_h: f32) -> Self {
+        let pw = (output_w - 32.0).clamp(320.0, 456.0);
+        let ph = 236.0;
+        let px = ((output_w - pw) * 0.5).max(16.0);
+        let py = ((output_h - ph) * 0.40).max(48.0);
+        let pad = 22.0;
+        let btn_h = 38.0;
+        let gap = 10.0;
+        let connect_w = 112.0;
+        let cancel_w = 88.0;
+        let by = py + ph - pad - btn_h;
+        let connect_btn = Rect::new(px + pw - pad - connect_w, by, connect_w, btn_h);
+        let cancel_btn = Rect::new(connect_btn.x - gap - cancel_w, by, cancel_w, btn_h);
+        let toggle_row = Rect::new(px + pad, py + 132.0, pw - pad * 2.0, 28.0);
+        let toggle_switch = Rect::new(
+            toggle_row.x + toggle_row.w - 62.0,
+            toggle_row.y + (toggle_row.h - 26.0) * 0.5,
+            62.0,
+            26.0,
+        );
+        Self {
+            panel_rect: Rect::new(px, py, pw, ph),
+            close_btn: Rect::new(px + pw - pad - 34.0, py + 16.0, 34.0, 34.0),
+            input_box: Rect::new(px + pad, py + 80.0, pw - pad * 2.0, 40.0),
+            toggle_row,
+            toggle_switch,
+            cancel_btn,
+            connect_btn,
+        }
+    }
+}
+
+pub fn render_wifi_modal_buffer(
+    output_w: f32,
+    output_h: f32,
+    state: &WifiPasswordState,
+    hovered_part: Option<u8>,
+    caret_visible: bool,
+    now: Instant,
+    ui: &UiInteraction,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+) -> (Rect, MemoryRenderBuffer) {
+    let layout = WifiModalLayout::compute(output_w, output_h);
+    let r = layout.panel_rect;
+    let w = r.w.round().max(1.0) as i32;
+    let h = r.h.round().max(1.0) as i32;
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let mut canvas = Canvas::new(w, h, &mut pixels);
+    let palette = theme.palette();
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
+    let white = Color::from_rgb_hex(0xFFFFFF);
+
+    canvas.stroke_rounded_rect(
+        0.5,
+        0.5,
+        w as f32 - 1.0,
+        h as f32 - 1.0,
+        25.5,
+        1.0,
+        white.with_alpha(if is_dark { 0.16 } else { 0.42 }),
+    );
+
+    let title_max = (w as f32 - 22.0 - 56.0).max(120.0);
+    let title_text = fonts.elide_text(&format!("Join “{}”", state.ssid), title_max, 15.5, true);
+    canvas.draw_text_bold(fonts, &title_text, 22.0, 39.0, 15.5, palette.text_primary);
+
+    let cl = Rect::new(
+        layout.close_btn.x - r.x,
+        layout.close_btn.y - r.y,
+        layout.close_btn.w,
+        layout.close_btn.h,
+    );
+    draw_frosted_action_pill(
+        &mut canvas,
+        fonts,
+        cl,
+        "",
         13.0,
-        white,
+        hovered_part == Some(1),
+        is_dark,
+        palette.text_primary,
+    );
+    let cx = cl.x + cl.w * 0.5;
+    let cy = cl.y + cl.h * 0.5;
+    let arm = 5.0;
+    let x_col = palette.text_primary.with_alpha(0.90);
+    canvas.draw_line(cx - arm, cy - arm, cx + arm, cy + arm, 1.65, x_col);
+    canvas.draw_line(cx - arm, cy + arm, cx + arm, cy - arm, 1.65, x_col);
+
+    let (sub_text, sub_col) = if let Some(err) = &state.error {
+        (fonts.elide_text(err, w as f32 - 44.0, 12.5, false), palette.destructive)
+    } else {
+        let sec = state.security.trim();
+        let prompt = if sec.is_empty() || sec == "--" {
+            "Enter Wi-Fi password".to_string()
+        } else {
+            format!("Enter password for {sec} network")
+        };
+        (fonts.elide_text(&prompt, w as f32 - 44.0, 12.5, false), palette.text_secondary)
+    };
+    canvas.draw_text(fonts, &sub_text, 22.0, 66.0, 12.5, sub_col);
+
+    let shake_dx = state
+        .shake_start
+        .map(|s| {
+            let t = now.saturating_duration_since(s).as_secs_f32();
+            if t < 0.42 {
+                (t * 42.0).sin() * 7.0 * (1.0 - t / 0.42)
+            } else {
+                0.0
+            }
+        })
+        .unwrap_or(0.0);
+    let ib = Rect::new(
+        layout.input_box.x - r.x + shake_dx,
+        layout.input_box.y - r.y,
+        layout.input_box.w,
+        layout.input_box.h,
+    );
+    let ib_r = ib.h * 0.5;
+    let field_bg = if is_dark {
+        Color::from_rgba8(255, 255, 255, 23)
+    } else {
+        Color::from_rgba8(255, 255, 255, 192)
+    };
+    let focus_ring = if state.error.is_some() {
+        palette.destructive
+    } else if is_dark {
+        white.with_alpha(0.62)
+    } else {
+        palette.accent
+    };
+    canvas.fill_rounded_rect(ib.x, ib.y, ib.w, ib.h, ib_r, field_bg);
+    canvas.stroke_rounded_rect(ib.x, ib.y, ib.w, ib.h, ib_r, 1.5, focus_ring);
+
+    let caret_y = ib.y + 10.0;
+    let caret_h = ib.h - 20.0;
+    let text_x = ib.x + 16.0;
+    let baseline_y = ib.y + ib.h * 0.5 + 13.5 * 0.36;
+    if state.password.is_empty() {
+        if caret_visible && !state.connecting {
+            canvas.fill_rounded_rect(text_x, caret_y, 1.6, caret_h, 0.8, palette.text_primary);
+        }
+        canvas.draw_text(
+            fonts,
+            "Password",
+            text_x + 3.0,
+            baseline_y,
+            13.5,
+            palette.placeholder_text,
+        );
+    } else if state.show_password {
+        let max_w = ib.w - 34.0;
+        let chars: Vec<char> = state.password.chars().collect();
+        let mut start = 0usize;
+        let mut visible = state.password.as_str();
+        while start < chars.len() && fonts.measure_width(visible, 13.5) > max_w {
+            start += 1;
+            let byte_off = state
+                .password
+                .char_indices()
+                .nth(start)
+                .map(|(i, _)| i)
+                .unwrap_or(state.password.len());
+            visible = &state.password[byte_off..];
+        }
+        canvas.draw_text(fonts, visible, text_x, baseline_y, 13.5, palette.text_primary);
+        if caret_visible && !state.connecting {
+            let tw = fonts.measure_width(visible, 13.5);
+            canvas.fill_rounded_rect(
+                text_x + tw + 1.5,
+                caret_y,
+                1.6,
+                caret_h,
+                0.8,
+                palette.text_primary,
+            );
+        }
+    } else {
+        let max_dots = ((ib.w - 36.0) / 9.5).floor().max(1.0) as usize;
+        let total = state.password.chars().count();
+        let dots = total.min(max_dots);
+        let mut dx = text_x + 3.0;
+        for _ in 0..dots {
+            canvas.fill_circle(dx, ib.y + ib.h * 0.5, 3.0, palette.text_primary);
+            dx += 9.5;
+        }
+        if caret_visible && !state.connecting {
+            canvas.fill_rounded_rect(dx - 3.0, caret_y, 1.6, caret_h, 0.8, palette.text_primary);
+        }
+    }
+
+    let tr = layout.toggle_row;
+    canvas.draw_text(
+        fonts,
+        "Show password",
+        tr.x - r.x,
+        (tr.y - r.y) + tr.h * 0.5 + 13.5 * 0.36,
+        13.5,
+        palette.text_primary,
+    );
+    let sw = Rect::new(
+        layout.toggle_switch.x - r.x,
+        layout.toggle_switch.y - r.y,
+        layout.toggle_switch.w,
+        layout.toggle_switch.h,
+    );
+    draw_animated_switch(
+        &mut canvas,
+        ui,
+        "wifi_modal:show_pass",
+        sw,
+        state.show_password,
+        is_dark,
+        palette.accent,
+        false,
+    );
+
+    let cancel_r = layout.cancel_btn;
+    draw_frosted_action_pill(
+        &mut canvas,
+        fonts,
+        Rect::new(cancel_r.x - r.x, cancel_r.y - r.y, cancel_r.w, cancel_r.h),
+        "Cancel",
+        13.5,
+        hovered_part == Some(2),
+        is_dark,
+        palette.text_primary,
+    );
+
+    let conn_r = layout.connect_btn;
+    let can_submit = !state.password.is_empty() && !state.connecting;
+    let conn_label = if state.connecting { "Connecting..." } else { "Connect" };
+    draw_solid_action_pill(
+        &mut canvas,
+        fonts,
+        Rect::new(conn_r.x - r.x, conn_r.y - r.y, conn_r.w, conn_r.h),
+        conn_label,
+        13.5,
+        hovered_part == Some(3),
+        palette.accent,
+        can_submit,
     );
 
     let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
@@ -720,5 +1214,15 @@ mod tests {
 
         let nr = NotRespondingLayout::compute(1280.0, 800.0);
         assert!(nr.wait_btn.x + nr.wait_btn.w < nr.force_quit_btn.x);
+
+        let cd = ConfirmDialogLayout::compute(1280.0, 800.0);
+        assert!(cd.cancel_btn.x + cd.cancel_btn.w < cd.confirm_btn.x);
+        assert!(cd.confirm_btn.y + cd.confirm_btn.h < cd.panel_rect.y + cd.panel_rect.h);
+
+        let wm = WifiModalLayout::compute(1280.0, 800.0);
+        assert!(wm.close_btn.x > wm.panel_rect.x + wm.panel_rect.w * 0.5);
+        assert!(wm.input_box.y + wm.input_box.h < wm.toggle_row.y);
+        assert!(wm.toggle_row.y + wm.toggle_row.h < wm.cancel_btn.y);
+        assert!(wm.cancel_btn.x + wm.cancel_btn.w < wm.connect_btn.x);
     }
 }

@@ -300,7 +300,6 @@ struct SettingsApp {
 
     battery_charging: bool,
     wifi_networks: Vec<(bool, String, String, String)>,
-    wifi_password: String,
     bt_devices: Vec<(String, String, bool)>,
     net_interfaces: Vec<(String, String, String)>,
     audio_sinks: Vec<(String, String)>,
@@ -458,7 +457,6 @@ impl Default for SettingsApp {
             mem_avail_gb,
             battery_charging,
             wifi_networks: Vec::new(),
-            wifi_password: String::new(),
             bt_devices: Vec::new(),
             net_interfaces: Vec::new(),
             audio_sinks: Vec::new(),
@@ -675,6 +673,23 @@ fn push_shell_display_mode(w: i32, h: i32) {
                 Some("org.rageos.Shell"),
                 "SetDisplayMode",
                 &(w, h),
+            )
+            .await?;
+            Ok::<(), zbus::Error>(())
+        });
+    });
+}
+
+fn push_shell_wifi_password_modal(ssid: String, security: String) {
+    std::thread::spawn(move || {
+        let _ = futures_lite::future::block_on(async {
+            let conn = zbus::Connection::session().await?;
+            conn.call_method(
+                Some(SHELL_SERVICE),
+                SHELL_PATH,
+                Some("org.rageos.Shell"),
+                "ShowWifiPasswordModal",
+                &(ssid, security),
             )
             .await?;
             Ok::<(), zbus::Error>(())
@@ -1393,25 +1408,12 @@ impl SettingsApp {
                 });
 
                 let c2_y = card_y + 114.0;
-                let pass_w = (w - 200.0).clamp(110.0, 220.0);
-                let mut rows = vec![
-                    Widget::Label {
-                        rect: Rect::new(x + 16.0, c2_y + 14.0, (w - pass_w - 42.0).max(80.0), 20.0),
-                        text: "Available Networks".into(),
-                        size: 13.0,
-                        secondary: true,
-                    },
-                    Widget::TextInput {
-                        rect: Rect::new(x + w - pass_w - 16.0, c2_y + 10.0, pass_w, 28.0),
-                        id: "wifi_pass".into(),
-                        text: if self.wifi_password.is_empty() {
-                            String::new()
-                        } else {
-                            "•".repeat(self.wifi_password.chars().count())
-                        },
-                        placeholder: "Wi-Fi Password (for Connect)".into(),
-                    },
-                ];
+                let mut rows = vec![Widget::Label {
+                    rect: Rect::new(x + 16.0, c2_y + 14.0, (w - 32.0).max(80.0), 20.0),
+                    text: "Available Networks".into(),
+                    size: 13.0,
+                    secondary: true,
+                }];
                 if self.wifi_networks.is_empty() || !self.wifi_on {
                     rows.push(Widget::Label {
                         rect: Rect::new(x + 16.0, c2_y + 46.0, w - 32.0, 20.0),
@@ -2672,16 +2674,6 @@ impl RageApp for SettingsApp {
     }
 
     fn on_text_input(&mut self, input_id: &str, key: KeyInput) {
-        if input_id == "wifi_pass" {
-            match key {
-                KeyInput::Char(c) => self.wifi_password.push(c),
-                KeyInput::Backspace => {
-                    self.wifi_password.pop();
-                }
-                KeyInput::Enter => {}
-            }
-            return;
-        }
         if input_id != "sidebar_search" {
             return;
         }
@@ -2944,17 +2936,21 @@ impl RageApp for SettingsApp {
             }
             (id, ActionValue::Trigger) if id.starts_with("wifi_conn_") => {
                 if let Ok(idx) = id[10..].parse::<usize>() {
-                    if let Some((_, ssid, _, _)) = self.wifi_networks.get(idx).cloned() {
-                        let pass = self.wifi_password.clone();
-                        std::thread::spawn(move || {
-                            let mut cmd = std::process::Command::new("nmcli");
-                            cmd.args(["dev", "wifi", "connect", &ssid]);
-                            if !pass.is_empty() {
-                                cmd.args(["password", &pass]);
+                    if let Some((active, ssid, _, sec)) = self.wifi_networks.get(idx).cloned() {
+                        if !active {
+                            let s = sec.trim();
+                            let secured =
+                                !s.is_empty() && s != "--" && !s.eq_ignore_ascii_case("open");
+                            if secured {
+                                push_shell_wifi_password_modal(ssid, sec);
+                            } else {
+                                std::thread::spawn(move || {
+                                    let _ = std::process::Command::new("nmcli")
+                                        .args(["dev", "wifi", "connect", &ssid])
+                                        .status();
+                                });
                             }
-                            let _ = cmd.status();
-                        });
-                        self.wifi_password.clear();
+                        }
                     }
                 }
             }
@@ -3176,7 +3172,6 @@ mod tests {
             mem_avail_gb: 8.0,
             battery_charging: false,
             wifi_networks: vec![],
-            wifi_password: String::new(),
             bt_devices: vec![],
             net_interfaces: vec![],
             audio_sinks: vec![],

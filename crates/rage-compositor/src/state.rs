@@ -180,6 +180,11 @@ enum ShellDbusCommand {
     },
     RefreshApps,
     SetDisplayMode(i32, i32),
+    ShowConfirmDialog(String),
+    ShowWifiPasswordModal {
+        ssid: String,
+        security: String,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -502,6 +507,24 @@ impl RageState {
                 ShellDbusCommand::SetDisplayMode(w, h) => {
                     self.pending_display_mode = Some((w, h));
                 }
+                ShellDbusCommand::ShowConfirmDialog(action) => {
+                    let kind = match action.trim().to_ascii_lowercase().as_str() {
+                        "restart" | "reboot" => Some(crate::wm_ui::ConfirmDialogKind::Restart),
+                        "poweroff" | "shutdown" | "shut_down" | "shut down" => {
+                            Some(crate::wm_ui::ConfirmDialogKind::PowerOff)
+                        }
+                        "logout" | "log_out" | "log out" => {
+                            Some(crate::wm_ui::ConfirmDialogKind::Logout)
+                        }
+                        _ => None,
+                    };
+                    if let Some(k) = kind {
+                        self.shell.open_confirm_dialog(k);
+                    }
+                }
+                ShellDbusCommand::ShowWifiPasswordModal { ssid, security } => {
+                    self.shell.open_wifi_password_modal(ssid, security, None);
+                }
             }
         }
         // Exit greeter compositor immediately once rage-greeter finishes authenticating with greetd
@@ -538,6 +561,7 @@ impl RageState {
         }
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         self.flush_polkit_actions(serial);
+        self.flush_shell_dialog_actions(serial);
         self.flush_screenshot_selection(serial);
         self.check_idle_autolock();
     }
@@ -545,6 +569,8 @@ impl RageState {
     pub fn sync_overlay_keyboard_focus(&mut self, serial: smithay::utils::Serial) {
         let wants_kbd = self.session_locked
             || self.shell.overlay == crate::shell::ActiveOverlay::PolkitAuth
+            || self.shell.overlay == crate::shell::ActiveOverlay::ConfirmDialog
+            || self.shell.overlay == crate::shell::ActiveOverlay::WifiPassword
             || self.shell.overlay == crate::shell::ActiveOverlay::ScreenshotSelect;
         if wants_kbd {
             if !self.overlay_focus_taken {
@@ -597,6 +623,18 @@ impl RageState {
                     Ok::<(), zbus::Error>(())
                 });
             });
+        }
+        self.sync_overlay_keyboard_focus(serial);
+    }
+
+    /// Executes any confirmed power/logout action from `ActiveOverlay::ConfirmDialog`
+    /// and synchronizes overlay keyboard focus.
+    pub fn flush_shell_dialog_actions(&mut self, serial: smithay::utils::Serial) {
+        if let Some(power) = self.shell.take_confirmed_power_action() {
+            self.execute_power_action(power);
+        }
+        if self.shell.take_confirmed_logout() {
+            self.should_exit = true;
         }
         self.sync_overlay_keyboard_focus(serial);
     }
@@ -1689,6 +1727,21 @@ impl ShellDbusService {
         }
         self.cmd_tx
             .send(ShellDbusCommand::SetDisplayMode(width, height))
+            .is_ok()
+    }
+
+    fn show_confirm_dialog(&self, action: String) -> bool {
+        self.cmd_tx
+            .send(ShellDbusCommand::ShowConfirmDialog(action))
+            .is_ok()
+    }
+
+    fn show_wifi_password_modal(&self, ssid: String, security: String) -> bool {
+        if ssid.trim().is_empty() {
+            return false;
+        }
+        self.cmd_tx
+            .send(ShellDbusCommand::ShowWifiPasswordModal { ssid, security })
             .is_ok()
     }
 }

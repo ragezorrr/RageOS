@@ -812,6 +812,7 @@ fn handle_input(
                         state.set_session_locked(locked);
                     }
                     state.flush_polkit_actions(serial);
+                    state.flush_shell_dialog_actions(serial);
                     state.flush_screenshot_selection(serial);
                 }
                 Some(DrmKeyOutcome::CommitSwitcher) => {

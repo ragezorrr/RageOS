@@ -257,6 +257,17 @@ pub enum Widget {
     },
 }
 
+/// Interactive press/drag tracking for an optical capsule switch.
+#[derive(Debug, Clone)]
+pub struct SwitchDragState {
+    pub id: String,
+    pub track_rect: Rect,
+    pub initial_checked: bool,
+    pub start_x: f32,
+    pub current_pos: f32,
+    pub dragged: bool,
+}
+
 /// Pointer, focus, and animation state across frames.
 #[derive(Debug)]
 pub struct UiInteraction {
@@ -265,6 +276,7 @@ pub struct UiInteraction {
     pub hovered_id: Option<String>,
     pub pressed_id: Option<String>,
     pub active_slider_id: Option<String>,
+    pub active_switch: Option<SwitchDragState>,
     pub focused_input_id: Option<String>,
     pub focused_widget_id: Option<String>,
     pub keyboard_focus: bool,
@@ -284,6 +296,7 @@ impl Default for UiInteraction {
             hovered_id: None,
             pressed_id: None,
             active_slider_id: None,
+            active_switch: None,
             focused_input_id: None,
             focused_widget_id: None,
             keyboard_focus: false,
@@ -337,6 +350,61 @@ impl UiInteraction {
             .track(key, target, duration_ms, easing, self.now)
     }
 
+    pub fn set_anim_immediate(&self, key: &str, value: f32) {
+        self.anim.borrow_mut().set_immediate(key, value, self.now);
+    }
+
+    pub fn begin_switch_drag(&mut self, id: &str, track_rect: Rect, checked: bool, px: f32) {
+        self.now = Instant::now();
+        self.pressed_id = Some(id.to_string());
+        self.active_switch = Some(SwitchDragState {
+            id: id.to_string(),
+            track_rect,
+            initial_checked: checked,
+            start_x: px,
+            current_pos: if checked { 1.0 } else { 0.0 },
+            dragged: false,
+        });
+    }
+
+    pub fn update_switch_drag(&mut self, px: f32) -> bool {
+        let Some(sw) = &mut self.active_switch else {
+            return false;
+        };
+        let dx = px - sw.start_x;
+        if dx.abs() >= 3.0 {
+            sw.dragged = true;
+        }
+        let thumb_w = switch_thumb_w(sw.track_rect);
+        let travel = (sw.track_rect.w - 4.0 - thumb_w).max(1.0);
+        let base = if sw.initial_checked { 1.0 } else { 0.0 };
+        sw.current_pos = rubber_band_unit(base + dx / travel);
+        let id = sw.id.clone();
+        let pos = sw.current_pos;
+        let dragged = sw.dragged;
+        self.now = Instant::now();
+        if dragged {
+            self.set_anim_immediate(&format!("sw_pos:{id}"), pos);
+        }
+        true
+    }
+
+    /// Completes an active switch drag/tap and returns `(id, new_checked, changed)`.
+    pub fn finish_switch_drag(&mut self) -> Option<(String, bool, bool)> {
+        let sw = self.active_switch.take()?;
+        self.now = Instant::now();
+        if self.pressed_id.as_deref() == Some(sw.id.as_str()) {
+            self.pressed_id = None;
+        }
+        let new_checked = if sw.dragged {
+            sw.current_pos >= 0.5
+        } else {
+            !sw.initial_checked
+        };
+        let changed = new_checked != sw.initial_checked;
+        Some((sw.id, new_checked, changed))
+    }
+
     pub fn any_animations_active(&self) -> bool {
         self.anim.borrow().any_active(self.now)
     }
@@ -364,9 +432,25 @@ pub struct HitResult {
     pub needs_redraw: bool,
 }
 
+pub fn switch_thumb_w(track_rect: Rect) -> f32 {
+    let thumb_h = (track_rect.h - 4.0).max(12.0);
+    (track_rect.w * 0.597)
+        .round()
+        .clamp(thumb_h, (track_rect.w - 6.0).max(thumb_h))
+}
+
+fn rubber_band_unit(raw: f32) -> f32 {
+    if (0.0..=1.0).contains(&raw) {
+        return raw;
+    }
+    let clamped = raw.clamp(0.0, 1.0);
+    let over = raw - clamped;
+    clamped + over.signum() * (over.abs() * 0.24 / (1.0 + over.abs() * 1.4))
+}
+
 fn lens_expanded_rect(rect: Rect, lift_t: f32, opaque_rest: bool) -> Rect {
     let lift = lift_t.clamp(0.0, 1.0);
-    let grow = if opaque_rest { 0.45 } else { 0.16 };
+    let grow = if opaque_rest { 0.385 } else { 0.16 };
     let w = rect.w * (1.0 + grow * lift);
     let h = rect.h * (1.0 + grow * lift);
     Rect::new(
@@ -409,21 +493,17 @@ fn paint_pill_lens(canvas: &mut Canvas<'_>, rect: Rect, lift_t: f32, is_dark: bo
     canvas.draw_outer_pill_shadow(x, y, w, h, r, sh_spread, 1.8 + 2.8 * lift, sh_alpha, clear_shadow);
 
     let white = Color::from_rgb_hex(0xFFFFFF);
-    if opaque_rest && lift < 0.99 {
-        let face_alpha = (1.0 - lift).clamp(0.0, 1.0);
+    if opaque_rest {
+        let face_alpha = (1.0 - 0.94 * lift).clamp(0.06, 1.0);
         canvas.fill_rounded_rect(x, y, w, h, r, white.with_alpha(face_alpha));
     }
 
     if lift > 0.02 {
-        let wash_a = if opaque_rest {
-            if is_dark { 0.08 * lift } else { 0.06 * lift }
-        } else if is_dark {
-            0.10 * lift
-        } else {
-            0.09 * lift
-        };
-        if wash_a > 0.005 {
-            canvas.fill_rounded_rect(x, y, w, h, r, white.with_alpha(wash_a));
+        if !opaque_rest {
+            let wash_a = if is_dark { 0.10 * lift } else { 0.09 * lift };
+            if wash_a > 0.005 {
+                canvas.fill_rounded_rect(x, y, w, h, r, white.with_alpha(wash_a));
+            }
         }
         canvas.fill_rounded_gradient(
             x,
@@ -431,10 +511,10 @@ fn paint_pill_lens(canvas: &mut Canvas<'_>, rect: Rect, lift_t: f32, is_dark: bo
             w,
             h,
             r,
-            white.with_alpha(0.28 * lift),
-            white.with_alpha(0.02 * lift),
+            white.with_alpha(0.14 * lift),
+            white.with_alpha(0.01 * lift),
         );
-        // Subtle inner bottom gleam + crisp 1.5px specular bevel rim
+        // Subtle inner bottom gleam + crisp 1.45px specular bevel rim
         canvas.stroke_rounded_rect(
             x + 1.0,
             y + 1.0,
@@ -442,7 +522,7 @@ fn paint_pill_lens(canvas: &mut Canvas<'_>, rect: Rect, lift_t: f32, is_dark: bo
             (h - 2.0).max(1.0),
             (r - 1.0).max(1.0),
             0.9,
-            white.with_alpha(0.42 * lift),
+            white.with_alpha(0.32 * lift),
         );
         canvas.stroke_rounded_rect(
             x,
@@ -450,8 +530,8 @@ fn paint_pill_lens(canvas: &mut Canvas<'_>, rect: Rect, lift_t: f32, is_dark: bo
             w,
             h,
             r,
-            1.4,
-            white.with_alpha(0.88 * lift),
+            1.45,
+            white.with_alpha(0.86 * lift),
         );
     } else if opaque_rest && is_dark {
         canvas.stroke_rounded_rect(x, y, w, h, r, 0.75, white.with_alpha(0.45));
@@ -462,6 +542,124 @@ fn paint_pill_lens(canvas: &mut Canvas<'_>, rect: Rect, lift_t: f32, is_dark: bo
 /// into a clear specular glass lens (`lift_t = 1.0`) letting underlying track shine through.
 pub fn draw_glass_pill_lens(canvas: &mut Canvas<'_>, rect: Rect, lift_t: f32, is_dark: bool) {
     paint_pill_lens(canvas, rect, lift_t, is_dark, true);
+}
+
+/// Renders an elongated capsule switch with press-and-hold lens lift, magnified track
+/// refraction, horizontal drag rubber-banding, live midpoint color crossfade, and spring settle.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_animated_switch(
+    canvas: &mut Canvas<'_>,
+    ui: &UiInteraction,
+    id: &str,
+    track_rect: Rect,
+    checked: bool,
+    is_dark: bool,
+    accent: Color,
+    focused: bool,
+) {
+    let (sx, sy, sw, sh) = (track_rect.x, track_rect.y, track_rect.w, track_rect.h);
+    let dragging_pos = ui
+        .active_switch
+        .as_ref()
+        .filter(|s| s.id == id && s.dragged)
+        .map(|s| s.current_pos);
+    let is_dragging = ui.active_switch.as_ref().is_some_and(|s| s.id == id);
+    let held = is_dragging || ui.pressed_id.as_deref() == Some(id);
+    let lift_t = ui.animate(
+        &format!("sw_lift:{id}"),
+        if held { 1.0 } else { 0.0 },
+        if held { 110.0 } else { 200.0 },
+        Easing::SpringSnappy,
+    );
+    let pos_t = if let Some(dpos) = dragging_pos {
+        dpos
+    } else {
+        ui.animate(
+            &format!("sw_pos:{id}"),
+            if checked { 1.0 } else { 0.0 },
+            220.0,
+            Easing::Spring,
+        )
+    };
+    let col_target = if dragging_pos.is_some() {
+        if pos_t >= 0.5 { 1.0 } else { 0.0 }
+    } else if checked {
+        1.0
+    } else {
+        0.0
+    };
+    let col_t = ui.animate(&format!("sw_col:{id}"), col_target, 150.0, Easing::InOutCubic);
+
+    let off_col = if is_dark {
+        Color::from_rgba8(235, 235, 245, 76)
+    } else {
+        Color::from_rgba8(120, 120, 128, 72)
+    };
+    let on_col = Color::from_rgb_hex(if is_dark { 0x30D158 } else { 0x34C759 });
+    let track = Color {
+        r: off_col.r + (on_col.r - off_col.r) * col_t,
+        g: off_col.g + (on_col.g - off_col.g) * col_t,
+        b: off_col.b + (on_col.b - off_col.b) * col_t,
+        a: off_col.a + (on_col.a - off_col.a) * col_t,
+    };
+
+    let thumb_h = (sh - 4.0).max(12.0);
+    let thumb_w = switch_thumb_w(track_rect);
+    let travel = (sw - 4.0 - thumb_w).max(0.0);
+    let thumb_x = sx + 2.0 + travel * pos_t.clamp(-0.15, 1.15);
+    let thumb_y = sy + (sh - thumb_h) * 0.5;
+    let thumb_r = Rect::new(thumb_x, thumb_y, thumb_w, thumb_h);
+
+    if lift_t > 0.02 {
+        let lens = lens_expanded_rect(thumb_r, lift_t, true);
+        let ex_alpha = (lift_t * 1.4).clamp(0.0, 1.0);
+        canvas.fill_rounded_rect_excluding_pill(
+            sx,
+            sy,
+            sw,
+            sh,
+            sh * 0.5,
+            lens.x,
+            lens.y,
+            lens.w,
+            lens.h,
+            lens.h * 0.5,
+            ex_alpha,
+            track,
+        );
+        let mag_w = sw * (0.86 + 0.08 * lift_t);
+        let mag_h = sh * (0.46 + 0.24 * lift_t);
+        let mag_x = sx + (sw - mag_w) * 0.5;
+        let mag_y = sy + (sh - mag_h) * 0.5;
+        let clip_w = (lens.w - 2.4).max(1.0);
+        let clip_h = (lens.h - 2.4).max(1.0);
+        canvas.fill_pill_clipped_pill(
+            mag_x,
+            mag_y,
+            mag_w,
+            mag_h,
+            mag_h * 0.5,
+            lens.x + 1.2,
+            lens.y + 1.2,
+            clip_w,
+            clip_h,
+            (clip_h * 0.5).max(1.0),
+            track.with_alpha((track.a * lift_t).clamp(0.0, 1.0)),
+        );
+    } else {
+        canvas.fill_rounded_rect(sx, sy, sw, sh, sh * 0.5, track);
+    }
+
+    draw_glass_pill_lens(canvas, thumb_r, lift_t, is_dark);
+
+    if focused {
+        let ring = if is_dark {
+            Color::from_rgb_hex(0xFFFFFF).with_alpha(0.50)
+        } else {
+            accent.with_alpha(0.55)
+        };
+        canvas.stroke_rounded_rect(sx - 2.0, sy - 2.0, sw + 4.0, sh + 4.0, sh * 0.5 + 2.0, 2.0, ring);
+    }
 }
 
 /// Renders an 8-spoke radial spinner centered at `(cx, cy)`.
@@ -1194,74 +1392,18 @@ impl Widget {
                 }
             }
             Self::Toggle { rect, id, checked } => {
-                // Reference-proportioned elongated capsule Switch (62x26) with 37x22 capsule thumb
                 let sw_rect = toggle_visual_rect(*rect);
-                let (sx, sy, sw, sh) = (sw_rect.x, sw_rect.y, sw_rect.w, sw_rect.h);
-                let target = if *checked { 1.0 } else { 0.0 };
-                let pos_t = ui.animate(&format!("sw_pos:{id}"), target, 240.0, Easing::Spring);
-                let col_t = ui.animate(&format!("sw_col:{id}"), target, 140.0, Easing::InOutCubic);
-                let pressed = ui.pressed_id.as_deref() == Some(id.as_str());
-                let lift_t = ui.animate(
-                    &format!("sw_lift:{id}"),
-                    if pressed { 1.0 } else { 0.0 },
-                    220.0,
-                    Easing::Spring,
+                let focused = ui.focused_widget_id.as_deref() == Some(id.as_str());
+                draw_animated_switch(
+                    canvas,
+                    ui,
+                    id,
+                    sw_rect,
+                    *checked,
+                    is_dark,
+                    palette.accent,
+                    focused,
                 );
-
-                let off_col = if is_dark {
-                    Color::from_rgba8(235, 235, 245, 76)
-                } else {
-                    Color::from_rgba8(120, 120, 128, 72)
-                };
-                let on_col = Color::from_rgb_hex(if is_dark { 0x30D158 } else { 0x34C759 });
-                let track = Color {
-                    r: off_col.r + (on_col.r - off_col.r) * col_t,
-                    g: off_col.g + (on_col.g - off_col.g) * col_t,
-                    b: off_col.b + (on_col.b - off_col.b) * col_t,
-                    a: off_col.a + (on_col.a - off_col.a) * col_t,
-                };
-                canvas.fill_rounded_rect(sx, sy, sw, sh, sh * 0.5, track);
-
-                let thumb_h = (sh - 4.0).max(12.0);
-                let thumb_w = (sw * 0.597).round().clamp(thumb_h, sw - 6.0);
-                let travel = (sw - 4.0 - thumb_w).max(0.0);
-                let thumb_x = sx + 2.0 + travel * pos_t.clamp(-0.08, 1.08);
-                let thumb_y = sy + (sh - thumb_h) * 0.5;
-                let thumb_r = Rect::new(thumb_x, thumb_y, thumb_w, thumb_h);
-
-                if lift_t > 0.02 {
-                    // Draw magnified inset track slice clipped strictly inside the lifted lens
-                    let lens = lens_expanded_rect(thumb_r, lift_t, true);
-                    let mag_h = sh * (0.76 + 0.16 * lift_t);
-                    let mag_y = sy + (sh - mag_h) * 0.5;
-                    canvas.fill_rect_clipped_rounded(
-                        sx + 2.0,
-                        mag_y,
-                        (sw - 4.0).max(4.0),
-                        mag_h,
-                        lens.x,
-                        lens.y,
-                        lens.w,
-                        lens.h,
-                        lens.h * 0.5,
-                        false,
-                        track.with_alpha((track.a * (0.35 + 0.45 * lift_t)).clamp(0.0, 0.95)),
-                    );
-                }
-
-                draw_glass_pill_lens(canvas, thumb_r, lift_t, is_dark);
-
-                if ui.focused_widget_id.as_deref() == Some(id.as_str()) {
-                    canvas.stroke_rounded_rect(
-                        sx - 2.5,
-                        sy - 2.5,
-                        sw + 5.0,
-                        sh + 5.0,
-                        sh * 0.5 + 2.5,
-                        2.0,
-                        palette.accent.with_alpha(0.4),
-                    );
-                }
             }
             Self::Slider { rect, id, value } => {
                 let v = value.clamp(0.0, 1.0);
@@ -2832,9 +2974,21 @@ pub fn handle_pointer_motion(
 ) -> Option<WidgetAction> {
     ui.pointer_x = px;
     ui.pointer_y = py;
+    ui.update_switch_drag(px);
     ui.hovered_id = detect_hovered_widget(widgets, ui.viewport_height, px, py);
     let active = ui.active_slider_id.as_deref()?;
     find_slider_value(widgets, active, px)
+}
+
+/// Completes pointer press/drag interactions and emits delayed toggle commits on release.
+pub fn handle_pointer_release(ui: &mut UiInteraction) -> Option<WidgetAction> {
+    ui.pressed_id = None;
+    ui.active_slider_id = None;
+    let (id, new_checked, changed) = ui.finish_switch_drag()?;
+    changed.then_some(WidgetAction {
+        id,
+        value: ActionValue::Bool(new_checked),
+    })
 }
 
 fn detect_hovered_widget(
@@ -3095,12 +3249,8 @@ fn hit_press_node(
             return true;
         }
         Widget::Toggle { rect, id, checked } if toggle_visual_rect(*rect).contains(px, py) => {
-            ui.pressed_id = Some(id.clone());
+            ui.begin_switch_drag(id, toggle_visual_rect(*rect), *checked, px);
             ui.focused_widget_id = Some(id.clone());
-            res.action = Some(WidgetAction {
-                id: id.clone(),
-                value: ActionValue::Bool(!checked),
-            });
             res.needs_redraw = true;
             return true;
         }
@@ -3346,14 +3496,64 @@ mod tests {
         let hit_close = handle_pointer_press(&tree, &theme, &mut ui, 20.0, 20.0);
         assert_eq!(hit_close.window_op, Some(WindowOp::Close));
 
+        // Press lifts toggle lens without changing checked state until pointer release
         let hit_toggle = handle_pointer_press(&tree, &theme, &mut ui, 35.0, 72.0);
+        assert!(hit_toggle.needs_redraw);
+        assert!(hit_toggle.action.is_none());
+        assert!(ui.active_switch.is_some());
+        let release_toggle = handle_pointer_release(&mut ui);
         assert_eq!(
-            hit_toggle.action,
+            release_toggle,
             Some(WidgetAction {
                 id: "dark_mode".into(),
                 value: ActionValue::Bool(true),
             })
         );
+    }
+
+    #[test]
+    fn switch_press_drag_rubberband_and_midpoint_commit() {
+        let theme = RageTheme::default();
+        let mut ui = UiInteraction::default();
+        let track = Rect::new(20.0, 60.0, 62.0, 26.0);
+        let tree = vec![Widget::Toggle {
+            rect: track,
+            id: "wifi".into(),
+            checked: false,
+        }];
+
+        // 1. Stationary press -> release toggles false -> true
+        handle_pointer_press(&tree, &theme, &mut ui, 30.0, 73.0);
+        assert_eq!(ui.pressed_id.as_deref(), Some("wifi"));
+        assert_eq!(
+            handle_pointer_release(&mut ui),
+            Some(WidgetAction {
+                id: "wifi".into(),
+                value: ActionValue::Bool(true),
+            })
+        );
+
+        // 2. Drag past midpoint -> stays true on release; drag far past edge applies rubber-banding
+        handle_pointer_press(&tree, &theme, &mut ui, 26.0, 73.0);
+        handle_pointer_motion(&tree, &mut ui, 68.0, 73.0);
+        let dragged_pos = ui.active_switch.as_ref().unwrap().current_pos;
+        assert!(dragged_pos > 1.0 && dragged_pos < 1.2, "expected rubber-band overshoot, got {dragged_pos}");
+        assert_eq!(
+            handle_pointer_release(&mut ui),
+            Some(WidgetAction {
+                id: "wifi".into(),
+                value: ActionValue::Bool(true),
+            })
+        );
+
+        // 3. Dragging past midpoint and back below 0.5 before release cancels toggle
+        handle_pointer_press(&tree, &theme, &mut ui, 26.0, 73.0);
+        handle_pointer_motion(&tree, &mut ui, 44.0, 73.0);
+        assert!(ui.active_switch.as_ref().unwrap().dragged);
+        assert!(ui.active_switch.as_ref().unwrap().current_pos >= 0.5);
+        handle_pointer_motion(&tree, &mut ui, 28.0, 73.0);
+        assert!(ui.active_switch.as_ref().unwrap().current_pos < 0.5);
+        assert_eq!(handle_pointer_release(&mut ui), None);
     }
 
     #[test]
@@ -3627,5 +3827,107 @@ mod tests {
         ui.now = t0 + std::time::Duration::from_millis(200);
         ui.active_window = false;
         assert!(!ui.caret_visible());
+    }
+
+    #[test]
+    fn switch_lifted_lens_punches_out_track_and_renders_clear_glass_ring() {
+        let w = 140_i32;
+        let h = 72_i32;
+        let track = Rect::new(39.0, 23.0, 62.0, 26.0);
+        let accent = Color::from_rgb_hex(0x0A84FF);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        for py in 0..h {
+            for px in 0..w {
+                let i = ((py * w + px) * 4) as usize;
+                // Dark blue backdrop in BGRA
+                buf[i] = 110;
+                buf[i + 1] = 52;
+                buf[i + 2] = 28;
+                buf[i + 3] = 255;
+            }
+        }
+        let mut ui = UiInteraction::default();
+        ui.set_anim_immediate("sw_lift:sw", 1.0);
+        ui.set_anim_immediate("sw_pos:sw", 1.0);
+        ui.set_anim_immediate("sw_col:sw", 1.0);
+        ui.pressed_id = Some("sw".into());
+        {
+            let mut canvas = Canvas::new(w, h, &mut buf);
+            draw_animated_switch(&mut canvas, &ui, "sw", track, true, true, accent, false);
+        }
+        let px_bgr = |x: i32, y: i32| {
+            let i = ((y * w + x) * 4) as usize;
+            (buf[i], buf[i + 1], buf[i + 2])
+        };
+        // Center of inner refracted capsule (around x=78, y=36) stays distinctly green (#30D158)
+        let (cb, cg, cr) = px_bgr(78, 36);
+        assert!(cg > cb + 35 && cg > cr + 60, "expected vivid green inner pill, got BGR=({cb},{cg},{cr})");
+
+        // Top clear glass ring inside lifted lens (y=24, above inner pill top y=26.9 and below rim) shows blue backdrop
+        let (rb, rg, rr) = px_bgr(78, 24);
+        assert!(rb > rg + 10 && rb > rr + 20, "expected clear blue backdrop in glass ring gap, got BGR=({rb},{rg},{rr})");
+
+        if let Ok(path) = std::env::var("RAGE_DUMP_SWITCH_PNG") {
+            let cw = 140_i32;
+            let ch = 72_i32;
+            let scale = 3_i32;
+            let gap = 6_i32;
+            let states = [
+                ("ON rest", true, false, false),
+                ("ON held", true, true, false),
+                ("ON drag mid", true, true, true),
+                ("OFF focus", false, false, false),
+            ];
+            let out_w = cw * scale;
+            let out_h = (ch * states.len() as i32 + gap * (states.len() as i32 - 1)) * scale;
+            let mut rgba = vec![0u8; (out_w * out_h * 4) as usize];
+            for c in rgba.chunks_exact_mut(4) {
+                c.copy_from_slice(&[20, 20, 24, 255]);
+            }
+            for (idx, (_, checked, held, mid)) in states.iter().enumerate() {
+                let mut cell = vec![0u8; (cw * ch * 4) as usize];
+                for py in 0..ch {
+                    for px in 0..cw {
+                        let diag = (px as f32 * 0.7 + py as f32) / (cw as f32 * 0.7 + ch as f32);
+                        let i = ((py * cw + px) * 4) as usize;
+                        // Diagonal teal/blue gradient backdrop
+                        let r = (36.0 + 38.0 * (1.0 - diag)) as u8;
+                        let g = (140.0 * (1.0 - diag) + 66.0 * diag) as u8;
+                        let b = (105.0 * (1.0 - diag) + 128.0 * diag) as u8;
+                        cell[i] = b;
+                        cell[i + 1] = g;
+                        cell[i + 2] = r;
+                        cell[i + 3] = 255;
+                    }
+                }
+                let mut sui = UiInteraction::default();
+                let target = if *mid { 0.45 } else if *checked { 1.0 } else { 0.0 };
+                sui.set_anim_immediate("sw_lift:d", if *held { 1.0 } else { 0.0 });
+                sui.set_anim_immediate("sw_pos:d", target);
+                sui.set_anim_immediate("sw_col:d", if target >= 0.5 { 1.0 } else { 0.0 });
+                if *held {
+                    sui.pressed_id = Some("d".into());
+                }
+                let focused = !*checked && !*held;
+                {
+                    let mut c = Canvas::new(cw, ch, &mut cell);
+                    draw_animated_switch(&mut c, &sui, "d", Rect::new(39.0, 23.0, 62.0, 26.0), *checked, true, accent, focused);
+                }
+                let y_off = idx as i32 * (ch + gap) * scale;
+                for sy in 0..ch {
+                    for sx in 0..cw {
+                        let si = ((sy * cw + sx) * 4) as usize;
+                        let px_rgba = [cell[si + 2], cell[si + 1], cell[si], 255];
+                        for dy in 0..scale {
+                            for dx in 0..scale {
+                                let di = (((y_off + sy * scale + dy) * out_w + (sx * scale + dx)) * 4) as usize;
+                                rgba[di..di + 4].copy_from_slice(&px_rgba);
+                            }
+                        }
+                    }
+                }
+            }
+            let _ = crate::media::save_rgba_png(std::path::Path::new(&path), out_w as u32, out_h as u32, &rgba, false);
+        }
     }
 }
