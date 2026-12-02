@@ -47,7 +47,7 @@ else
     pkgname=("${_all_rage_pkgs[@]}")
 fi
 
-pkgver=0.1.33
+pkgver=0.1.34
 pkgrel=1
 pkgdesc='Pure-Rust Wayland desktop environment and apps for Arch Linux'
 arch=('x86_64')
@@ -229,8 +229,6 @@ package_rage-session() {
         "$pkgdir/usr/share/xdg-desktop-portal/rageos-portals.conf"
     install -Dm644 "$root/packaging/arch/polkit/org.rageos.pkexec.policy" \
         "$pkgdir/usr/share/polkit-1/actions/org.rageos.pkexec.policy"
-    install -Dm644 "$root/packaging/arch/session/rageos-plymouth-shutdown.tmpfiles" \
-        "$pkgdir/usr/lib/tmpfiles.d/rageos-plymouth-shutdown.conf"
 }
 
 package_rage-files() {

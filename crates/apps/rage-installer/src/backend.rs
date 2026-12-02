@@ -379,7 +379,7 @@ fi
     script.push_str("if [[ -e /mnt/usr/lib/systemd/system/scx_loader.service ]]; then arch-chroot /mnt systemctl enable scx_loader || true; fi\n");
     script.push_str(
         r#"mkdir -p /mnt/etc/plymouth /mnt/etc/mkinitcpio.conf.d
-printf '[Daemon]\nTheme=rageos\nShowDelay=0\nDeviceTimeout=5\n' > /mnt/etc/plymouth/plymouthd.conf
+printf '[Daemon]\nTheme=rageos\nShowDelay=0\nDeviceTimeout=5\nUseSimpledrmNoLuks=true\n' > /mnt/etc/plymouth/plymouthd.conf
 printf 'HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsole plymouth block filesystems fsck)\n' > /mnt/etc/mkinitcpio.conf.d/rageos-plymouth.conf
 "#,
     );
@@ -545,6 +545,7 @@ mod tests {
         assert!(script.contains("systemctl mask getty@tty1.service"));
         assert!(script.contains("systemctl enable scx_loader"));
         assert!(script.contains("Theme=rageos"));
+        assert!(script.contains("UseSimpledrmNoLuks=true"));
         assert!(script.contains("sd-vconsole plymouth block filesystems fsck"));
         assert!(script.contains("quiet splash loglevel=3 rd.udev.log_level=3 udev.log_level=3 rd.systemd.show_status=false systemd.show_status=false nowatchdog vt.global_cursor_default=0"));
         assert!(script.contains("GRUB_TIMEOUT_STYLE=hidden"));
