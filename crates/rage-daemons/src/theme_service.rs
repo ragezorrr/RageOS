@@ -183,6 +183,14 @@ impl ThemeService {
         self.update_and_emit(&ctxt, |g| g.prefs.show_battery_pct = v).await
     }
 
+    async fn set_show_input_name(
+        &self,
+        v: bool,
+        #[zbus(signal_emitter)] ctxt: SignalEmitter<'_>,
+    ) -> zbus::fdo::Result<()> {
+        self.update_and_emit(&ctxt, |g| g.prefs.show_input_name = v).await
+    }
+
     async fn set_show_wifi(
         &self,
         v: bool,

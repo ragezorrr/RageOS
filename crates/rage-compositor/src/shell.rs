@@ -318,6 +318,8 @@ pub enum PopupAction {
         item_id: i32,
     },
     ActivateTrayOverflow(usize),
+    SetKeyboardLayout(usize),
+    ToggleShowInputName,
     ToggleBatteryPct,
     ToggleDnd,
     ToggleWifi,
@@ -355,6 +357,7 @@ pub struct PopupMenuItem {
     pub label: String,
     pub action: PopupAction,
     pub icon: Option<IconKind>,
+    pub toggle_state: Option<bool>,
     pub disabled: bool,
     pub is_separator: bool,
     pub is_header: bool,
@@ -367,6 +370,20 @@ impl PopupMenuItem {
             label: label.into(),
             action,
             icon: None,
+            toggle_state: None,
+            disabled: false,
+            is_separator: false,
+            is_header: false,
+            destructive: false,
+        }
+    }
+
+    pub fn toggle(label: impl Into<String>, on: bool, action: PopupAction) -> Self {
+        Self {
+            label: label.into(),
+            action,
+            icon: None,
+            toggle_state: Some(on),
             disabled: false,
             is_separator: false,
             is_header: false,
@@ -384,6 +401,7 @@ impl PopupMenuItem {
             label: label.into(),
             action: PopupAction::Noop,
             icon: None,
+            toggle_state: None,
             disabled: true,
             is_separator: false,
             is_header: false,
@@ -396,6 +414,7 @@ impl PopupMenuItem {
             label: label.into(),
             action,
             icon: None,
+            toggle_state: None,
             disabled: false,
             is_separator: false,
             is_header: false,
@@ -408,6 +427,7 @@ impl PopupMenuItem {
             label: label.into(),
             action: PopupAction::Noop,
             icon: None,
+            toggle_state: None,
             disabled: false,
             is_separator: false,
             is_header: true,
@@ -420,11 +440,23 @@ impl PopupMenuItem {
             label: String::new(),
             action: PopupAction::Noop,
             icon: None,
+            toggle_state: None,
             disabled: false,
             is_separator: true,
             is_header: false,
             destructive: false,
         }
+    }
+}
+
+/// Shared row height for popup layout, hit-testing, and rendering.
+pub(crate) fn popup_item_height(item: &PopupMenuItem) -> f32 {
+    if item.is_separator {
+        10.0
+    } else if item.toggle_state.is_some() {
+        32.0
+    } else {
+        26.0
     }
 }
 
@@ -444,11 +476,7 @@ impl PopupMenu {
         output_size: Size<i32, Logical>,
         items: Vec<PopupMenuItem>,
     ) -> Self {
-        let h: f32 = 12.0
-            + items
-                .iter()
-                .map(|i| if i.is_separator { 10.0 } else { 26.0 })
-                .sum::<f32>();
+        let h: f32 = 12.0 + items.iter().map(popup_item_height).sum::<f32>();
         let max_x = (output_size.w as f32 - width - 8.0).max(8.0);
         let max_y = (output_size.h as f32 - h - 8.0).max(8.0);
         Self {
@@ -466,15 +494,16 @@ impl PopupMenu {
         let ly = py - self.rect.y;
         let mut y = 6.0;
         for (idx, item) in self.items.iter().enumerate() {
+            let row_h = popup_item_height(item);
             if item.is_separator {
-                y += 10.0;
+                y += row_h;
                 continue;
             }
-            let row = Rect::new(5.0, y, self.rect.w - 10.0, 26.0);
+            let row = Rect::new(5.0, y, self.rect.w - 10.0, row_h);
             if row.contains(lx, ly) {
                 return if item.is_header || item.disabled { None } else { Some(idx) };
             }
-            y += 26.0;
+            y += row_h;
         }
         None
     }
@@ -542,6 +571,7 @@ pub struct ShellModel {
     pub dnd_enabled: bool,
     pub show_battery: bool,
     pub show_battery_pct: bool,
+    pub show_input_name: bool,
     pub show_wifi: bool,
     pub show_search: bool,
     pub tray_overflow_expanded: bool,
@@ -592,6 +622,7 @@ impl Default for ShellModel {
             dnd_enabled: false,
             show_battery: true,
             show_battery_pct: false,
+            show_input_name: false,
             show_wifi: true,
             show_search: true,
             tray_overflow_expanded: false,
@@ -745,6 +776,8 @@ pub struct ShellClickResult {
     pub minimize_focused_window: bool,
     pub maximize_focused_window: bool,
     pub switch_keyboard_layout: bool,
+    pub set_keyboard_layout_index: Option<usize>,
+    pub show_input_name_changed: Option<bool>,
     pub power_action: Option<PowerAction>,
     pub logout: bool,
     pub lock_changed: Option<bool>,
@@ -1912,6 +1945,36 @@ impl ShellState {
         false
     }
 
+    fn build_keyboard_popup_items(&self) -> Vec<PopupMenuItem> {
+        let is_ru = self.model.keyboard_layout.eq_ignore_ascii_case("RU");
+        let layout_item = |active: bool, label: &str, idx: usize| {
+            let txt = if active {
+                format!("✓ {label}")
+            } else {
+                format!("   {label}")
+            };
+            PopupMenuItem::item(txt, PopupAction::SetKeyboardLayout(idx))
+        };
+        vec![
+            layout_item(!is_ru, "English (US)", 0),
+            layout_item(is_ru, "Russian", 1),
+            PopupMenuItem::separator(),
+            PopupMenuItem::item(
+                if self.model.show_input_name {
+                    "✓ Show Input Source Name"
+                } else {
+                    "   Show Input Source Name"
+                },
+                PopupAction::ToggleShowInputName,
+            ),
+            PopupMenuItem::separator(),
+            PopupMenuItem::item(
+                "Input Settings...",
+                PopupAction::LaunchExec("rage-settings --tab input".into()),
+            ),
+        ]
+    }
+
     fn build_battery_popup_items(&self) -> Vec<PopupMenuItem> {
         let batt_line = if self.model.battery_present {
             format!("Battery: {}% • {}", self.model.battery_pct, self.model.battery_status_text)
@@ -1940,41 +2003,33 @@ impl ShellState {
             profile_item("balanced", "Balanced"),
             profile_item("performance", "Performance"),
             PopupMenuItem::separator(),
-            PopupMenuItem::item(
-                if self.model.show_battery_pct {
-                    "✓ Show Percentage"
-                } else {
-                    "   Show Percentage"
-                },
-                PopupAction::ToggleBatteryPct,
-            ),
+            PopupMenuItem::toggle("Show Percentage", self.model.show_battery_pct, PopupAction::ToggleBatteryPct),
+            PopupMenuItem::separator(),
             PopupMenuItem::item(
                 "Battery Settings...",
                 PopupAction::LaunchExec("rage-settings --tab battery".into()),
-            )
-            .with_icon(IconKind::Settings),
+            ),
         ]
     }
 
     fn build_wifi_popup_items(&self) -> Vec<PopupMenuItem> {
-        let mut items = Vec::new();
-        if self.model.ethernet_connected {
-            items.push(PopupMenuItem::header("● Ethernet: Connected"));
-            items.push(PopupMenuItem::separator());
-        }
-        items.push(PopupMenuItem::item(
-            if self.model.wifi_enabled {
-                "Turn Wi-Fi Off"
-            } else {
-                "Turn Wi-Fi On"
-            },
+        let mut items = vec![PopupMenuItem::toggle(
+            "Wi-Fi",
+            self.model.wifi_enabled,
             PopupAction::ToggleWifi,
-        ));
+        )];
+        if self.model.ethernet_connected {
+            items.push(PopupMenuItem::header("Ethernet: Connected"));
+        }
         items.push(PopupMenuItem::separator());
         if !self.model.wifi_enabled {
-            items.push(PopupMenuItem::header("Wi-Fi is Turned Off"));
+            if !self.model.ethernet_connected {
+                items.push(PopupMenuItem::header("Wi-Fi is Turned Off"));
+                items.push(PopupMenuItem::separator());
+            }
         } else if self.model.wifi_networks.is_empty() {
             items.push(PopupMenuItem::header("Scanning networks..."));
+            items.push(PopupMenuItem::separator());
         } else {
             for (active, ssid, sig) in &self.model.wifi_networks {
                 let prefix = if *active { "✓" } else { "  " };
@@ -1983,16 +2038,28 @@ impl ShellState {
                     PopupAction::ConnectWifi(ssid.clone()),
                 ));
             }
+            items.push(PopupMenuItem::separator());
         }
-        items.push(PopupMenuItem::separator());
-        items.push(
-            PopupMenuItem::item(
-                "Wi-Fi Settings...",
+        if self.model.ethernet_connected {
+            items.push(PopupMenuItem::item(
+                "Network Settings...",
                 PopupAction::LaunchExec("rage-settings --tab wifi".into()),
-            )
-            .with_icon(IconKind::Settings),
-        );
+            ));
+        }
+        items.push(PopupMenuItem::item(
+            "Wi-Fi Settings...",
+            PopupAction::LaunchExec("rage-settings --tab wifi".into()),
+        ));
         items
+    }
+
+    fn rebuild_open_popup_for_tag(&self, tag: &str) -> Option<Vec<PopupMenuItem>> {
+        match tag {
+            "wifi" => Some(self.build_wifi_popup_items()),
+            "battery" => Some(self.build_battery_popup_items()),
+            "kbd" => Some(self.build_keyboard_popup_items()),
+            _ => None,
+        }
     }
 
     fn trigger_wifi_scan_async(&mut self) {
@@ -4694,9 +4761,28 @@ impl ShellState {
         if let Some(menu) = self.open_menu.clone() {
             if let Some(item) = menu.item_at(px, py) {
                 let action = item.action.clone();
-                self.open_menu = None;
+                let is_toggle = item.toggle_state.is_some();
+                let res = self.execute_popup_action(action, theme);
+                if is_toggle {
+                    if let Some(items) = self.rebuild_open_popup_for_tag(&menu.tag) {
+                        self.open_menu = Some(PopupMenu::new(
+                            menu.tag,
+                            menu.rect.x,
+                            menu.rect.y,
+                            menu.rect.w,
+                            self.output_size,
+                            items,
+                        ));
+                    } else {
+                        self.open_menu = None;
+                    }
+                    self.popup_dirty = true;
+                    self.topbar_dirty = true;
+                } else {
+                    self.open_menu = None;
+                }
                 self.ui_dirty = true;
-                return self.execute_popup_action(action, theme);
+                return res;
             }
             self.open_menu = None;
             self.ui_dirty = true;
@@ -4838,11 +4924,33 @@ impl ShellState {
                 ];
                 self.open_menu = Some(PopupMenu::new("user", reg.user_btn.x, top_y, 200.0, self.output_size, items));
             } else if reg.kbd_btn.contains(px, py) {
-                self.open_menu = None;
+                self.overlay = ActiveOverlay::None;
+                if is_right_click {
+                    self.open_menu = None;
+                    self.topbar_dirty = true;
+                    return ShellClickResult {
+                        consumed: true,
+                        switch_keyboard_layout: true,
+                        ..Default::default()
+                    };
+                }
+                let was_open = dismissed_menu_tag.as_deref() == Some("kbd");
+                if !was_open {
+                    let w = 220.0;
+                    let anchor_x = reg.kbd_btn.x + reg.kbd_btn.w - w;
+                    self.open_menu = Some(PopupMenu::new(
+                        "kbd",
+                        anchor_x,
+                        top_y,
+                        w,
+                        self.output_size,
+                        self.build_keyboard_popup_items(),
+                    ));
+                }
                 self.topbar_dirty = true;
+                self.popup_dirty = true;
                 return ShellClickResult {
                     consumed: true,
-                    switch_keyboard_layout: true,
                     ..Default::default()
                 };
             } else if reg.app_btn.contains(px, py) {
@@ -5713,6 +5821,24 @@ impl ShellState {
                         consumed: true,
                         ..Default::default()
                     }
+                }
+            }
+            PopupAction::SetKeyboardLayout(idx) => {
+                self.topbar_dirty = true;
+                ShellClickResult {
+                    consumed: true,
+                    set_keyboard_layout_index: Some(idx),
+                    ..Default::default()
+                }
+            }
+            PopupAction::ToggleShowInputName => {
+                self.model.show_input_name = !self.model.show_input_name;
+                theme.prefs.show_input_name = self.model.show_input_name;
+                self.topbar_dirty = true;
+                ShellClickResult {
+                    consumed: true,
+                    show_input_name_changed: Some(self.model.show_input_name),
+                    ..Default::default()
                 }
             }
             PopupAction::ToggleBatteryPct => {
@@ -8333,6 +8459,128 @@ mod tests {
         assert_eq!(menu.item_index_at(140.0, 106.0 + 52.0 + 10.0), None);
         let _buf = render_popup_menu_buffer(&menu, &theme, &mut shell.fonts, 140.0, 106.0 + 36.0);
     }
+
+    #[test]
+    fn topbar_keyboard_indicator_keycap_and_popup_menu() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        let reg_compact = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
+        assert!(!shell.model.show_input_name);
+        assert!(reg_compact.kbd_btn.w >= 28.0);
+
+        // Left-click opens dedicated "kbd" popup menu instead of cycling directly
+        let open = shell.handle_pointer_press(
+            reg_compact.kbd_btn.x + reg_compact.kbd_btn.w * 0.5,
+            reg_compact.kbd_btn.y + 8.0,
+            false,
+            &mut theme,
+        );
+        assert!(open.consumed);
+        assert!(!open.switch_keyboard_layout);
+        assert_eq!(shell.open_menu.as_ref().map(|m| m.tag.as_str()), Some("kbd"));
+
+        // Selecting layout index emits explicit layout change
+        let pick_ru = shell.execute_popup_action(PopupAction::SetKeyboardLayout(1), &mut theme);
+        assert!(pick_ru.consumed);
+        assert_eq!(pick_ru.set_keyboard_layout_index, Some(1));
+
+        // Toggling Show Input Source Name widens indicator hitbox and syncs theme pref
+        let toggle_name = shell.execute_popup_action(PopupAction::ToggleShowInputName, &mut theme);
+        assert!(toggle_name.consumed);
+        assert_eq!(toggle_name.show_input_name_changed, Some(true));
+        assert!(shell.model.show_input_name);
+        assert!(theme.prefs.show_input_name);
+        let reg_named = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
+        assert!(reg_named.kbd_btn.w > reg_compact.kbd_btn.w + 14.0);
+
+        // Right-click on kbd_btn cycles layout immediately
+        let rclick = shell.handle_pointer_press(
+            reg_named.kbd_btn.x + 8.0,
+            reg_named.kbd_btn.y + 8.0,
+            true,
+            &mut theme,
+        );
+        assert!(rclick.consumed);
+        assert!(rclick.switch_keyboard_layout);
+
+        let _px = crate::shell_ui::rasterize_topbar_pixels(
+            &shell.layout,
+            &theme,
+            &mut shell.fonts,
+            &shell.model,
+            ActiveOverlay::None,
+            shell.open_menu.as_ref(),
+            None,
+            reg_named.kbd_btn.x + 10.0,
+            reg_named.kbd_btn.y + 8.0,
+        );
+    }
+
+    #[test]
+    fn topbar_right_cluster_order_and_live_toggle_popovers() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.model.show_battery = true;
+        shell.model.show_wifi = true;
+        shell.model.show_search = true;
+
+        let reg = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
+        assert!(reg.batt_icon.x < reg.wifi_icon.x);
+        assert!(reg.wifi_icon.x < reg.kbd_btn.x);
+        assert!(reg.kbd_btn.x < reg.search_icon.x);
+        assert!(reg.search_icon.x < reg.cc_icon.x);
+        assert!(reg.cc_icon.x < reg.clock_btn.x);
+
+        // Open Wi-Fi popover and click its native toggle row without closing the popover
+        let open_wifi = shell.handle_pointer_press(
+            reg.wifi_icon.x + reg.wifi_icon.w * 0.5,
+            14.0,
+            false,
+            &mut theme,
+        );
+        assert!(open_wifi.consumed);
+        let menu = shell.open_menu.as_ref().expect("wifi menu");
+        assert_eq!(menu.items[0].toggle_state, Some(true));
+        let toggle_res = shell.handle_pointer_press(
+            menu.rect.x + menu.rect.w - 20.0,
+            menu.rect.y + 18.0,
+            false,
+            &mut theme,
+        );
+        assert!(toggle_res.consumed);
+        assert!(!shell.model.wifi_enabled);
+        let updated_menu = shell.open_menu.as_ref().expect("toggle keeps wifi popover open");
+        assert_eq!(updated_menu.items[0].toggle_state, Some(false));
+
+        // Open Battery popover and click its Show Percentage toggle row
+        let open_batt = shell.handle_pointer_press(
+            reg.batt_icon.x + reg.batt_icon.w * 0.5,
+            14.0,
+            false,
+            &mut theme,
+        );
+        assert!(open_batt.consumed);
+        let batt_menu = shell.open_menu.as_ref().expect("battery menu");
+        let pct_idx = batt_menu
+            .items
+            .iter()
+            .position(|i| i.action == PopupAction::ToggleBatteryPct)
+            .expect("battery percentage toggle row");
+        assert_eq!(batt_menu.items[pct_idx].toggle_state, Some(false));
+        let y_off: f32 = 6.0 + batt_menu.items[..pct_idx].iter().map(popup_item_height).sum::<f32>() + 16.0;
+        let click_pct = shell.handle_pointer_press(
+            batt_menu.rect.x + 40.0,
+            batt_menu.rect.y + y_off,
+            false,
+            &mut theme,
+        );
+        assert!(click_pct.consumed);
+        assert!(shell.model.show_battery_pct);
+        assert_eq!(
+            shell.open_menu.as_ref().unwrap().items[pct_idx].toggle_state,
+            Some(true)
+        );
+    }
 }
 
 /// Parses FreeDesktop `[key, label, ...]` action pairs, filtering blank labels.
@@ -8453,6 +8701,7 @@ fn apply_theme_prefs_to_model(model: &mut ShellModel, theme: &RageTheme) {
     let clock_changed = model.clock_24h != theme.prefs.clock_24h;
     model.show_battery = theme.prefs.show_battery;
     model.show_battery_pct = theme.prefs.show_battery_pct;
+    model.show_input_name = theme.prefs.show_input_name;
     model.show_wifi = theme.prefs.show_wifi;
     model.show_search = theme.prefs.show_search;
     model.clock_24h = theme.prefs.clock_24h;

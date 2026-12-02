@@ -1146,6 +1146,9 @@ impl RageState {
         if let Some(show_pct) = click.show_battery_pct_changed {
             self.push_theme_bool_dbus("SetShowBatteryPct", show_pct);
         }
+        if let Some(show_input) = click.show_input_name_changed {
+            self.push_theme_bool_dbus("SetShowInputName", show_input);
+        }
         if let Some(auto_hide) = click.dock_auto_hide_changed {
             self.push_theme_bool_dbus("SetDockAutoHide", auto_hide);
         }
@@ -1180,7 +1183,9 @@ impl RageState {
                 crate::shell::spawn_app_command(&exec, socket_name);
             }
         }
-        if click.switch_keyboard_layout {
+        if let Some(idx) = click.set_keyboard_layout_index {
+            self.set_keyboard_layout_index(idx);
+        } else if click.switch_keyboard_layout {
             self.cycle_keyboard_layout();
         }
         if let Some(power) = click.power_action {
@@ -1534,7 +1539,7 @@ impl RageState {
             .show_osd(rage_ui::IconKind::Maximize, osd_label, None);
     }
 
-    /// Cycles the active XKB keyboard layout (`US` <-> `RU`) and updates the TopBar pill.
+    /// Cycles the active XKB keyboard layout (`US` <-> `RU`) and updates the TopBar indicator.
     pub fn cycle_keyboard_layout(&mut self) {
         let mut active_idx = (self.keyboard_layout_idx + 1) % 2;
         if let Some(kbd) = self.seat.get_keyboard() {
@@ -1547,6 +1552,19 @@ impl RageState {
         }
         self.keyboard_layout_idx = active_idx;
         let lbl = if self.keyboard_layout_idx == 0 { "US" } else { "RU" };
+        self.shell.set_keyboard_layout(lbl);
+    }
+
+    /// Switches directly to the requested XKB layout index (`0` = `US`, `1` = `RU`).
+    pub fn set_keyboard_layout_index(&mut self, idx: usize) {
+        let target = idx % 2;
+        if let Some(kbd) = self.seat.get_keyboard() {
+            kbd.with_xkb_state(self, |mut xkb| {
+                xkb.set_layout(smithay::input::keyboard::Layout(target as u32));
+            });
+        }
+        self.keyboard_layout_idx = target;
+        let lbl = if target == 0 { "US" } else { "RU" };
         self.shell.set_keyboard_layout(lbl);
     }
 

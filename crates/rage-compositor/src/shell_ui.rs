@@ -54,61 +54,63 @@ impl TopBarRegions {
 
         let user_btn = Rect::new(8.0, pill_y, 30.0, pill_h);
 
-        let app_label = fonts.elide_text(&model.focused_app_name, 200.0, 13.0, true);
-        let app_w = fonts.measure_width_bold(&app_label, 13.0);
+        let app_label = fonts.elide_text(&model.focused_app_name, 200.0, 13.5, true);
+        let app_w = fonts.measure_width_bold(&app_label, 13.5);
         let app_btn = Rect::new(40.0, pill_y, app_w + 18.0, pill_h);
 
         let mut mx = app_btn.x + app_btn.w + 4.0;
         let mut menus = Vec::new();
         for name in ["File", "Edit", "View", "Window"] {
-            let iw = fonts.measure_width(name, 13.0);
+            let iw = fonts.measure_width_bold(name, 13.0);
             let r = Rect::new(mx, pill_y, iw + 18.0, pill_h);
             menus.push((name.to_string(), r));
             mx += r.w + 2.0;
         }
 
-        let clock_w = fonts.measure_width_tabular(&model.clock_text, 13.0, false);
-        let clock_btn = Rect::new((w - clock_w - 22.0).max(mx + 12.0), pill_y, clock_w + 16.0, pill_h);
+        let gap = 4.0_f32;
+        let clock_w = fonts.measure_width_tabular(&model.clock_text, 13.0, true);
+        let clock_btn = Rect::new((w - clock_w - 26.0).max(mx + 12.0), pill_y, clock_w + 18.0, pill_h);
 
-        let cc_icon = Rect::new(clock_btn.x - 32.0, pill_y, 30.0, pill_h);
+        let cc_icon = Rect::new(clock_btn.x - 34.0 - gap, pill_y, 34.0, pill_h);
         let mut cursor_x = cc_icon.x;
         let search_icon = if model.show_search {
-            cursor_x -= 30.0;
-            Rect::new(cursor_x, pill_y, 28.0, pill_h)
+            cursor_x -= 34.0 + gap;
+            Rect::new(cursor_x, pill_y, 34.0, pill_h)
         } else {
             Rect::new(cursor_x, pill_y, 0.0, 0.0)
         };
+        let kbd_w = keyboard_pill_width(fonts, &model.keyboard_layout, model.show_input_name);
+        cursor_x -= kbd_w + gap;
+        let kbd_btn = Rect::new(cursor_x.max(mx + 8.0), pill_y, kbd_w, pill_h);
+        cursor_x = kbd_btn.x;
+
         let dnd_icon = if model.dnd_enabled {
-            cursor_x -= 28.0;
-            Rect::new(cursor_x, pill_y, 26.0, pill_h)
+            cursor_x -= 32.0 + gap;
+            Rect::new(cursor_x, pill_y, 32.0, pill_h)
         } else {
             Rect::new(cursor_x, pill_y, 0.0, 0.0)
         };
         let wifi_icon = if model.show_wifi || model.ethernet_connected {
-            cursor_x -= 30.0;
-            Rect::new(cursor_x, pill_y, 28.0, pill_h)
+            cursor_x -= 34.0 + gap;
+            Rect::new(cursor_x, pill_y, 34.0, pill_h)
         } else {
             Rect::new(cursor_x, pill_y, 0.0, 0.0)
         };
         let batt_icon = if model.show_battery {
             let pct_w = if model.show_battery_pct {
                 let pct_str = format!("{}%", model.battery_pct.min(100));
-                fonts.measure_width_tabular(&pct_str, 11.5, false) + 5.0
+                fonts.measure_width_tabular(&pct_str, 11.5, true) + 5.0
             } else {
                 0.0
             };
-            let bw = (pct_w + 33.0).ceil();
-            cursor_x -= bw + 2.0;
+            let bw = (pct_w + 36.0).ceil();
+            cursor_x -= bw + gap;
             Rect::new(cursor_x, pill_y, bw, pill_h)
         } else {
             Rect::new(cursor_x, pill_y, 0.0, 0.0)
         };
         let tray_x = cursor_x;
-        let tray_cluster = Rect::new(tray_x, pill_y, (clock_btn.x - tray_x - 2.0).max(0.0), pill_h);
-
-        let kbd_tw = fonts.measure_width_bold(&model.keyboard_layout, 11.5);
-        let kbd_w = (kbd_tw + 14.0).max(28.0);
-        let kbd_btn = Rect::new((tray_cluster.x - kbd_w - 6.0).max(mx + 8.0), pill_y, kbd_w, pill_h);
+        let tray_cluster = Rect::new(tray_x, pill_y, (clock_btn.x - tray_x - gap).max(0.0), pill_h);
 
         let mut tray_items = Vec::new();
         let mut hidden_tray_indices = Vec::new();
@@ -118,8 +120,8 @@ impl TopBarRegions {
         } else {
             4
         };
-        let mut tx = kbd_btn.x - 4.0;
-        let badge_w = 26.0;
+        let mut tx = tray_cluster.x - 4.0;
+        let badge_w = 28.0;
         for idx in 0..total_tray {
             if tray_items.len() >= inline_cap {
                 hidden_tray_indices.extend(idx..total_tray);
@@ -142,9 +144,9 @@ impl TopBarRegions {
         let overflow_btn = if !hidden_tray_indices.is_empty()
             || (model.tray_overflow_expanded && total_tray > 4)
         {
-            let ov_w = 22.0;
+            let ov_w = 24.0;
             let ov_x = (tx - ov_w - 2.0).max(mx + 8.0);
-            if ov_x + ov_w <= kbd_btn.x {
+            if ov_x + ov_w <= tray_cluster.x {
                 Rect::new(ov_x, pill_y, ov_w, pill_h)
             } else {
                 Rect::new(cursor_x, pill_y, 0.0, 0.0)
@@ -234,6 +236,68 @@ fn draw_topbar_overflow_chevrons(
     draw_pair(canvas, 0.0, fg);
 }
 
+/// Maps compact XKB layout codes to readable display names for the TopBar and menu.
+pub(crate) fn keyboard_layout_display_name(code: &str) -> &'static str {
+    if code.eq_ignore_ascii_case("RU") {
+        "Russian"
+    } else {
+        "U.S."
+    }
+}
+
+fn keyboard_keycap_width(fonts: &mut FontCache, code: &str) -> f32 {
+    let tw = fonts.measure_width_bold(code, 10.0);
+    (tw + 8.0).round().clamp(21.0, 34.0)
+}
+
+fn keyboard_pill_width(fonts: &mut FontCache, code: &str, show_input_name: bool) -> f32 {
+    let cap_w = keyboard_keycap_width(fonts, code);
+    if show_input_name {
+        let name_w = fonts.measure_width_bold(keyboard_layout_display_name(code), 12.5);
+        (cap_w + 6.0 + name_w + 14.0).max(cap_w + 20.0)
+    } else {
+        (cap_w + 12.0).max(34.0)
+    }
+}
+
+/// Draws a monochrome rounded keycap badge for the active keyboard layout with optional layout name.
+#[allow(clippy::too_many_arguments)]
+fn draw_topbar_keyboard_indicator(
+    canvas: &mut Canvas<'_>,
+    fonts: &mut FontCache,
+    r: Rect,
+    cy: f32,
+    baseline: f32,
+    code: &str,
+    show_input_name: bool,
+    fg: Color,
+    shadow: Option<Color>,
+) {
+    let cap_w = keyboard_keycap_width(fonts, code);
+    let cap_h = 14.0_f32;
+    let cap_x = if show_input_name {
+        (r.x + 7.0).round()
+    } else {
+        (r.x + (r.w - cap_w) * 0.5).round()
+    };
+    let cap_y = (cy - cap_h * 0.5).round();
+    canvas.stroke_continuous_rect(cap_x, cap_y, cap_w, cap_h, 4.0, 1.4, fg);
+
+    let code_tw = fonts.measure_width_bold(code, 10.0);
+    let code_tx = (cap_x + (cap_w - code_tw) * 0.5).round();
+    let code_by = cap_y + 10.5;
+    canvas.draw_text_bold(fonts, code, code_tx, code_by, 10.0, fg);
+
+    if show_input_name {
+        let name = keyboard_layout_display_name(code);
+        let nx = cap_x + cap_w + 6.0;
+        if let Some(sh) = shadow {
+            canvas.draw_text_bold(fonts, name, nx, baseline + 1.0, 12.5, sh);
+        }
+        canvas.draw_text_bold(fonts, name, nx, baseline, 12.5, fg);
+    }
+}
+
 /// Draws the monochrome capsule battery with inset charge bar, terminal nub, and cutout bolt.
 fn draw_topbar_battery_capsule(
     canvas: &mut Canvas<'_>,
@@ -251,12 +315,12 @@ fn draw_topbar_battery_capsule(
     let cap_y = (cy - bh * 0.5).round();
     let cap_x = if model.show_battery_pct {
         let pct_str = format!("{pct}%");
-        let pct_w = fonts.measure_width_tabular(&pct_str, 11.5, false);
-        let tx = r.x + 5.5;
+        let pct_w = fonts.measure_width_tabular(&pct_str, 11.5, true);
+        let tx = r.x + 6.5;
         if let Some(sh) = shadow {
-            canvas.draw_text_tabular(fonts, &pct_str, tx, baseline + 1.0, 11.5, sh, false);
+            canvas.draw_text_tabular(fonts, &pct_str, tx, baseline + 1.0, 11.5, sh, true);
         }
-        canvas.draw_text_tabular(fonts, &pct_str, tx, baseline, 11.5, fg, false);
+        canvas.draw_text_tabular(fonts, &pct_str, tx, baseline, 11.5, fg, true);
         (tx + pct_w + 4.0).round()
     } else {
         (r.x + (r.w - (bw + 2.3)) * 0.5).round()
@@ -376,7 +440,7 @@ pub(crate) fn rasterize_topbar_pixels(
 
     let draw_pill = |c: &mut Canvas<'_>, r: Rect, active: bool| {
         if active {
-            c.fill_continuous_rect(r.x, r.y, r.w, r.h, 8.0, pill_fill);
+            c.fill_continuous_rect(r.x, r.y, r.w, r.h, r.h * 0.5, pill_fill);
         }
     };
 
@@ -400,20 +464,20 @@ pub(crate) fn rasterize_topbar_pixels(
 
     // 2. Bold Focused Application Name (elided to fit cleanly next to menus)
     draw_pill(&mut canvas, reg.app_btn, menu_tag == Some("app"));
-    let app_label = fonts.elide_text(&model.focused_app_name, 200.0, 13.0, true);
+    let app_label = fonts.elide_text(&model.focused_app_name, 200.0, 13.5, true);
     if let Some(sh) = shadow {
-        canvas.draw_text_bold(fonts, &app_label, reg.app_btn.x + 9.0, baseline + 1.0, 13.0, sh);
+        canvas.draw_text_bold(fonts, &app_label, reg.app_btn.x + 9.0, baseline + 1.0, 13.5, sh);
     }
-    canvas.draw_text_bold(fonts, &app_label, reg.app_btn.x + 9.0, baseline, 13.0, fg);
+    canvas.draw_text_bold(fonts, &app_label, reg.app_btn.x + 9.0, baseline, 13.5, fg);
 
     // 3. Global Menu Items
     for (label, r) in &reg.menus {
         let tag = format!("menu:{label}");
         draw_pill(&mut canvas, *r, menu_tag == Some(tag.as_str()));
         if let Some(sh) = shadow {
-            canvas.draw_text(fonts, label, r.x + 9.0, baseline + 1.0, 13.0, sh);
+            canvas.draw_text_bold(fonts, label, r.x + 9.0, baseline + 1.0, 13.0, sh);
         }
-        canvas.draw_text(fonts, label, r.x + 9.0, baseline, 13.0, fg);
+        canvas.draw_text_bold(fonts, label, r.x + 9.0, baseline, 13.0, fg);
     }
 
     let bar_hovered = pointer_y >= 0.0 && pointer_y <= h as f32;
@@ -421,7 +485,7 @@ pub(crate) fn rasterize_topbar_pixels(
         if r.w <= 0.0 {
             return;
         }
-        let rad = (r.h * 0.45).max(8.0);
+        let rad = r.h * 0.5;
         if active {
             c.fill_continuous_rect(r.x, r.y, r.w, r.h, rad, pill_fill);
         } else if bar_hovered && r.contains(pointer_x, pointer_y) {
@@ -501,13 +565,18 @@ pub(crate) fn rasterize_topbar_pixels(
         }
     }
 
-    draw_right_pill(&mut canvas, reg.kbd_btn, false);
-    let kbd_tw = fonts.measure_width_bold(&model.keyboard_layout, 11.5);
-    let kbd_tx = reg.kbd_btn.x + (reg.kbd_btn.w - kbd_tw) * 0.5;
-    if let Some(sh) = shadow {
-        canvas.draw_text_bold(fonts, &model.keyboard_layout, kbd_tx, baseline + 1.0, 11.5, sh);
-    }
-    canvas.draw_text_bold(fonts, &model.keyboard_layout, kbd_tx, baseline, 11.5, fg);
+    draw_right_pill(&mut canvas, reg.kbd_btn, menu_tag == Some("kbd"));
+    draw_topbar_keyboard_indicator(
+        &mut canvas,
+        fonts,
+        reg.kbd_btn,
+        cy,
+        baseline,
+        &model.keyboard_layout,
+        model.show_input_name,
+        fg,
+        shadow,
+    );
 
     // 4. Right Status Cluster (Battery Capsule, Wi-Fi/Ethernet, Focus/DND, Search, Control Center)
     let cc_open = overlay == ActiveOverlay::ControlCenter;
@@ -548,9 +617,9 @@ pub(crate) fn rasterize_topbar_pixels(
     // 5. Tabular Clock on far right ("Thu Nov 26  11:32")
     draw_right_pill(&mut canvas, reg.clock_btn, notif_open || menu_tag == Some("clock"));
     if let Some(sh) = shadow {
-        canvas.draw_text_tabular(fonts, &model.clock_text, reg.clock_btn.x + 8.0, baseline + 1.0, 13.0, sh, false);
+        canvas.draw_text_tabular(fonts, &model.clock_text, reg.clock_btn.x + 9.0, baseline + 1.0, 13.0, sh, true);
     }
-    canvas.draw_text_tabular(fonts, &model.clock_text, reg.clock_btn.x + 8.0, baseline, 13.0, fg, false);
+    canvas.draw_text_tabular(fonts, &model.clock_text, reg.clock_btn.x + 9.0, baseline, 13.0, fg, true);
     if model.notif_unread_count > 0 {
         let pal = theme.palette();
         let dot_col = if model.dnd_enabled {
@@ -1169,18 +1238,56 @@ pub fn render_popup_menu_buffer(
     let has_icons = menu.items.iter().any(|i| i.icon.is_some());
     let mut y = 6.0;
     for item in &menu.items {
+        let row_h = crate::shell::popup_item_height(item);
         if item.is_separator {
             canvas.fill_rounded_rect(12.0, y + 4.5, w as f32 - 24.0, 1.0, 0.5, palette.separator);
-            y += 10.0;
+            y += row_h;
             continue;
         }
-        let row_r = Rect::new(5.0, y, w as f32 - 10.0, 26.0);
+        let row_r = Rect::new(5.0, y, w as f32 - 10.0, row_h);
+        if let Some(on) = item.toggle_state {
+            let hov = !item.disabled && row_r.contains(lx, ly);
+            if hov {
+                canvas.fill_rounded_rect(row_r.x, row_r.y, row_r.w, row_r.h, 10.0, hover_wash);
+            }
+            let lbl = fonts.elide_text(&item.label, (row_r.w - 64.0).max(40.0), 13.5, true);
+            canvas.draw_text_bold(fonts, &lbl, row_r.x + 11.0, row_r.y + 20.5, 13.5, palette.text_primary);
+
+            let tw_track = 36.0_f32;
+            let th_track = 20.0_f32;
+            let tr_x = row_r.x + row_r.w - 10.0 - tw_track;
+            let tr_y = row_r.y + (row_r.h - th_track) * 0.5;
+            let off_track = if is_dark {
+                Color::from_rgba8(235, 235, 245, 76)
+            } else {
+                Color::from_rgba8(120, 120, 128, 72)
+            };
+            let on_col = if is_dark {
+                Color::from_rgb_hex(0x30D158)
+            } else {
+                Color::from_rgb_hex(0x34C759)
+            };
+            canvas.fill_rounded_rect(
+                tr_x,
+                tr_y,
+                tw_track,
+                th_track,
+                th_track * 0.5,
+                if on { on_col } else { off_track },
+            );
+            let th = th_track - 4.0;
+            let tw = (tw_track * 0.58).round().clamp(th, tw_track - 4.0);
+            let tx = if on { tr_x + tw_track - 2.0 - tw } else { tr_x + 2.0 };
+            draw_glass_pill_lens(&mut canvas, Rect::new(tx, tr_y + 2.0, tw, th), 0.0, is_dark);
+            y += row_h;
+            continue;
+        }
         let text_off = if has_icons { 30.0 } else { 11.0 };
         let max_lbl_w = (row_r.w - text_off - 10.0).max(40.0);
         if item.is_header {
             let lbl = fonts.elide_text(&item.label, (row_r.w - 20.0).max(40.0), 12.0, true);
             canvas.draw_text_bold(fonts, &lbl, row_r.x + 11.0, row_r.y + 17.5, 12.0, palette.text_secondary);
-            y += 26.0;
+            y += row_h;
             continue;
         }
         let hov = !item.disabled && row_r.contains(lx, ly);
@@ -1205,7 +1312,7 @@ pub fn render_popup_menu_buffer(
         }
         let lbl = fonts.elide_text(&item.label, max_lbl_w, 13.0, false);
         canvas.draw_text(fonts, &lbl, row_r.x + text_off, row_r.y + 17.5, 13.0, fg);
-        y += 26.0;
+        y += row_h;
     }
 
     MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)

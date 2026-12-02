@@ -225,6 +225,7 @@ pub fn apply_theme_snapshot(theme: &mut RageTheme, snap: &ThemeSnapshot) {
     }
     theme.prefs.show_battery = snap.show_battery;
     theme.prefs.show_battery_pct = snap.show_battery_pct;
+    theme.prefs.show_input_name = snap.show_input_name;
     theme.prefs.show_wifi = snap.show_wifi;
     theme.prefs.show_search = snap.show_search;
     theme.prefs.clock_24h = snap.clock_24h;

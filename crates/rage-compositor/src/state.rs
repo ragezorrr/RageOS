@@ -378,6 +378,7 @@ impl RageState {
             self.theme.prefs = DesktopPrefs {
                 show_battery: snap.show_battery,
                 show_battery_pct: snap.show_battery_pct,
+                show_input_name: snap.show_input_name,
                 show_wifi: snap.show_wifi,
                 show_search: snap.show_search,
                 clock_24h: snap.clock_24h,

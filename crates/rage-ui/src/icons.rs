@@ -163,7 +163,7 @@ impl IconKind {
             Self::WifiGood => &["network-wireless-signal-good-symbolic", "network-wireless-signal-excellent-symbolic"],
             Self::WifiWeak => &["network-wireless-signal-weak-symbolic", "network-wireless-signal-excellent-symbolic"],
             Self::WifiOffline => &["network-wireless-offline-symbolic", "network-wireless-signal-excellent-symbolic"],
-            Self::Ethernet => &["network-ethernet-symbolic", "network-wired-symbolic"],
+            Self::Ethernet => &[],
             Self::Network => &["network-wired-symbolic"],
             Self::Bluetooth => &["bluetooth-active-symbolic", "bluetooth-symbolic"],
             Self::Volume => &["audio-volume-high-symbolic"],
@@ -621,11 +621,14 @@ pub fn draw_glyph_icon(
             }
         }
         IconKind::Ethernet => {
-            canvas.draw_line(cx - r * 0.42, cy - r * 0.48, cx - r * 0.82, cy, 1.5, color);
-            canvas.draw_line(cx - r * 0.82, cy, cx - r * 0.42, cy + r * 0.48, 1.5, color);
-            canvas.draw_line(cx + r * 0.42, cy - r * 0.48, cx + r * 0.82, cy, 1.5, color);
-            canvas.draw_line(cx + r * 0.82, cy, cx + r * 0.42, cy + r * 0.48, 1.5, color);
-            canvas.draw_line(cx - r * 0.35, cy, cx + r * 0.35, cy, 1.4, color);
+            canvas.draw_line(cx - r * 0.62, cy - r * 0.38, cx - r * 0.96, cy, 1.45, color);
+            canvas.draw_line(cx - r * 0.96, cy, cx - r * 0.62, cy + r * 0.38, 1.45, color);
+            canvas.draw_line(cx + r * 0.62, cy - r * 0.38, cx + r * 0.96, cy, 1.45, color);
+            canvas.draw_line(cx + r * 0.96, cy, cx + r * 0.62, cy + r * 0.38, 1.45, color);
+            let dot_r = (r * 0.11).clamp(0.85, 1.35);
+            canvas.fill_circle(cx - r * 0.34, cy, dot_r, color);
+            canvas.fill_circle(cx, cy, dot_r, color);
+            canvas.fill_circle(cx + r * 0.34, cy, dot_r, color);
         }
         IconKind::Bluetooth => {
             canvas.draw_line(cx, cy - r * 0.75, cx, cy + r * 0.75, 1.5, color);
