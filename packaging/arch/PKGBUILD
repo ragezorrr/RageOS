@@ -47,7 +47,7 @@ else
     pkgname=("${_all_rage_pkgs[@]}")
 fi
 
-pkgver=0.1.29
+pkgver=0.1.30
 pkgrel=1
 pkgdesc='Pure-Rust Wayland desktop environment and apps for Arch Linux'
 arch=('x86_64')
@@ -202,6 +202,7 @@ package_rage-compositor() {
     install -Dm644 "$sess_dir/rageos-session.target" "$pkgdir/usr/lib/systemd/user/rageos-session.target"
     install -Dm644 "$sess_dir/greetd-config.toml" "$pkgdir/etc/greetd/rageos.toml"
     install -Dm644 "$sess_dir/greetd-rageos.conf" "$pkgdir/usr/lib/systemd/system/greetd.service.d/rageos.conf"
+    install -Dm644 "$sess_dir/plymouth-quit-rageos.conf" "$pkgdir/usr/lib/systemd/system/plymouth-quit.service.d/rageos.conf"
     install -Dm644 "$sess_dir/rageos-greeter.sysusers" "$pkgdir/usr/lib/sysusers.d/rageos-greeter.conf"
 }
 
@@ -228,6 +229,8 @@ package_rage-session() {
         "$pkgdir/usr/share/xdg-desktop-portal/rageos-portals.conf"
     install -Dm644 "$root/packaging/arch/polkit/org.rageos.pkexec.policy" \
         "$pkgdir/usr/share/polkit-1/actions/org.rageos.pkexec.policy"
+    install -Dm644 "$root/packaging/arch/session/rageos-plymouth-shutdown.tmpfiles" \
+        "$pkgdir/usr/lib/tmpfiles.d/rageos-plymouth-shutdown.conf"
 }
 
 package_rage-files() {

@@ -10,8 +10,35 @@ mod state;
 mod wm_ui;
 mod xwayland;
 
+use std::{
+    fs::OpenOptions,
+    io::{IsTerminal, Write},
+    os::fd::AsRawFd,
+    path::PathBuf,
+};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
+
+fn silence_tty_stdio(log_name: &str) {
+    if !std::io::stdout().is_terminal() && !std::io::stderr().is_terminal() {
+        return;
+    }
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
+    let log_path = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .map(|d| d.join(log_name));
+    let target = log_path
+        .and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok())
+        .or_else(|| OpenOptions::new().write(true).open("/dev/null").ok());
+    if let Some(file) = target {
+        let fd = file.as_raw_fd();
+        unsafe {
+            libc::dup2(fd, libc::STDOUT_FILENO);
+            libc::dup2(fd, libc::STDERR_FILENO);
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BackendKind {
@@ -52,10 +79,13 @@ fn auto_backend() -> BackendKind {
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let (backend, greeter) = select_backend();
+    if backend == BackendKind::Drm {
+        silence_tty_stdio("rage-compositor.log");
+    }
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     tracing_subscriber::fmt().with_env_filter(filter).init();
 
-    let (backend, greeter) = select_backend();
     if greeter {
         std::env::set_var("RAGE_GREETER", "1");
     }

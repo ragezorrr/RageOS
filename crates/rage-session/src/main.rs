@@ -3,6 +3,9 @@
 
 use std::{
     env, fs,
+    fs::OpenOptions,
+    io::{IsTerminal, Write},
+    os::fd::AsRawFd,
     path::PathBuf,
     process::{Child, Command},
     sync::{
@@ -236,7 +239,33 @@ fn spawn_command_line(exec: &str) -> Option<Child> {
     }
 }
 
+fn clear_and_redirect_tty_stdio() {
+    if !std::io::stdout().is_terminal() && !std::io::stderr().is_terminal() {
+        return;
+    }
+    if std::io::stdout().is_terminal() {
+        let mut out = std::io::stdout().lock();
+        let _ = out.write_all(b"\x1b[?25l\x1b[2J\x1b[H");
+        let _ = out.flush();
+    }
+    let _ = std::io::stderr().flush();
+    let log_path = env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .map(|d| d.join("rage-session.log"));
+    let target = log_path
+        .and_then(|p| OpenOptions::new().create(true).append(true).open(p).ok())
+        .or_else(|| OpenOptions::new().write(true).open("/dev/null").ok());
+    if let Some(file) = target {
+        let fd = file.as_raw_fd();
+        unsafe {
+            libc::dup2(fd, libc::STDOUT_FILENO);
+            libc::dup2(fd, libc::STDERR_FILENO);
+        }
+    }
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    clear_and_redirect_tty_stdio();
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()

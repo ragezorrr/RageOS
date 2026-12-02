@@ -2755,7 +2755,8 @@ pub fn render_overlay_buffer(
         | ActiveOverlay::ClipboardHistory
         | ActiveOverlay::NotResponding
         | ActiveOverlay::ConfirmDialog
-        | ActiveOverlay::WifiPassword => None,
+        | ActiveOverlay::WifiPassword
+        | ActiveOverlay::PowerSplash => None,
     }
 }
 

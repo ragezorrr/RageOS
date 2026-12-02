@@ -1,0 +1,2 @@
+d /run/initramfs 0755 root root -
+f /run/initramfs/mkinitcpio-shutdown.conf 0644 root root - HOOKS=(base sd-shutdown plymouth-shutdown)

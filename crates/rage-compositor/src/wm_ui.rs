@@ -1,12 +1,13 @@
 //! Pure-Rust Liquid Glass overlays for window switching, overview/workspaces,
 //! clipboard history, unresponsive-client prompts, confirmation dialogs, and modals.
 
+use std::sync::OnceLock;
 use std::time::Instant;
 
 use rage_theme::{Color, RageTheme, ThemeMode};
 use rage_ui::{
-    draw_animated_switch, draw_desktop_app_icon, draw_glyph_icon, Canvas, FontCache, IconKind,
-    Rect, UiInteraction,
+    draw_animated_switch, draw_desktop_app_icon, draw_glyph_icon, draw_radial_spinner,
+    load_image_file, Canvas, FontCache, IconKind, PremulImage, Rect, UiInteraction,
 };
 use smithay::{
     backend::{allocator::Fourcc, renderer::element::memory::MemoryRenderBuffer},
@@ -1186,6 +1187,103 @@ pub fn render_wifi_modal_buffer(
 
     let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
     (r, buf)
+}
+
+#[derive(Debug, Clone)]
+pub struct PowerSplashState {
+    pub label: String,
+    pub started_at: Instant,
+}
+
+fn load_plymouth_watermark() -> Option<&'static PremulImage> {
+    static CACHE: OnceLock<Option<PremulImage>> = OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            for path in [
+                "/usr/share/plymouth/themes/rageos/watermark.png",
+                "assets/plymouth/rageos/watermark.png",
+            ] {
+                if let Some(img) = load_image_file(std::path::Path::new(path), 0, 0, false) {
+                    return Some(img);
+                }
+            }
+            None
+        })
+        .as_ref()
+}
+
+/// Renders opaque `#0b0d12` ARGB8888 power/reboot splash pixels matching the Plymouth theme.
+pub fn render_power_splash_pixels(
+    w: i32,
+    h: i32,
+    state: &PowerSplashState,
+    now: Instant,
+    fonts: &mut FontCache,
+) -> Vec<u8> {
+    let w = w.max(1);
+    let h = h.max(1);
+    let mut pixels = vec![0u8; (w * h * 4) as usize];
+    let mut canvas = Canvas::new(w, h, &mut pixels);
+    let bg = Color::from_rgb_hex(0x0B0D12);
+    let wf = w as f32;
+    let hf = h as f32;
+    canvas.fill_rounded_rect(0.0, 0.0, wf, hf, 0.0, bg);
+
+    let cx = wf * 0.5;
+    let mark_cy = hf * 0.42;
+    if let Some(mark) = load_plymouth_watermark() {
+        let mw = (mark.width as f32).min(wf * 0.65);
+        let scale = mw / (mark.width.max(1) as f32);
+        let mh = mark.height as f32 * scale;
+        canvas.blit_premul_bgra(cx - mw * 0.5, mark_cy - mh * 0.5, mw, mh, mark, 1.0);
+    } else {
+        let blue = Color::from_rgb_hex(0x3385FF);
+        let white = Color::from_rgb_hex(0xFFFFFF);
+        canvas.fill_continuous_rect(cx - 42.0, mark_cy - 54.0, 84.0, 84.0, 22.0, blue);
+        let rw = fonts.measure_width_bold("R", 46.0);
+        canvas.draw_text_bold(fonts, "R", cx - rw * 0.5, mark_cy + 4.0, 46.0, white);
+        let wm = "RageOS";
+        let ww = fonts.measure_width_bold(wm, 20.0);
+        canvas.draw_text_bold(fonts, wm, cx - ww * 0.5, mark_cy + 58.0, 20.0, white.with_alpha(0.92));
+    }
+
+    draw_radial_spinner(
+        &mut canvas,
+        cx,
+        hf * 0.66,
+        15.0,
+        Color::from_rgb_hex(0x3385FF),
+        now,
+    );
+
+    if !state.label.trim().is_empty() {
+        let lw = fonts.measure_width(&state.label, 13.5);
+        canvas.draw_text(
+            fonts,
+            &state.label,
+            cx - lw * 0.5,
+            hf * 0.74,
+            13.5,
+            Color::from_rgba8(224, 232, 244, 198),
+        );
+    }
+
+    pixels
+}
+
+/// Renders an opaque fullscreen (`#0b0d12`) shutdown/reboot splash matching the Plymouth boot theme.
+pub fn render_power_splash_buffer(
+    output_w: f32,
+    output_h: f32,
+    state: &PowerSplashState,
+    now: Instant,
+    fonts: &mut FontCache,
+) -> (Rect, MemoryRenderBuffer) {
+    let w = output_w.round().max(1.0) as i32;
+    let h = output_h.round().max(1.0) as i32;
+    let pixels = render_power_splash_pixels(w, h, state, now, fonts);
+    let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+    (Rect::new(0.0, 0.0, w as f32, h as f32), buf)
 }
 
 #[cfg(test)]

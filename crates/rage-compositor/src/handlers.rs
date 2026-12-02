@@ -1581,8 +1581,20 @@ impl RageState {
             crate::shell::PowerAction::Restart => "Restarting...",
             crate::shell::PowerAction::PowerOff => "Shutting down...",
         };
-        self.shell.show_osd(rage_ui::IconKind::Power, label, None);
+        let is_power_transition = matches!(
+            action,
+            crate::shell::PowerAction::Restart | crate::shell::PowerAction::PowerOff
+        );
+        if is_power_transition {
+            self.shell.show_power_splash(label);
+        } else {
+            self.shell.show_osd(rage_ui::IconKind::Power, label, None);
+        }
         std::thread::spawn(move || {
+            if is_power_transition {
+                // Allow DRM to commit the fullscreen #0b0d12 splash frame before systemd tears down the session.
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
             let ok = futures_lite::future::block_on(async {
                 let conn = rage_sys::dbus_clients::system_bus().await.ok()?;
                 let proxy = rage_sys::dbus_clients::LogindManagerProxy::new(&conn)

@@ -571,6 +571,7 @@ impl RageState {
             || self.shell.overlay == crate::shell::ActiveOverlay::PolkitAuth
             || self.shell.overlay == crate::shell::ActiveOverlay::ConfirmDialog
             || self.shell.overlay == crate::shell::ActiveOverlay::WifiPassword
+            || self.shell.overlay == crate::shell::ActiveOverlay::PowerSplash
             || self.shell.overlay == crate::shell::ActiveOverlay::ScreenshotSelect;
         if wants_kbd {
             if !self.overlay_focus_taken {

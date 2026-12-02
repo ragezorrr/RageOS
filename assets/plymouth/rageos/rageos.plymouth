@@ -24,14 +24,17 @@ ProgressBarForegroundColor=0x3385ff
 MessageBelowAnimation=true
 
 [boot-up]
+SuppressMessages=true
 UseEndAnimation=false
 UseFirmwareBackground=false
 
 [shutdown]
+SuppressMessages=true
 UseEndAnimation=false
 UseFirmwareBackground=false
 
 [reboot]
+SuppressMessages=true
 UseEndAnimation=false
 UseFirmwareBackground=false
 

@@ -62,12 +62,15 @@ use crate::{
     },
     wm_ui::{
         render_clipboard_buffer, render_confirm_dialog_buffer, render_not_responding_buffer,
-        render_overview_buffer, render_switcher_buffer, render_wifi_modal_buffer, ClipboardEntry,
-        ClipboardLayout, ConfirmDialogKind, ConfirmDialogLayout, ConfirmDialogState, HotCorner,
-        NotRespondingLayout, NotRespondingState, OverviewCard, OverviewLayout, SwitcherEntry,
+        render_overview_buffer, render_power_splash_buffer, render_switcher_buffer,
+        render_wifi_modal_buffer, ClipboardEntry, ClipboardLayout, ConfirmDialogKind,
+        ConfirmDialogLayout, ConfirmDialogState, HotCorner, NotRespondingLayout,
+        NotRespondingState, OverviewCard, OverviewLayout, PowerSplashState, SwitcherEntry,
         SwitcherLayout, WifiModalLayout, WifiPasswordState,
     },
 };
+#[cfg(test)]
+use crate::wm_ui::render_power_splash_pixels;
 #[cfg(test)]
 use crate::shell_ui::dock_slot_magnification;
 
@@ -95,6 +98,7 @@ pub enum ActiveOverlay {
     NotResponding,
     ConfirmDialog,
     WifiPassword,
+    PowerSplash,
 }
 
 /// Interactive capture target mode inside `ActiveOverlay::ScreenshotSelect`.
@@ -1062,6 +1066,8 @@ pub struct ShellState {
     pub wifi_password: Option<WifiPasswordState>,
     last_wifi_modal_hover: Option<u8>,
     last_wifi_caret_visible: bool,
+    pub power_splash: Option<PowerSplashState>,
+    last_power_splash_frame: u64,
     pub pending_focus_window_key: Option<u32>,
     pub pending_clipboard_select: Option<String>,
     pub pending_hot_corner: Option<HotCorner>,
@@ -1549,6 +1555,8 @@ impl ShellState {
             wifi_password: None,
             last_wifi_modal_hover: None,
             last_wifi_caret_visible: true,
+            power_splash: None,
+            last_power_splash_frame: 0,
             pending_focus_window_key: None,
             pending_clipboard_select: None,
             pending_hot_corner: None,
@@ -1800,6 +1808,9 @@ impl ShellState {
     }
 
     pub fn toggle_overlay(&mut self, target: ActiveOverlay) {
+        if self.overlay == ActiveOverlay::PowerSplash {
+            return;
+        }
         self.open_menu = None;
         self.last_popup_hover = None;
         self.last_launcher_hover = None;
@@ -2371,6 +2382,15 @@ impl ShellState {
                 overlay_changed = true;
             }
         }
+        if self.overlay == ActiveOverlay::PowerSplash {
+            if let Some(ps) = &self.power_splash {
+                let frame = (now.saturating_duration_since(ps.started_at).as_millis() / 80) as u64;
+                if frame != self.last_power_splash_frame {
+                    self.last_power_splash_frame = frame;
+                    overlay_changed = true;
+                }
+            }
+        }
         if self.overlay == ActiveOverlay::Launcher {
             self.ui.now = now;
             let caret_vis = self.ui.caret_visible();
@@ -2815,7 +2835,7 @@ impl ShellState {
     }
 
     pub fn open_confirm_dialog(&mut self, kind: ConfirmDialogKind) {
-        if self.overlay == ActiveOverlay::LockScreen {
+        if matches!(self.overlay, ActiveOverlay::LockScreen | ActiveOverlay::PowerSplash) {
             return;
         }
         self.open_menu = None;
@@ -2826,6 +2846,24 @@ impl ShellState {
         self.overlay = ActiveOverlay::ConfirmDialog;
         self.overlay_dirty = true;
         self.ui_dirty = true;
+    }
+
+    /// Shows the opaque fullscreen power/reboot transition splash (`#0b0d12`) matching Plymouth.
+    pub fn show_power_splash(&mut self, label: impl Into<String>) {
+        self.open_menu = None;
+        self.confirm_dialog = None;
+        self.wifi_password = None;
+        self.not_responding = None;
+        self.osd = None;
+        let now = Instant::now();
+        self.power_splash = Some(PowerSplashState {
+            label: label.into(),
+            started_at: now,
+        });
+        self.last_power_splash_frame = 0;
+        self.overlay = ActiveOverlay::PowerSplash;
+        self.ui_dirty = true;
+        self.overlay_dirty = true;
     }
 
     pub fn open_wifi_password_modal(
@@ -2989,6 +3027,7 @@ impl ShellState {
             | ActiveOverlay::NotResponding
             | ActiveOverlay::ConfirmDialog
             | ActiveOverlay::WifiPassword
+            | ActiveOverlay::PowerSplash
             | ActiveOverlay::ScreenshotSelect => return true,
             ActiveOverlay::ControlCenter => {
                 if rects_overlap(rect, self.layout.control_center) {
@@ -4306,6 +4345,11 @@ impl ShellState {
     }
 
     pub fn handle_pointer_motion(&mut self, px: f32, py: f32, theme: &RageTheme, panels_hidden: bool) -> bool {
+        if self.overlay == ActiveOverlay::PowerSplash {
+            self.ui.pointer_x = px;
+            self.ui.pointer_y = py;
+            return true;
+        }
         if self.overlay == ActiveOverlay::LockScreen {
             self.ui.pointer_x = px;
             self.ui.pointer_y = py;
@@ -4423,7 +4467,7 @@ impl ShellState {
             self.last_popup_hover = None;
         }
         match self.overlay {
-            ActiveOverlay::None | ActiveOverlay::LockScreen => {}
+            ActiveOverlay::None | ActiveOverlay::LockScreen | ActiveOverlay::PowerSplash => {}
             ActiveOverlay::Launcher => {
                 let lh = self.launcher_hover_target(px, py);
                 if lh != self.last_launcher_hover {
@@ -4999,6 +5043,13 @@ impl ShellState {
                     }
                 }
             }
+            return ShellClickResult {
+                consumed: true,
+                ..Default::default()
+            };
+        }
+
+        if self.overlay == ActiveOverlay::PowerSplash {
             return ShellClickResult {
                 consumed: true,
                 ..Default::default()
@@ -6925,6 +6976,7 @@ impl ShellState {
                 }
                 true
             }
+            ActiveOverlay::PowerSplash => true,
         }
     }
 
@@ -7079,6 +7131,9 @@ impl ShellState {
                         theme,
                         &mut self.fonts,
                     )
+                }),
+                ActiveOverlay::PowerSplash => self.power_splash.as_ref().map(|ps| {
+                    render_power_splash_buffer(out_w, out_h, ps, Instant::now(), &mut self.fonts)
                 }),
                 _ => {
                     let launchpad_items = if self.overlay == ActiveOverlay::Launcher {
@@ -7292,6 +7347,23 @@ impl ShellState {
         let flat_lens = [1.0_f32, 1.0, 1.0, 0.0];
 
         let mut out = Vec::with_capacity(20);
+
+        if self.overlay == ActiveOverlay::PowerSplash {
+            if let Some((rect, buf)) = &self.overlay_ui_buf {
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    phys_pt(rect.x as f64, rect.y as f64),
+                    buf,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(ShellRenderElement::Ui(elem));
+                }
+            }
+            return out;
+        }
 
         if self.overlay == ActiveOverlay::LockScreen {
             if let Some((rect, buf)) = &self.overlay_ui_buf {
@@ -7708,7 +7780,7 @@ impl ShellState {
                     }
                 }
             }
-            ActiveOverlay::LockScreen | ActiveOverlay::ScreenshotSelect => {}
+            ActiveOverlay::LockScreen | ActiveOverlay::ScreenshotSelect | ActiveOverlay::PowerSplash => {}
             ActiveOverlay::WindowSwitcher => {
                 let sl = SwitcherLayout::compute(
                     self.output_size.w as f32,
@@ -9446,6 +9518,29 @@ mod tests {
         assert!(nets[1].is_secured());
         assert_eq!(nets[2].ssid, "Cafe_Free");
         assert!(!nets[2].is_secured());
+    }
+
+    #[test]
+    fn power_splash_suppresses_input_and_renders_fullscreen() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.show_power_splash("Shutting down...");
+        assert_eq!(shell.overlay, ActiveOverlay::PowerSplash);
+        assert!(shell.handle_overlay_key(keysyms::KEY_Escape.into(), None));
+        assert_eq!(shell.overlay, ActiveOverlay::PowerSplash);
+        let click = shell.handle_pointer_press(100.0, 100.0, false, &mut theme);
+        assert!(click.consumed);
+        assert_eq!(shell.overlay, ActiveOverlay::PowerSplash);
+
+        if let Ok(path) = std::env::var("RAGE_DUMP_POWERSPLASH_PNG") {
+            let ps = shell.power_splash.as_ref().unwrap();
+            let mut pixels =
+                render_power_splash_pixels(1280, 800, ps, Instant::now(), &mut shell.fonts);
+            for px in pixels.chunks_exact_mut(4) {
+                px.swap(0, 2);
+            }
+            let _ = rage_ui::save_rgba_png(std::path::Path::new(&path), 1280, 800, &pixels, false);
+        }
     }
 }
 
