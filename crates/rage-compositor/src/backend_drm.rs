@@ -16,11 +16,15 @@ use input::Libinput;
 use rustix::fs::OFlags;
 use smithay::{
     backend::{
-        allocator::gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+        allocator::{
+            format::FormatSet,
+            gbm::{GbmAllocator, GbmBufferFlags, GbmDevice},
+            Format,
+        },
         drm::{
             compositor::{DrmCompositor, FrameFlags},
             exporter::gbm::GbmFramebufferExporter,
-            DrmDevice, DrmDeviceFd, DrmEvent, DrmEventTime, DrmNode, NodeType, VrrSupport,
+            DrmDevice, DrmDeviceFd, DrmEvent, DrmEventTime, DrmNode, NodeType, PlaneInfo, VrrSupport,
         },
         egl::{EGLContext, EGLDevice, EGLDisplay},
         input::{
@@ -81,6 +85,58 @@ struct OutputSurface {
     is_primary: bool,
     vblank_pending: bool,
     vrr_supported: bool,
+    last_vblank: Option<Instant>,
+    last_vblank_seq: u64,
+    render_time_ewma_us: u64,
+    safety_margin_us: u64,
+    next_render_at: Option<Instant>,
+}
+
+/// Updates exponential weighted moving average of GPU frame render+queue time in microseconds.
+fn update_render_time_ewma(prev_us: u64, sample_us: u64, max_us: u64) -> u64 {
+    let clamped = sample_us.clamp(200, max_us.max(500));
+    if clamped > prev_us {
+        (prev_us * 3 + clamped) / 4
+    } else {
+        (prev_us * 7 + clamped) / 8
+    }
+}
+
+/// Adapts the VBlank safety margin (`+500µs` up to `4000µs` on missed VBlank; `-50µs` decay down to `1000µs`).
+fn update_safety_margin(prev_us: u64, missed_vblank: bool) -> u64 {
+    if missed_vblank {
+        (prev_us + 500).min(4_000)
+    } else {
+        prev_us.saturating_sub(50).max(1_000)
+    }
+}
+
+/// Computes the ideal start instant for rendering the next frame just before the next VBlank deadline.
+fn compute_next_render_deadline(
+    last_vblank: Instant,
+    frame_interval: Duration,
+    render_time_ewma_us: u64,
+    safety_margin_us: u64,
+) -> Instant {
+    let lead = Duration::from_micros(render_time_ewma_us.saturating_add(safety_margin_us));
+    last_vblank + frame_interval.saturating_sub(lead)
+}
+
+/// Collects hardware overlay plane formats supported by the GLES renderer for DMA-BUF scanout feedback.
+fn collect_overlay_scanout_formats(
+    overlay_planes: &[PlaneInfo],
+    renderer_formats: &FormatSet,
+) -> Vec<Format> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for plane in overlay_planes {
+        for &fmt in plane.formats.intersection(renderer_formats) {
+            if seen.insert(fmt) {
+                out.push(fmt);
+            }
+        }
+    }
+    out
 }
 
 fn should_enable_vrr(vrr_supported: bool, fullscreen_direct: bool) -> bool {
@@ -110,6 +166,7 @@ render_elements! {
     DrmElements<=GlesRenderer>;
     Shell=ShellRenderElement,
     Window=WaylandSurfaceRenderElement<GlesRenderer>,
+    Scene=crate::state::WindowSceneElement,
 }
 
 /// Selects the highest refresh rate at the connector's preferred resolution `(w, h, refresh_mhz, preferred)`.
@@ -297,6 +354,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 for surf in gpu.surfaces.values_mut() {
                     let _ = surf.compositor.reset_state();
                     surf.vblank_pending = false;
+                    surf.next_render_at = None;
                     rt.state.send_frame_callbacks(&surf.output, elapsed_ms);
                 }
             }
@@ -358,12 +416,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let mut any_vblank_pending = false;
         let mut any_surface_ready = false;
         let mut fastest_refresh_mhz = 0_i32;
+        let mut earliest_deadline: Option<Instant> = None;
         for gpu in runtime.gpus.values() {
             for surf in gpu.surfaces.values() {
                 if surf.vblank_pending {
                     any_vblank_pending = true;
                 } else {
                     any_surface_ready = true;
+                    if let Some(dl) = surf.next_render_at {
+                        earliest_deadline = Some(match earliest_deadline {
+                            Some(cur) => cur.min(dl),
+                            None => dl,
+                        });
+                    }
                 }
                 if let Some(mode) = surf.output.current_mode() {
                     fastest_refresh_mhz = fastest_refresh_mhz.max(mode.refresh);
@@ -371,7 +436,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             }
         }
         let frame_interval = output_frame_interval(fastest_refresh_mhz);
-        let dispatch_timeout = drm_dispatch_timeout(
+        let mut dispatch_timeout = drm_dispatch_timeout(
             force_render,
             prev_animated,
             any_surface_ready,
@@ -379,6 +444,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             frame_interval,
             runtime.state.shell.next_idle_timeout(),
         );
+        if !force_render && prev_animated && any_surface_ready {
+            if let Some(dl) = earliest_deadline {
+                dispatch_timeout = dispatch_timeout.min(dl.saturating_duration_since(Instant::now()));
+            }
+        }
         if event_loop
             .dispatch(Some(dispatch_timeout), &mut runtime)
             .is_err()
@@ -434,24 +504,31 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let pointer_moved = runtime.state.pointer_location != last_pointer_location;
         let cursor_dirty = runtime.state.take_cursor_dirty();
         let want_shot = runtime.state.has_pending_screenshot();
-        let needs_render = force_render
+        let urgent_render = force_render
             || want_shot
-            || animated
             || runtime.state.surface_committed
             || runtime.state.shell.needs_redraw()
             || pointer_moved
             || cursor_dirty;
+        let now = Instant::now();
+        let any_ready_deadline = runtime.gpus.values().any(|g| {
+            g.surfaces
+                .values()
+                .any(|s| !s.vblank_pending && s.next_render_at.is_none_or(|d| now >= d))
+        });
         let any_ready = runtime
             .gpus
             .values()
             .any(|g| g.surfaces.values().any(|s| !s.vblank_pending));
+        let should_render = (urgent_render && (any_ready || want_shot))
+            || (animated && any_ready_deadline);
 
-        if needs_render && (any_ready || want_shot) {
+        if should_render {
             render_all_outputs(&mut runtime);
             force_render = false;
             runtime.state.surface_committed = false;
             last_pointer_location = runtime.state.pointer_location;
-        } else if needs_render {
+        } else if urgent_render {
             force_render = true;
         }
 
@@ -575,6 +652,11 @@ fn init_gpu(
                 is_primary,
                 vblank_pending: false,
                 vrr_supported,
+                last_vblank: None,
+                last_vblank_seq: 0,
+                render_time_ewma_us: 2_000,
+                safety_margin_us: 1_500,
+                next_render_at: None,
             },
         );
     }
@@ -610,6 +692,15 @@ fn init_gpu(
                     .find(|s| s.is_primary)
                     .or_else(|| surfaces.values().next()),
             ) {
+                let planes = primary_surf.compositor.surface().planes();
+                let overlay_formats = collect_overlay_scanout_formats(&planes.overlay, &renderer_formats);
+                if !overlay_formats.is_empty() {
+                    builder = builder.add_preference_tranche(
+                        scanout_dev,
+                        Some(TrancheFlags::Scanout),
+                        overlay_formats,
+                    );
+                }
                 let plane_formats = &primary_surf.compositor.surface().plane_info().formats;
                 let scanout_formats = renderer_formats.intersection(plane_formats).copied();
                 builder = builder.add_preference_tranche(
@@ -635,11 +726,35 @@ fn init_gpu(
     let key = dev_id;
     loop_handle.insert_source(notifier, move |event, metadata, rt| match event {
         DrmEvent::VBlank(crtc) => {
+            let now = Instant::now();
             let elapsed_ms = rt.start_time.elapsed().as_millis() as u32;
             if let Some(gpu) = rt.gpus.get_mut(&key) {
                 if let Some(surf) = gpu.surfaces.get_mut(&crtc) {
                     let submitted = surf.compositor.frame_submitted().ok().flatten().flatten();
                     surf.vblank_pending = false;
+                    let interval = surf
+                        .output
+                        .current_mode()
+                        .map(|m| output_frame_interval(m.refresh))
+                        .unwrap_or_else(|| Duration::from_nanos(16_666_666));
+                    let seq_meta = metadata.as_ref().map(|m| m.sequence as u64).unwrap_or(0);
+                    let missed = seq_meta > 0
+                        && surf.last_vblank_seq > 0
+                        && seq_meta > surf.last_vblank_seq + 1
+                        && surf.last_vblank.is_some_and(|lv| {
+                            now.duration_since(lv) < interval.saturating_mul(4)
+                        });
+                    if seq_meta > 0 {
+                        surf.last_vblank_seq = seq_meta;
+                    }
+                    surf.safety_margin_us = update_safety_margin(surf.safety_margin_us, missed);
+                    surf.last_vblank = Some(now);
+                    surf.next_render_at = Some(compute_next_render_deadline(
+                        now,
+                        interval,
+                        surf.render_time_ewma_us,
+                        surf.safety_margin_us,
+                    ));
                     if let Some(mut feedback) = submitted {
                         let (time, seq, hw_clock) = match metadata {
                             Some(meta) => {
@@ -721,18 +836,19 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
             .as_ref()
             .map(|o| o.current_scale().fractional_scale())
             .unwrap_or(1.0);
-        let mut cached_primary_wins = if !hide_shell && direct_scanout_win.is_none() {
-            primary_output.as_ref().and_then(|o| {
-                space_render_elements(&mut gpu.renderer, [&rt.state.space], o, 1.0_f32).ok()
-            })
-        } else {
-            None
-        };
         if !hide_shell {
-            if let Some(preview_wins) = cached_primary_wins.take() {
-                rt.state
-                    .shell
-                    .prepare_backdrop(&mut gpu.renderer, out_sz, primary_scale, &preview_wins);
+            if direct_scanout_win.is_none() && rt.state.shell.will_update_backdrop() {
+                if let Some(preview_wins) = primary_output.as_ref().and_then(|o| {
+                    space_render_elements(&mut gpu.renderer, [&rt.state.space], o, 1.0_f32).ok()
+                }) {
+                    rt.state
+                        .shell
+                        .prepare_backdrop(&mut gpu.renderer, out_sz, primary_scale, &preview_wins);
+                } else {
+                    rt.state.shell.sync_backdrop_tracking_flags();
+                }
+            } else {
+                rt.state.shell.sync_backdrop_tracking_flags();
             }
         }
         for surf in gpu.surfaces.values_mut() {
@@ -790,13 +906,11 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                     &surf.output,
                     out_scale,
                     hide_shell,
-                    DrmElements::Window,
-                    DrmElements::Shell,
                 );
                 let mut v: Vec<DrmElements> =
                     Vec::with_capacity(shell_elems.len() + win_scene.len() + 3);
                 v.extend(shell_elems.into_iter().map(DrmElements::Shell));
-                v.extend(win_scene);
+                v.extend(win_scene.into_iter().map(DrmElements::Scene));
                 if let Some(wp) = rt.state.shell.wallpaper_element(&mut gpu.renderer) {
                     v.push(DrmElements::Shell(wp));
                 }
@@ -882,6 +996,7 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                         warn!(?err, want_vrr, "Failed to toggle DRM VRR state");
                     }
                 }
+                let t0 = Instant::now();
                 let queued = match surf.compositor.render_frame::<_, _>(
                     &mut gpu.renderer,
                     &elems,
@@ -900,7 +1015,16 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                     }
                     _ => false,
                 };
-                if !queued {
+                if queued {
+                    let render_us = t0.elapsed().as_micros() as u64;
+                    let max_us = surf
+                        .output
+                        .current_mode()
+                        .map(|m| output_frame_interval(m.refresh).as_micros() as u64)
+                        .unwrap_or(16_666);
+                    surf.render_time_ewma_us =
+                        update_render_time_ewma(surf.render_time_ewma_us, render_us, max_us);
+                } else {
                     rt.state.send_frame_callbacks(&surf.output, elapsed_ms);
                 }
             }
@@ -1199,5 +1323,56 @@ mod tests {
         assert!(!should_enable_vrr(false, true));
         assert!(!should_enable_vrr(true, false));
         assert!(should_enable_vrr(true, true));
+    }
+
+    #[test]
+    fn dynamic_frame_scheduler_adapts_ewma_margin_and_deadline() {
+        assert_eq!(update_render_time_ewma(2_000, 2_000, 8_000), 2_000);
+        // Spike reacts faster (25% weight) while clamping to max_us
+        assert_eq!(update_render_time_ewma(2_000, 6_000, 8_000), 3_000);
+        assert_eq!(update_render_time_ewma(2_000, 50_000, 8_000), 3_500);
+        // Drop decays smoothly (12.5% weight)
+        assert_eq!(update_render_time_ewma(2_000, 400, 8_000), 1_800);
+
+        // Safety margin widens by +500µs on miss (capped at 4000) and tightens by -50µs (min 1000)
+        assert_eq!(update_safety_margin(1_500, true), 2_000);
+        assert_eq!(update_safety_margin(3_800, true), 4_000);
+        assert_eq!(update_safety_margin(1_500, false), 1_450);
+        assert_eq!(update_safety_margin(1_020, false), 1_000);
+
+        let vb = Instant::now();
+        let iv = Duration::from_micros(10_000);
+        let dl = compute_next_render_deadline(vb, iv, 2_000, 1_500);
+        assert_eq!(dl.duration_since(vb), Duration::from_micros(6_500));
+        // Heavy load exceeding frame interval saturates cleanly to immediate render
+        assert_eq!(compute_next_render_deadline(vb, iv, 12_000, 2_000), vb);
+    }
+
+    #[test]
+    fn collects_overlay_scanout_formats_intersected_with_renderer() {
+        use drm::control::PlaneType;
+        use drm_fourcc::{DrmFormat, DrmModifier};
+
+        let argb_lin = DrmFormat {
+            code: DrmFourcc::Argb8888,
+            modifier: DrmModifier::Linear,
+        };
+        let nv12_lin = DrmFormat {
+            code: DrmFourcc::Nv12,
+            modifier: DrmModifier::Linear,
+        };
+        let renderer_set = FormatSet::from_iter([argb_lin]);
+        let overlay_set = FormatSet::from_iter([argb_lin, nv12_lin]);
+
+        let planes = [PlaneInfo {
+            handle: unsafe { std::mem::transmute::<u32, drm::control::plane::Handle>(42u32) },
+            type_: PlaneType::Overlay,
+            zpos: Some(1),
+            formats: overlay_set,
+            size_hints: None,
+        }];
+        let collected = collect_overlay_scanout_formats(&planes, &renderer_set);
+        assert_eq!(collected, vec![argb_lin]);
+        assert!(collect_overlay_scanout_formats(&[], &renderer_set).is_empty());
     }
 }

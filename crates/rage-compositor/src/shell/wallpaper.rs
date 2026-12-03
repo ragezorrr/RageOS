@@ -142,6 +142,29 @@ impl ShellState {
     }
 
 
+    /// Synchronizes edge-trigger tracking flags when `prepare_backdrop` is skipped on steady frames.
+    pub fn sync_backdrop_tracking_flags(&mut self) {
+        self.backdrop_overlay_active = self.backdrop_has_extra_frosted();
+        self.backdrop_dock_was_hidden = self.dock_is_hidden();
+    }
+
+    /// Returns `true` only when `prepare_backdrop` actually needs to re-run the Kawase FBO blur pass.
+    pub fn will_update_backdrop(&self) -> bool {
+        if self.blur_tex.is_none() || self.shaders.is_none() || self.wallpaper_buf.is_none() {
+            return true;
+        }
+        let need_medium_deep = self.needs_medium_deep_tiers();
+        let overlay_entered = !self.backdrop_overlay_active && self.backdrop_has_extra_frosted();
+        let dock_revealed = self.backdrop_dock_was_hidden && !self.dock_is_hidden();
+        let promoted = self.backdrop_stale && (overlay_entered || dock_revealed);
+        let missing_tiers = need_medium_deep && !self.backdrop_tiers_valid;
+        let elapsed = self.last_backdrop_update.elapsed();
+        let structural_due = (self.backdrop_dirty || promoted)
+            && (promoted || missing_tiers || elapsed >= Duration::from_millis(8));
+        let content_due = self.backdrop_content_dirty && elapsed >= Duration::from_millis(80);
+        missing_tiers || structural_due || content_due
+    }
+
     /// Runs the offscreen Kawase Blur pipeline ONLY when visible frosted backdrops changed:
     /// structural changes update at ~120Hz, overlapping surface-content commits throttle to ~12Hz,
     /// and non-overlapping window commits are skipped cleanly until an overlay or panel covers them.

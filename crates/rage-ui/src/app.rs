@@ -840,17 +840,20 @@ struct AppHost<A: RageApp> {
     shm: Shm,
     pool: SlotPool,
     popup_pool: SlotPool,
-    buffer: Option<Buffer>,
+    buffers: [Option<Buffer>; 2],
+    prev_frame_pixels: Vec<u8>,
     window: Window,
     active_popup: Option<ActiveContextPopup>,
     text_input_popup: Option<TextInputPopupState>,
     width: u32,
     height: u32,
+    scale_factor: i32,
     maximized: bool,
     exit: bool,
     first_configure: bool,
     frame_callback_pending: bool,
     dirty: bool,
+    widgets_dirty: bool,
     seat: Option<wl_seat::WlSeat>,
     data_device_manager: Option<DataDeviceManagerState>,
     data_device: Option<DataDevice>,
@@ -908,7 +911,7 @@ pub fn run_app<A: RageApp + 'static>(
     }
     window.commit();
 
-    let pool = SlotPool::new((initial_width * initial_height * 4) as usize, &shm)?;
+    let pool = SlotPool::new((initial_width * initial_height * 4) as usize * 2, &shm)?;
     let popup_pool = SlotPool::new(260 * 440 * 4, &shm)?;
 
     let initial_title = app.title().to_string();
@@ -922,17 +925,20 @@ pub fn run_app<A: RageApp + 'static>(
         shm,
         pool,
         popup_pool,
-        buffer: None,
+        buffers: [None, None],
+        prev_frame_pixels: Vec::new(),
         window,
         active_popup: None,
         text_input_popup: None,
         width: initial_width,
         height: initial_height,
+        scale_factor: 1,
         maximized: false,
         exit: false,
         first_configure: true,
         frame_callback_pending: false,
         dirty: true,
+        widgets_dirty: true,
         seat: None,
         data_device_manager,
         data_device: None,
@@ -976,9 +982,11 @@ pub fn run_app<A: RageApp + 'static>(
             host.synced_theme = Some(snap.clone());
             host.app.on_theme_sync(snap);
             host.dirty = true;
+            host.widgets_dirty = true;
         }
         if host.app.poll_background() {
             host.dirty = true;
+            host.widgets_dirty = true;
         }
         host.flush_pending_clipboard(&qh, &conn);
         host.ui.now = Instant::now();
@@ -1351,157 +1359,198 @@ impl<A: RageApp + 'static> AppHost<A> {
     }
 
     fn draw(&mut self, qh: &QueueHandle<Self>) {
-        self.rebuild_widgets();
+        if self.widgets_dirty {
+            self.rebuild_widgets();
+            self.widgets_dirty = false;
+        }
         self.sync_context_popup(qh);
         let width = self.width.max(1);
         let height = self.height.max(1);
         let stride = width as i32 * 4;
         let needed = (stride * height as i32) as usize;
-        if self.pool.len() < needed {
-            let _ = self.pool.resize(needed);
+        if self.pool.len() < needed * 2 {
+            let _ = self.pool.resize(needed * 2);
         }
 
-        let buffer = self.buffer.get_or_insert_with(|| {
-            self.pool
+        let free_slot = if self.buffers[0]
+            .as_ref()
+            .is_some_and(|b| self.pool.canvas(b).is_some())
+        {
+            0
+        } else if self.buffers[1]
+            .as_ref()
+            .is_some_and(|b| self.pool.canvas(b).is_some())
+        {
+            1
+        } else if self.buffers[0].is_none() {
+            let (b, _) = self
+                .pool
                 .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
-                .expect("create shm buffer")
-                .0
-        });
-
-        let pixels = match self.pool.canvas(buffer) {
-            Some(buf) => buf,
-            None => {
-                let (second, buf) = self
-                    .pool
-                    .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
-                    .expect("create double shm buffer");
-                *buffer = second;
-                buf
-            }
+                .expect("create primary shm buffer");
+            self.buffers[0] = Some(b);
+            0
+        } else if self.buffers[1].is_none() {
+            let (b, _) = self
+                .pool
+                .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+                .expect("create secondary shm buffer");
+            self.buffers[1] = Some(b);
+            1
+        } else {
+            let (b, _) = self
+                .pool
+                .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+                .expect("replace busy shm buffer");
+            self.buffers[0] = Some(b);
+            0
         };
 
-        let theme = self.app.theme().clone();
-        let palette = theme.palette();
-        let mut canvas = Canvas::new(width as i32, height as i32, pixels);
-        canvas.clear(rage_theme::Color::from_rgba8(0, 0, 0, 0));
-        self.ui.now = Instant::now();
+        let mut frame_pixels = vec![0u8; needed];
+        let custom_drawn = {
+            let mut canvas = Canvas::new(width as i32, height as i32, &mut frame_pixels);
+            self.ui.now = Instant::now();
+            self.app
+                .custom_draw(&mut canvas, &mut self.fonts, &self.ui, width as f32, height as f32)
+        };
 
-        if self
-            .app
-            .custom_draw(&mut canvas, &mut self.fonts, &self.ui, width as f32, height as f32)
-        {
-            let surface = self.window.wl_surface();
-            surface.damage_buffer(0, 0, width as i32, height as i32);
-            surface.frame(qh, surface.clone());
-            buffer.attach_to(surface).expect("attach buffer");
-            self.window.commit();
-            self.frame_callback_pending = true;
-            self.last_draw = Instant::now();
+        if !custom_drawn {
+            let theme = self.app.theme().clone();
+            let palette = theme.palette();
+            let mut canvas = Canvas::new(width as i32, height as i32, &mut frame_pixels);
+            let win_radius = if self.maximized {
+                0.0
+            } else {
+                theme.geometry.window_radius
+            };
+
+            if theme.geometry.continuous_corners {
+                canvas.fill_continuous_rect(
+                    0.0,
+                    0.0,
+                    width as f32,
+                    height as f32,
+                    win_radius,
+                    palette.window_bg,
+                );
+            } else {
+                canvas.fill_rounded_rect(
+                    0.0,
+                    0.0,
+                    width as f32,
+                    height as f32,
+                    win_radius,
+                    palette.window_bg,
+                );
+            }
+
+            if let Some(sb_w) = self.app.split_sidebar_width() {
+                let sb_w = sb_w.clamp(120.0, (width as f32 - 120.0).max(120.0));
+                let sb_bg = match theme.mode {
+                    ThemeMode::Light => rage_theme::Color::from_rgb_hex(0xEDEEF3),
+                    ThemeMode::Dark => rage_theme::Color::from_rgb_hex(0x18181A),
+                };
+                if theme.geometry.continuous_corners {
+                    canvas.fill_continuous_rect(0.0, 0.0, sb_w, height as f32, win_radius, sb_bg);
+                } else {
+                    canvas.fill_rounded_rect(0.0, 0.0, sb_w, height as f32, win_radius, sb_bg);
+                }
+                let sq_w = (win_radius * 1.5).min(sb_w * 0.5);
+                if sq_w > 0.0 {
+                    canvas.fill_rounded_rect(sb_w - sq_w, 0.0, sq_w, height as f32, 0.0, sb_bg);
+                }
+                canvas.fill_rounded_rect(sb_w, 0.0, 1.0, height as f32, 0.0, palette.separator);
+            }
+
+            for w in &self.cached_widgets {
+                w.draw(&mut canvas, &mut self.fonts, &theme, &self.ui);
+            }
+
+            self.app
+                .paint_overlay(&mut canvas, &mut self.fonts, &self.ui, width as f32, height as f32);
+
+            for w in &self.cached_widgets {
+                if self.active_popup.is_some() && matches!(w, Widget::ContextMenu { .. }) {
+                    continue;
+                }
+                w.draw_popups(&mut canvas, &mut self.fonts, &theme, &self.ui);
+            }
+
+            if win_radius > 0.0 {
+                canvas.clip_to_window_shape(win_radius, theme.geometry.continuous_corners);
+                let is_dark = matches!(theme.mode, ThemeMode::Dark);
+                let outer_col = if is_dark {
+                    rage_theme::Color::from_rgba8(0, 0, 0, 178)
+                } else {
+                    rage_theme::Color::from_rgba8(0, 0, 0, 28)
+                };
+                let inner_highlight =
+                    rage_theme::Color::from_rgba8(255, 255, 255, if is_dark { 51 } else { 38 });
+                if theme.geometry.continuous_corners {
+                    canvas.stroke_continuous_rect(
+                        1.0,
+                        1.0,
+                        (width as f32 - 2.0).max(1.0),
+                        (height as f32 - 2.0).max(1.0),
+                        (win_radius - 1.0).max(0.0),
+                        1.0,
+                        inner_highlight,
+                    );
+                    canvas.stroke_continuous_rect(
+                        0.0,
+                        0.0,
+                        width as f32,
+                        height as f32,
+                        win_radius,
+                        theme.geometry.border_width,
+                        outer_col,
+                    );
+                } else {
+                    canvas.stroke_rounded_rect(
+                        0.0,
+                        0.0,
+                        width as f32,
+                        height as f32,
+                        win_radius,
+                        theme.geometry.border_width,
+                        outer_col,
+                    );
+                }
+            }
+        }
+
+        let first_frame = self.prev_frame_pixels.len() != needed;
+        let damage_rects =
+            compute_damage_rects(&self.prev_frame_pixels, &frame_pixels, width as i32, height as i32);
+        if damage_rects.is_empty() && !first_frame {
             self.dirty = false;
             return;
         }
 
-        let win_radius = if self.maximized {
-            0.0
+        let buffer = self.buffers[free_slot]
+            .as_ref()
+            .expect("allocated ping-pong shm buffer");
+        let shm_pixels = self
+            .pool
+            .canvas(buffer)
+            .expect("free ping-pong buffer must yield writable canvas");
+        shm_pixels[..needed].copy_from_slice(&frame_pixels);
+        if first_frame {
+            self.prev_frame_pixels = frame_pixels;
         } else {
-            theme.geometry.window_radius
-        };
-
-        if theme.geometry.continuous_corners {
-            canvas.fill_continuous_rect(
-                0.0,
-                0.0,
-                width as f32,
-                height as f32,
-                win_radius,
-                palette.window_bg,
-            );
-        } else {
-            canvas.fill_rounded_rect(
-                0.0,
-                0.0,
-                width as f32,
-                height as f32,
-                win_radius,
-                palette.window_bg,
-            );
-        }
-
-        if let Some(sb_w) = self.app.split_sidebar_width() {
-            let sb_w = sb_w.clamp(120.0, (width as f32 - 120.0).max(120.0));
-            let sb_bg = match theme.mode {
-                ThemeMode::Light => rage_theme::Color::from_rgb_hex(0xEDEEF3),
-                ThemeMode::Dark => rage_theme::Color::from_rgb_hex(0x18181A),
-            };
-            if theme.geometry.continuous_corners {
-                canvas.fill_continuous_rect(0.0, 0.0, sb_w, height as f32, win_radius, sb_bg);
-            } else {
-                canvas.fill_rounded_rect(0.0, 0.0, sb_w, height as f32, win_radius, sb_bg);
-            }
-            let sq_w = (win_radius * 1.5).min(sb_w * 0.5);
-            if sq_w > 0.0 {
-                canvas.fill_rounded_rect(sb_w - sq_w, 0.0, sq_w, height as f32, 0.0, sb_bg);
-            }
-            canvas.fill_rounded_rect(sb_w, 0.0, 1.0, height as f32, 0.0, palette.separator);
-        }
-
-        for w in &self.cached_widgets {
-            w.draw(&mut canvas, &mut self.fonts, &theme, &self.ui);
-        }
-
-        self.app
-            .paint_overlay(&mut canvas, &mut self.fonts, &self.ui, width as f32, height as f32);
-
-        for w in &self.cached_widgets {
-            if self.active_popup.is_some() && matches!(w, Widget::ContextMenu { .. }) {
-                continue;
-            }
-            w.draw_popups(&mut canvas, &mut self.fonts, &theme, &self.ui);
-        }
-
-        if win_radius > 0.0 {
-            canvas.clip_to_window_shape(win_radius, theme.geometry.continuous_corners);
-            let is_dark = matches!(theme.mode, ThemeMode::Dark);
-            let outer_col = if is_dark {
-                rage_theme::Color::from_rgba8(0, 0, 0, 178)
-            } else {
-                rage_theme::Color::from_rgba8(0, 0, 0, 28)
-            };
-            let inner_highlight = rage_theme::Color::from_rgba8(255, 255, 255, if is_dark { 51 } else { 38 });
-            if theme.geometry.continuous_corners {
-                canvas.stroke_continuous_rect(
-                    1.0,
-                    1.0,
-                    (width as f32 - 2.0).max(1.0),
-                    (height as f32 - 2.0).max(1.0),
-                    (win_radius - 1.0).max(0.0),
-                    1.0,
-                    inner_highlight,
-                );
-                canvas.stroke_continuous_rect(
-                    0.0,
-                    0.0,
-                    width as f32,
-                    height as f32,
-                    win_radius,
-                    theme.geometry.border_width,
-                    outer_col,
-                );
-            } else {
-                canvas.stroke_rounded_rect(
-                    0.0,
-                    0.0,
-                    width as f32,
-                    height as f32,
-                    win_radius,
-                    theme.geometry.border_width,
-                    outer_col,
-                );
+            let stride_u = stride as usize;
+            for &(_, ry, _, rh) in &damage_rects {
+                let start = (ry.max(0) as usize) * stride_u;
+                let end = (((ry + rh).min(height as i32)) as usize) * stride_u;
+                if start < end && end <= needed {
+                    self.prev_frame_pixels[start..end].copy_from_slice(&frame_pixels[start..end]);
+                }
             }
         }
 
         let surface = self.window.wl_surface();
-        surface.damage_buffer(0, 0, width as i32, height as i32);
+        for (rx, ry, rw, rh) in damage_rects {
+            surface.damage_buffer(rx, ry, rw, rh);
+        }
         surface.frame(qh, surface.clone());
         buffer.attach_to(surface).expect("attach buffer");
         self.window.commit();
@@ -1511,14 +1560,115 @@ impl<A: RageApp + 'static> AppHost<A> {
     }
 }
 
+/// Computes tight `(x, y, w, h)` dirty rectangles between two ARGB8888 frames in 32-row bands.
+pub(crate) fn compute_damage_rects(
+    prev: &[u8],
+    curr: &[u8],
+    width: i32,
+    height: i32,
+) -> Vec<(i32, i32, i32, i32)> {
+    if width <= 0 || height <= 0 {
+        return Vec::new();
+    }
+    let stride = (width as usize) * 4;
+    let expected = stride * (height as usize);
+    if prev.len() != expected || curr.len() != expected {
+        return vec![(0, 0, width, height)];
+    }
+    if prev == curr {
+        return Vec::new();
+    }
+
+    const BAND_ROWS: i32 = 32;
+    let mut rects: Vec<(i32, i32, i32, i32)> = Vec::new();
+    let mut y = 0_i32;
+    while y < height {
+        let y_end = (y + BAND_ROWS).min(height);
+        let b_start = (y as usize) * stride;
+        let b_end = (y_end as usize) * stride;
+        if prev[b_start..b_end] != curr[b_start..b_end] {
+            let mut min_x = width;
+            let mut max_x = -1_i32;
+            let mut first_row = y_end;
+            let mut last_row = y - 1;
+            for row in y..y_end {
+                let r_start = (row as usize) * stride;
+                let r_end = r_start + stride;
+                let pr = &prev[r_start..r_end];
+                let cr = &curr[r_start..r_end];
+                if pr != cr {
+                    if row < first_row {
+                        first_row = row;
+                    }
+                    last_row = row;
+                    if let Some(lx) = (0..width).find(|&x| {
+                        let o = (x as usize) * 4;
+                        pr[o..o + 4] != cr[o..o + 4]
+                    }) {
+                        min_x = min_x.min(lx);
+                    }
+                    if let Some(rx) = (0..width).rev().find(|&x| {
+                        let o = (x as usize) * 4;
+                        pr[o..o + 4] != cr[o..o + 4]
+                    }) {
+                        max_x = max_x.max(rx);
+                    }
+                }
+            }
+            if max_x >= min_x && last_row >= first_row {
+                let rect = (min_x, first_row, max_x - min_x + 1, last_row - first_row + 1);
+                if let Some(prev_r) = rects.last_mut() {
+                    if prev_r.1 + prev_r.3 >= rect.1
+                        && rect.0 <= prev_r.0 + prev_r.2
+                        && rect.0 + rect.2 >= prev_r.0
+                    {
+                        let nx0 = prev_r.0.min(rect.0);
+                        let ny0 = prev_r.1.min(rect.1);
+                        let nx1 = (prev_r.0 + prev_r.2).max(rect.0 + rect.2);
+                        let ny1 = (prev_r.1 + prev_r.3).max(rect.1 + rect.3);
+                        *prev_r = (nx0, ny0, nx1 - nx0, ny1 - ny0);
+                        y = y_end;
+                        continue;
+                    }
+                }
+                rects.push(rect);
+                if rects.len() > 8 {
+                    let mut ux0 = rects[0].0;
+                    let mut uy0 = rects[0].1;
+                    let mut ux1 = rects[0].0 + rects[0].2;
+                    let mut uy1 = rects[0].1 + rects[0].3;
+                    for &(rx, ry, rw, rh) in &rects[1..] {
+                        ux0 = ux0.min(rx);
+                        uy0 = uy0.min(ry);
+                        ux1 = ux1.max(rx + rw);
+                        uy1 = uy1.max(ry + rh);
+                    }
+                    return vec![(ux0, uy0, ux1 - ux0, uy1 - uy0)];
+                }
+            }
+        }
+        y = y_end;
+    }
+    rects
+}
+
 impl<A: RageApp + 'static> CompositorHandler for AppHost<A> {
     fn scale_factor_changed(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
-        _: i32,
+        surface: &wl_surface::WlSurface,
+        new_factor: i32,
     ) {
+        if surface == self.window.wl_surface() {
+            let clamped = new_factor.max(1);
+            if self.scale_factor != clamped {
+                self.scale_factor = clamped;
+                self.ui.scale_factor = clamped;
+                self.dirty = true;
+                self.widgets_dirty = true;
+            }
+        }
     }
 
     fn transform_changed(
@@ -1596,7 +1746,8 @@ impl<A: RageApp + 'static> WindowHandler for AppHost<A> {
             }
         }
         if size_changed || self.first_configure {
-            self.buffer = None;
+            self.buffers = [None, None];
+            self.prev_frame_pixels.clear();
             self.frame_callback_pending = false;
         }
         self.maximized = configure.is_maximized();
@@ -1610,6 +1761,7 @@ impl<A: RageApp + 'static> WindowHandler for AppHost<A> {
             self.last_caret_visible = true;
         }
         self.dirty = true;
+        self.widgets_dirty = true;
         if self.first_configure {
             self.first_configure = false;
             self.draw(qh);
@@ -1709,6 +1861,7 @@ impl<A: RageApp + 'static> AppHost<A> {
                 self.last_caret_visible = true;
             }
             self.dirty = true;
+            self.widgets_dirty = true;
             return;
         }
         if self.ctrl_down {
@@ -1728,6 +1881,7 @@ impl<A: RageApp + 'static> AppHost<A> {
                             self.ui.reset_caret_blink();
                             self.last_caret_visible = true;
                             self.dirty = true;
+                            self.widgets_dirty = true;
                         }
                     }
                 } else if sym == Keysym::v || sym == Keysym::V {
@@ -1738,6 +1892,7 @@ impl<A: RageApp + 'static> AppHost<A> {
                         self.ui.reset_caret_blink();
                         self.last_caret_visible = true;
                         self.dirty = true;
+                        self.widgets_dirty = true;
                     }
                 }
             }
@@ -1751,6 +1906,7 @@ impl<A: RageApp + 'static> AppHost<A> {
                 self.last_caret_visible = true;
             }
             self.dirty = true;
+            self.widgets_dirty = true;
         } else if sym == Keysym::Return {
             self.app.on_text_input(&input_id, KeyInput::Enter);
             if self.ui.focused_input_id.is_some() || self.app.has_active_text_caret() {
@@ -1758,6 +1914,7 @@ impl<A: RageApp + 'static> AppHost<A> {
                 self.last_caret_visible = true;
             }
             self.dirty = true;
+            self.widgets_dirty = true;
         } else if sym == Keysym::Tab {
             let mut ids = Vec::new();
             collect_focusable_ids(&self.cached_widgets, &mut ids);
@@ -1789,6 +1946,7 @@ impl<A: RageApp + 'static> AppHost<A> {
                     self.last_caret_visible = true;
                 }
                 self.dirty = true;
+                self.widgets_dirty = true;
             }
         }
     }
@@ -1859,6 +2017,7 @@ impl<A: RageApp + 'static> KeyboardHandler for AppHost<A> {
             self.keyboard_layout = layout;
             self.app.on_keyboard_layout(layout);
             self.dirty = true;
+            self.widgets_dirty = true;
         }
     }
 }
@@ -1930,12 +2089,14 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                                         self.handle_text_input_ctx_action(&tp.input_id, hit_idx);
                                     }
                                     self.dirty = true;
+                                    self.widgets_dirty = true;
                                 } else {
                                     let value = hit_idx
                                         .map(ActionValue::Index)
                                         .unwrap_or(ActionValue::Bool(false));
                                     self.app.on_action(WidgetAction { id, value });
                                     self.dirty = true;
+                                    self.widgets_dirty = true;
                                 }
                             }
                         } else {
@@ -1956,11 +2117,17 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                     let w = self.width as f32;
                     let h = self.height as f32;
                     let mut viewport_dirty = self.app.on_viewport_motion(px, py, w, h);
+                    let mut action_triggered = false;
                     if let Some(act) = handle_pointer_motion(&self.cached_widgets, &mut self.ui, px, py) {
                         self.app.on_action(act);
                         viewport_dirty = true;
+                        action_triggered = true;
+                    }
+                    if viewport_dirty {
+                        self.widgets_dirty = true;
                     }
                     if viewport_dirty
+                        || action_triggered
                         || matches!(event.kind, PointerEventKind::Enter { .. })
                         || self.ui.hovered_id != prev_hovered
                         || self.ui.active_slider_id.is_some()
@@ -2009,6 +2176,7 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                                     items,
                                 });
                                 self.dirty = true;
+                                self.widgets_dirty = true;
                                 continue;
                             }
                         }
@@ -2023,6 +2191,7 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                             )
                         {
                             self.dirty = true;
+                            self.widgets_dirty = true;
                         }
                         continue;
                     }
@@ -2051,6 +2220,7 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                             self.last_caret_visible = true;
                         }
                         self.dirty = true;
+                        self.widgets_dirty = true;
                         continue;
                     }
                     let theme = self.effective_theme();
@@ -2067,6 +2237,7 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                         )
                     {
                         self.dirty = true;
+                        self.widgets_dirty = true;
                         continue;
                     }
                     if let Some(op) = hit.window_op {
@@ -2120,6 +2291,7 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                     }
                     if hit.needs_redraw {
                         self.dirty = true;
+                        self.widgets_dirty = true;
                     }
                 }
                 PointerEventKind::Release { button, .. } => {
@@ -2142,6 +2314,7 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                         }
                     }
                     self.dirty = true;
+                    self.widgets_dirty = true;
                 }
                 PointerEventKind::Axis { vertical, .. } => {
                     self.ui.pointer_x = px;
@@ -2156,6 +2329,7 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                     if delta.abs() > 0.01 {
                         self.app.on_scroll_at(delta, px, py);
                         self.dirty = true;
+                        self.widgets_dirty = true;
                     }
                 }
             }
@@ -2578,6 +2752,44 @@ mod tests {
         assert_eq!(
             app_dispatch_timeout(false, false, false, true, false, 500, true),
             Duration::from_millis(33)
+        );
+    }
+
+    #[test]
+    fn compute_damage_rects_detects_empty_partial_multi_and_resize_diffs() {
+        let w = 128;
+        let h = 128;
+        let base = vec![0x20u8; (w * h * 4) as usize];
+
+        // Identical frames -> empty damage list
+        assert!(compute_damage_rects(&base, &base, w, h).is_empty());
+
+        // Size mismatch (first frame / resize) -> full rect
+        assert_eq!(
+            compute_damage_rects(&[], &base, w, h),
+            vec![(0, 0, w, h)]
+        );
+
+        // Single localized widget change -> tight rect around (40, 10)..(50, 12)
+        let mut single = base.clone();
+        for y in 10..12 {
+            for x in 40..50 {
+                let off = ((y * w + x) * 4) as usize;
+                single[off] = 0xFF;
+            }
+        }
+        assert_eq!(
+            compute_damage_rects(&base, &single, w, h),
+            vec![(40, 10, 10, 2)]
+        );
+
+        // Two separated vertical changes (band 0 and band 3) -> two tight rects
+        let mut multi = single.clone();
+        let off2 = ((100 * w + 80) * 4) as usize;
+        multi[off2] = 0xAA;
+        assert_eq!(
+            compute_damage_rects(&base, &multi, w, h),
+            vec![(40, 10, 10, 2), (80, 100, 1, 1)]
         );
     }
 }

@@ -27,20 +27,24 @@ use rage_ui::{
     PremulImage, Rect, UiInteraction,
 };
 use smithay::{
-    backend::renderer::{
-        element::{
-            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-            Id, Kind,
+    backend::{
+        allocator::Fourcc,
+        renderer::{
+            element::{
+                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+                texture::{TextureBuffer, TextureRenderElement},
+                Id, Kind,
+            },
+            gles::{element::PixelShaderElement, GlesRenderer, GlesTexture, Uniform},
+            utils::CommitCounter,
         },
-        gles::{element::PixelShaderElement, GlesRenderer, Uniform},
-        utils::CommitCounter,
     },
     input::{
         keyboard::{keysyms, Keysym},
         pointer::CursorImageStatus,
     },
     render_elements,
-    utils::{Logical, Point, Rectangle, Size},
+    utils::{Logical, Point, Rectangle, Size, Transform},
 };
 
 use crate::{
@@ -48,12 +52,13 @@ use crate::{
     shaders::{BackdropTextures, BlurPipeline, BlurredGlassElement, ShellShaders},
     shell_ui::{
         compute_dock_mag_layout, compute_notification_body_and_height, format_relative_notif_time,
-        hit_test_region_handle, region_capture_pill_rect, render_dock_buffer_into, render_notification_toast,
-        render_osd_capsule, render_overlay_buffer, render_popup_menu_buffer,
-        render_screenshot_preview_card, render_topbar_buffer_into, ControlCenterRegions,
-        LauncherGridMetrics, NcRegionEntry, NotificationCenterRegions, PolkitDialogRegions,
-        ScreenshotPreviewRegions, ScreenshotToolbarRegions, ToastHitRegions, TopBarRegions,
-        DOCK_HORIZ_OVERHANG, DOCK_TOOLTIP_HEADROOM, TOAST_WIDTH,
+        hit_test_region_handle, rasterize_dock_icon_rgba, region_capture_pill_rect,
+        render_dock_overlay_buffer_into, render_notification_toast, render_osd_capsule,
+        render_overlay_buffer, render_popup_menu_buffer, render_screenshot_preview_card,
+        render_topbar_buffer_into, ControlCenterRegions, LauncherGridMetrics, NcRegionEntry,
+        NotificationCenterRegions, PolkitDialogRegions, ScreenshotPreviewRegions,
+        ScreenshotToolbarRegions, ToastHitRegions, TopBarRegions, DOCK_HORIZ_OVERHANG,
+        DOCK_TOOLTIP_HEADROOM, TOAST_WIDTH,
     },
     state::WakeSignal,
     wm_ui::{
@@ -88,6 +93,7 @@ render_elements! {
     Frosted=BlurredGlassElement,
     Glass=PixelShaderElement,
     Ui=MemoryRenderBufferRenderElement<GlesRenderer>,
+    Tex=TextureRenderElement<GlesTexture>,
 }
 
 /// Compositor-integrated desktop shell state.
@@ -168,6 +174,7 @@ pub struct ShellState {
     night_color_elem: Option<PixelShaderElement>,
     topbar_ui_buf: Option<MemoryRenderBuffer>,
     dock_ui_buf: Option<MemoryRenderBuffer>,
+    dock_icon_tex_cache: HashMap<(String, i32), TextureBuffer<GlesTexture>>,
     topbar_pixels: Vec<u8>,
     dock_pixels: Vec<u8>,
     popup_ui_buf: Option<MemoryRenderBuffer>,
@@ -187,9 +194,9 @@ pub struct ShellState {
     nc_scroll_y: f32,
     nc_expanded_groups: HashSet<String>,
     muted_notif_apps: Vec<String>,
-    muted_notif_mtime: i64,
     silent_notif_apps: Vec<String>,
-    silent_notif_mtime: i64,
+    notif_rules_trigger_tx: mpsc::Sender<()>,
+    notif_rules_rx: mpsc::Receiver<(Option<Vec<String>>, Option<Vec<String>>)>,
     osd: Option<ActiveOsd>,
     osd_buf: Option<(Rect, MemoryRenderBuffer)>,
     screenshot_preview: Option<ActiveScreenshotPreview>,
@@ -280,27 +287,65 @@ fn load_effective_silent_notif_apps(path: &std::path::Path) -> Vec<String> {
     rage_theme::load_effective_silent_notif_apps_from(path, &defaults)
 }
 
-fn sync_notif_rule_file(
-    path: Option<std::path::PathBuf>,
-    cached_mtime: &mut i64,
-    cached_apps: &mut Vec<String>,
-    loader: fn(&std::path::Path) -> Vec<String>,
-) {
-    if cfg!(test) {
-        return;
-    }
-    let Some(path) = path else {
-        return;
-    };
-    let mtime = std::fs::metadata(&path)
+fn file_mtime_secs(path: &std::path::Path) -> i64 {
+    std::fs::metadata(path)
         .and_then(|m| m.modified())
         .and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|_| std::io::Error::other("time")))
         .map(|d| d.as_secs() as i64)
-        .unwrap_or(-1);
-    if mtime != *cached_mtime {
-        *cached_mtime = mtime;
-        *cached_apps = loader(&path);
+        .unwrap_or(-1)
+}
+
+fn spawn_notif_rules_watcher(
+    wake: WakeSignal,
+) -> (
+    mpsc::Sender<()>,
+    mpsc::Receiver<(Option<Vec<String>>, Option<Vec<String>>)>,
+) {
+    let (trig_tx, trig_rx) = mpsc::channel::<()>();
+    let (res_tx, res_rx) = mpsc::channel::<(Option<Vec<String>>, Option<Vec<String>>)>();
+    if !cfg!(test) {
+        std::thread::spawn(move || {
+            rage_sys::scheduler::apply_background_priority_current_thread();
+            let mut muted_mtime = i64::MIN;
+            let mut silent_mtime = i64::MIN;
+            let mut last_check = Instant::now() - Duration::from_secs(10);
+            loop {
+                if last_check.elapsed() >= Duration::from_secs(1) {
+                    last_check = Instant::now();
+                    let next_muted = rage_theme::notif_rules_path().and_then(|p| {
+                        let mt = file_mtime_secs(&p);
+                        if mt != muted_mtime {
+                            muted_mtime = mt;
+                            Some(rage_theme::load_muted_notif_apps_from(&p))
+                        } else {
+                            None
+                        }
+                    });
+                    let next_silent = rage_theme::notif_sound_rules_path().and_then(|p| {
+                        let mt = file_mtime_secs(&p);
+                        if mt != silent_mtime {
+                            silent_mtime = mt;
+                            Some(load_effective_silent_notif_apps(&p))
+                        } else {
+                            None
+                        }
+                    });
+                    if next_muted.is_some() || next_silent.is_some() {
+                        if res_tx.send((next_muted, next_silent)).is_ok() {
+                            wake.notify();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                if trig_rx.recv().is_err() {
+                    break;
+                }
+                while trig_rx.try_recv().is_ok() {}
+            }
+        });
     }
+    (trig_tx, res_rx)
 }
 
 impl ShellState {
@@ -375,6 +420,7 @@ impl ShellState {
             });
         }
         let (apps_tx, apps_rx) = mpsc::channel();
+        let (notif_rules_trigger_tx, notif_rules_rx) = spawn_notif_rules_watcher(wake.clone());
         let volume_tx = spawn_volume_worker();
         let backlight_tx = spawn_backlight_worker();
 
@@ -466,6 +512,7 @@ impl ShellState {
             night_color_elem: None,
             topbar_ui_buf: None,
             dock_ui_buf: None,
+            dock_icon_tex_cache: HashMap::new(),
             topbar_pixels: Vec::new(),
             dock_pixels: Vec::new(),
             popup_ui_buf: None,
@@ -484,20 +531,10 @@ impl ShellState {
             toast_bufs: Vec::new(),
             nc_scroll_y: 0.0,
             nc_expanded_groups: HashSet::new(),
-            muted_notif_apps: if cfg!(test) {
-                Vec::new()
-            } else {
-                rage_theme::load_muted_notif_apps()
-            },
-            muted_notif_mtime: 0,
-            silent_notif_apps: if cfg!(test) {
-                Vec::new()
-            } else {
-                load_effective_silent_notif_apps(
-                    &rage_theme::notif_sound_rules_path().unwrap_or_default(),
-                )
-            },
-            silent_notif_mtime: 0,
+            muted_notif_apps: Vec::new(),
+            silent_notif_apps: Vec::new(),
+            notif_rules_trigger_tx,
+            notif_rules_rx,
             osd: None,
             osd_buf: None,
             screenshot_preview: None,
@@ -1684,6 +1721,14 @@ impl ShellState {
             }
         }
 
+        while let Ok((next_muted, next_silent)) = self.notif_rules_rx.try_recv() {
+            if let Some(m) = next_muted {
+                self.muted_notif_apps = m;
+            }
+            if let Some(s) = next_silent {
+                self.silent_notif_apps = s;
+            }
+        }
         let mut apps_changed = false;
         while let Ok((fp, fresh)) = self.apps_rx.try_recv() {
             if self.apply_scanned_apps(fp, fresh) {
@@ -2043,6 +2088,25 @@ impl ShellState {
         Rect::new(ox, oy, ow, oh)
     }
 
+    /// Returns the logical center point of the Dock slot matching `app_id`, falling back to the Dock center.
+    pub fn dock_icon_center_for_app(&self, app_id: Option<&str>) -> Point<i32, Logical> {
+        if let Some(id) = app_id {
+            if let Some(slot) = self.dock_slots.iter().find(|s| {
+                !s.is_divider
+                    && dock_slot_key(s).is_some_and(|k| crate::handlers::app_ids_match(&k, id))
+            }) {
+                return Point::from((
+                    (slot.rect.x + slot.rect.w * 0.5).round() as i32,
+                    (slot.rect.y + slot.rect.h * 0.5).round() as i32,
+                ));
+            }
+        }
+        Point::from((
+            self.layout.dock.loc.x + self.layout.dock.size.w / 2,
+            self.layout.dock.loc.y + self.layout.dock.size.h / 2,
+        ))
+    }
+
     /// Returns true if `rect` intersects any currently visible frosted-glass panel or active overlay.
     pub fn rect_overlaps_frosted_panels(
         &self,
@@ -2322,12 +2386,15 @@ impl ShellState {
     }
 
     fn refresh_muted_notif_apps(&mut self) {
-        sync_notif_rule_file(
-            rage_theme::notif_rules_path(),
-            &mut self.muted_notif_mtime,
-            &mut self.muted_notif_apps,
-            rage_theme::load_muted_notif_apps_from,
-        );
+        while let Ok((next_muted, next_silent)) = self.notif_rules_rx.try_recv() {
+            if let Some(m) = next_muted {
+                self.muted_notif_apps = m;
+            }
+            if let Some(s) = next_silent {
+                self.silent_notif_apps = s;
+            }
+        }
+        let _ = self.notif_rules_trigger_tx.send(());
     }
 
     pub(crate) fn should_play_notification_sound(
@@ -2344,12 +2411,7 @@ impl ShellState {
         if self.model.dnd_enabled && urgency < 2 {
             return false;
         }
-        sync_notif_rule_file(
-            rage_theme::notif_sound_rules_path(),
-            &mut self.silent_notif_mtime,
-            &mut self.silent_notif_apps,
-            load_effective_silent_notif_apps,
-        );
+        self.refresh_muted_notif_apps();
         !rage_theme::is_notif_app_muted(&self.silent_notif_apps, desktop_entry, app_name)
     }
 
@@ -3089,15 +3151,19 @@ impl ShellState {
         frame_rect: Rectangle<i32, Logical>,
         is_active: bool,
         theme: &RageTheme,
+        alpha: f32,
     ) -> Option<PixelShaderElement> {
         let shaders = self.shaders.as_ref()?;
         let is_dark = matches!(theme.mode, ThemeMode::Dark);
         let radius = theme.geometry.window_radius;
-        let (spread, pad, opacity, contact, offset_y) = if is_active {
+        let a = alpha.clamp(0.0, 1.0);
+        let (spread, pad, base_opacity, base_contact, offset_y) = if is_active {
             (26.0_f32, 26_i32, if is_dark { 0.42 } else { 0.24 }, 0.85_f32, 6)
         } else {
             (18.0_f32, 18_i32, if is_dark { 0.24 } else { 0.14 }, 0.40_f32, 3)
         };
+        let opacity = base_opacity * a;
+        let contact = base_contact * a;
         let area = expand_rect(frame_rect, pad, offset_y);
         let style = ShadowStyleKey::new(radius, spread, opacity, contact);
         let uniforms = || {
@@ -6195,7 +6261,7 @@ impl ShellState {
                 None
             };
             let bounce_lifts = self.compute_bounce_lifts();
-            self.dock_ui_buf = Some(render_dock_buffer_into(
+            self.dock_ui_buf = Some(render_dock_overlay_buffer_into(
                 &self.layout,
                 theme,
                 &mut self.fonts,
@@ -6889,7 +6955,7 @@ impl ShellState {
             }
         }
 
-        // Dock UI (with headroom/overhang + dynamic expanding frosted glass pill + Drop Shadow)
+        // Dock UI (lightweight overlay chrome -> GPU-cached icons -> dynamic frosted pill -> Drop Shadow)
         if !matches!(self.overlay, ActiveOverlay::Launcher | ActiveOverlay::Overview)
             && self.dock_hide_offset < (self.layout.dock.size.h as f32 + 18.0)
         {
@@ -6910,16 +6976,73 @@ impl ShellState {
                     out.push(ShellRenderElement::Ui(elem));
                 }
             }
-            let eff_dock = if matches!(theme.shell.dock_style, DockStyle::Floating) {
-                let mag_layout = compute_dock_mag_layout(
-                    &self.layout,
-                    theme,
-                    &self.dock_slots,
-                    self.dock_mag_ramp,
-                    self.dock_mag_focus_x,
-                    &[],
-                    self.dock_hide_offset,
+            let bounce_lifts = self.compute_bounce_lifts();
+            let mag_layout = compute_dock_mag_layout(
+                &self.layout,
+                theme,
+                &self.dock_slots,
+                self.dock_mag_ramp,
+                self.dock_mag_focus_x,
+                &bounce_lifts,
+                self.dock_hide_offset,
+            );
+            let mag_raster_px = ((theme.shell.dock_icon_size as f32 * 1.65) * (64.0 / 56.0)).round().max(16.0) as i32;
+            let mut active_icon_keys = Vec::with_capacity(self.dock_slots.len());
+            for (idx, slot) in self.dock_slots.iter().enumerate() {
+                if slot.is_divider {
+                    continue;
+                }
+                let (cx, iy, size) = mag_layout.slots[idx];
+                let draw_sz = if slot.icon == IconKind::Trash {
+                    size
+                } else {
+                    size * (64.0 / 56.0)
+                };
+                let press_shift = if self.dock_pressed_idx == Some(idx) { 1.5 } else { 0.0 };
+                let ix = cx - draw_sz * 0.5;
+                let draw_iy = iy + press_shift - (draw_sz - size) * 0.5;
+                let tex_key = (
+                    format!(
+                        "{:?}|{}|{}",
+                        slot.icon,
+                        slot.desktop_icon.as_deref().unwrap_or(""),
+                        slot.tooltip
+                    ),
+                    mag_raster_px,
                 );
+                if !self.dock_icon_tex_cache.contains_key(&tex_key) {
+                    let (px, rgba) = rasterize_dock_icon_rgba(slot, mag_raster_px);
+                    if let Ok(tex_buf) = TextureBuffer::from_memory(
+                        renderer,
+                        &rgba,
+                        Fourcc::Argb8888,
+                        (px, px),
+                        false,
+                        1,
+                        Transform::Normal,
+                        None,
+                    ) {
+                        self.dock_icon_tex_cache.insert(tex_key.clone(), tex_buf);
+                    }
+                }
+                if let Some(tex_buf) = self.dock_icon_tex_cache.get(&tex_key) {
+                    let sz_i = draw_sz.round().max(1.0) as i32;
+                    out.push(ShellRenderElement::Tex(
+                        TextureRenderElement::from_texture_buffer(
+                            phys_pt(ix as f64, draw_iy as f64),
+                            tex_buf,
+                            None,
+                            None,
+                            Some(Size::from((sz_i, sz_i))),
+                            Kind::Unspecified,
+                        ),
+                    ));
+                }
+                active_icon_keys.push(tex_key);
+            }
+            self.dock_icon_tex_cache.retain(|k, _| active_icon_keys.contains(k));
+
+            let eff_dock = if matches!(theme.shell.dock_style, DockStyle::Floating) {
                 let lx = mag_layout.left_expand.round() as i32;
                 let rx = mag_layout.right_expand.round() as i32;
                 let nx = (self.layout.dock.loc.x - lx).max(6);

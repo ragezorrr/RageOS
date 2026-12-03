@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
 };
 
 use fontdue::{Font, FontSettings};
@@ -22,11 +22,18 @@ struct CachedGlyph {
     bitmap: Vec<u8>,
 }
 
-/// Loads system UI fonts (`Inter`, `Inter Display`, fallback `NotoSans` / `DejaVuSans`) and lazily loads monospace fonts.
+static SHARED_REGULAR_FONT: OnceLock<Option<Arc<Font>>> = OnceLock::new();
+static SHARED_BOLD_FONT: OnceLock<Option<Arc<Font>>> = OnceLock::new();
+static SHARED_DISPLAY_FONT: OnceLock<Option<Arc<Font>>> = OnceLock::new();
+static SHARED_MONO_FONT: OnceLock<Option<Arc<Font>>> = OnceLock::new();
+
+/// Loads system UI fonts lazily with process-wide shared parsed faces and fast Arch path discovery.
 pub struct FontCache {
     font: Option<Arc<Font>>,
     display_font: Option<Arc<Font>>,
+    display_loaded: bool,
     bold_font: Option<Arc<Font>>,
+    bold_loaded: bool,
     mono_font: Option<Arc<Font>>,
     mono_loaded: bool,
     glyphs: HashMap<(char, u32, u8), CachedGlyph>,
@@ -104,65 +111,55 @@ const MONO_CANDIDATES: &[&str] = &[
     "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
 ];
 
+const REGULAR_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/inter/Inter-Regular.otf",
+    "/usr/share/fonts/inter/Inter-Regular.ttf",
+    "/usr/share/fonts/TTF/Inter-Regular.ttf",
+    "/usr/share/fonts/inter/InterVariable.ttf",
+    "/usr/share/fonts/noto/NotoSans-Regular.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans.ttf",
+];
+
+const BOLD_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/inter/Inter-SemiBold.otf",
+    "/usr/share/fonts/inter/Inter-SemiBold.ttf",
+    "/usr/share/fonts/inter/Inter-Medium.otf",
+    "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
+    "/usr/share/fonts/noto/NotoSans-Bold.ttf",
+    "/usr/share/fonts/noto/NotoSans-Medium.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+];
+
+const DISPLAY_CANDIDATES: &[&str] = &[
+    "/usr/share/fonts/inter/InterDisplay-SemiBold.otf",
+    "/usr/share/fonts/inter/InterDisplay-Regular.otf",
+    "/usr/share/fonts/inter/Inter-SemiBold.otf",
+];
+
+fn load_single_face(face: Option<(PathBuf, u32)>) -> Option<Arc<Font>> {
+    let mut by_face = HashMap::new();
+    let mut raw_bytes = HashMap::new();
+    load_font_face(face, &mut by_face, &mut raw_bytes)
+}
+
 impl FontCache {
     pub fn new() -> Self {
-        let mut by_face: HashMap<(PathBuf, u32), Arc<Font>> = HashMap::new();
-        let mut raw_bytes: HashMap<PathBuf, Vec<u8>> = HashMap::new();
-
-        let regular_face = find_first_existing(&[
-            "/usr/share/fonts/inter/Inter-Regular.otf",
-            "/usr/share/fonts/inter/Inter-Regular.ttf",
-            "/usr/share/fonts/TTF/Inter-Regular.ttf",
-        ])
-        .map(|p| (p, 0))
-        .or_else(|| fc_match_family_contains("Inter:weight=regular", "inter"))
-        .or_else(|| {
-            find_first_existing(&[
-                "/usr/share/fonts/inter/InterVariable.ttf",
-                "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-                "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            ])
-            .map(|p| (p, 0))
-        })
-        .or_else(|| fc_match_font("sans-serif"));
-        let font = load_font_face(regular_face, &mut by_face, &mut raw_bytes);
-
-        let bold_face = find_first_existing(&[
-            "/usr/share/fonts/inter/Inter-SemiBold.otf",
-            "/usr/share/fonts/inter/Inter-SemiBold.ttf",
-            "/usr/share/fonts/inter/Inter-Medium.otf",
-        ])
-        .map(|p| (p, 0))
-        .or_else(|| fc_match_family_contains("Inter:weight=semibold", "inter"))
-        .or_else(|| {
-            find_first_existing(&[
-                "/usr/share/fonts/noto/NotoSans-SemiBold.ttf",
-                "/usr/share/fonts/noto/NotoSans-Bold.ttf",
-                "/usr/share/fonts/noto/NotoSans-Medium.ttf",
-                "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
-            ])
-            .map(|p| (p, 0))
-        })
-        .or_else(|| fc_match_font("sans-serif:weight=semibold"))
-        .or_else(|| fc_match_font("sans-serif:weight=bold"));
-        let bold_font = load_font_face(bold_face, &mut by_face, &mut raw_bytes)
-            .or_else(|| font.clone());
-
-        let display_face = find_first_existing(&[
-            "/usr/share/fonts/inter/InterDisplay-SemiBold.otf",
-            "/usr/share/fonts/inter/InterDisplay-Regular.otf",
-            "/usr/share/fonts/inter/Inter-SemiBold.otf",
-        ])
-        .map(|p| (p, 0))
-        .or_else(|| fc_match_family_contains("Inter Display:weight=semibold", "inter"));
-        let display_font = load_font_face(display_face, &mut by_face, &mut raw_bytes)
-            .or_else(|| bold_font.clone())
-            .or_else(|| font.clone());
+        let font = SHARED_REGULAR_FONT
+            .get_or_init(|| {
+                let face = find_first_existing(REGULAR_CANDIDATES)
+                    .map(|p| (p, 0))
+                    .or_else(|| fc_match_family_contains("Inter:weight=regular", "inter"))
+                    .or_else(|| fc_match_font("sans-serif"));
+                load_single_face(face)
+            })
+            .clone();
 
         Self {
             font,
-            display_font,
-            bold_font,
+            display_font: None,
+            display_loaded: false,
+            bold_font: None,
+            bold_loaded: false,
             mono_font: None,
             mono_loaded: false,
             glyphs: HashMap::new(),
@@ -175,7 +172,9 @@ impl FontCache {
         Some(Self {
             font: Some(Arc::new(parsed)),
             display_font: None,
+            display_loaded: true,
             bold_font: None,
+            bold_loaded: true,
             mono_font: None,
             mono_loaded: true,
             glyphs: HashMap::new(),
@@ -183,15 +182,47 @@ impl FontCache {
         })
     }
 
+    fn ensure_bold_loaded(&mut self) {
+        if !self.bold_loaded {
+            self.bold_loaded = true;
+            self.bold_font = SHARED_BOLD_FONT
+                .get_or_init(|| {
+                    let face = find_first_existing(BOLD_CANDIDATES)
+                        .map(|p| (p, 0))
+                        .or_else(|| fc_match_family_contains("Inter:weight=semibold", "inter"))
+                        .or_else(|| fc_match_font("sans-serif:weight=semibold"))
+                        .or_else(|| fc_match_font("sans-serif:weight=bold"));
+                    load_single_face(face)
+                })
+                .clone();
+        }
+    }
+
+    fn ensure_display_loaded(&mut self) {
+        if !self.display_loaded {
+            self.display_loaded = true;
+            self.display_font = SHARED_DISPLAY_FONT
+                .get_or_init(|| {
+                    let face = find_first_existing(DISPLAY_CANDIDATES)
+                        .map(|p| (p, 0))
+                        .or_else(|| fc_match_family_contains("Inter Display:weight=semibold", "inter"));
+                    load_single_face(face)
+                })
+                .clone();
+        }
+    }
+
     fn ensure_mono_loaded(&mut self) {
         if !self.mono_loaded {
             self.mono_loaded = true;
-            let mut by_face = HashMap::new();
-            let mut raw_bytes = HashMap::new();
-            let mono_face = find_first_existing(MONO_CANDIDATES)
-                .map(|p| (p, 0))
-                .or_else(|| fc_match_font("monospace"));
-            self.mono_font = load_font_face(mono_face, &mut by_face, &mut raw_bytes);
+            self.mono_font = SHARED_MONO_FONT
+                .get_or_init(|| {
+                    let face = find_first_existing(MONO_CANDIDATES)
+                        .map(|p| (p, 0))
+                        .or_else(|| fc_match_font("monospace"));
+                    load_single_face(face)
+                })
+                .clone();
         }
     }
 
@@ -200,8 +231,12 @@ impl FontCache {
             self.ensure_mono_loaded();
             return self.mono_font.as_deref().or(self.font.as_deref());
         }
+        if px_size >= 20.0 {
+            self.ensure_display_loaded();
+        }
         match weight_kind {
             1 => {
+                self.ensure_bold_loaded();
                 if px_size >= 20.0 {
                     self.display_font
                         .as_deref()
@@ -2667,7 +2702,9 @@ mod tests {
         let mut fonts = FontCache {
             font: None,
             display_font: None,
+            display_loaded: true,
             bold_font: None,
+            bold_loaded: true,
             mono_font: None,
             mono_loaded: true,
             glyphs: HashMap::new(),
@@ -2732,15 +2769,18 @@ mod tests {
     fn font_cache_loads_distinct_semibold_face_and_measures_text() {
         let mut fonts = FontCache::new();
         assert!(fonts.font.is_some(), "expected system sans font");
-        assert!(fonts.bold_font.is_some(), "expected bold/semibold system font");
+        assert!(!fonts.bold_loaded, "bold font must load lazily on first use");
+        assert!(!fonts.display_loaded, "display font must load lazily on first use");
+        assert!(!fonts.mono_loaded, "mono font must load lazily on first use");
+        let w_reg = fonts.measure_width("Wed Dec 2 11:51", 13.0);
+        let w_bold = fonts.measure_width_bold("Wed Dec 2 11:51", 13.0);
+        assert!(fonts.bold_loaded && fonts.bold_font.is_some(), "expected bold/semibold system font");
         if let (Some(reg), Some(bold)) = (&fonts.font, &fonts.bold_font) {
             assert!(
                 !Arc::ptr_eq(reg, bold),
                 "expected bold/semibold font to resolve to a distinct face from regular font"
             );
         }
-        let w_reg = fonts.measure_width("Wed Dec 2 11:51", 13.0);
-        let w_bold = fonts.measure_width_bold("Wed Dec 2 11:51", 13.0);
         assert!(w_reg > 40.0 && w_bold > 40.0);
     }
 

@@ -1737,3 +1737,46 @@ use super::workers::parse_nmcli_wifi_list;
         assert_eq!(analyze_wallpaper_top_strip(&bright_smooth, 32), (false, true));
         assert!(!analyze_wallpaper_dock_strip(&bright_smooth, 68, false, true, false));
     }
+
+    #[test]
+    fn will_update_backdrop_and_gpu_dock_overlay_helpers_behave_cleanly() {
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        // Without blur textures generated yet, will_update_backdrop stays true.
+        assert!(shell.will_update_backdrop());
+        shell.sync_backdrop_tracking_flags();
+
+        // Both full dock buffer and lightweight overlay buffer render with exact dimensions.
+        let mut px_full = Vec::new();
+        let mut px_ov = Vec::new();
+        let _full = crate::shell_ui::render_dock_buffer_into(
+            &shell.layout,
+            &theme,
+            &mut shell.fonts,
+            &shell.dock_slots,
+            0.0,
+            0.0,
+            Some(0),
+            None,
+            &[],
+            0.0,
+            true,
+            &mut px_full,
+        );
+        let _ov = crate::shell_ui::render_dock_overlay_buffer_into(
+            &shell.layout,
+            &theme,
+            &mut shell.fonts,
+            &shell.dock_slots,
+            0.0,
+            0.0,
+            Some(0),
+            None,
+            &[],
+            0.0,
+            true,
+            &mut px_ov,
+        );
+        assert_eq!(px_full.len(), px_ov.len());
+        assert!(!px_ov.is_empty());
+    }

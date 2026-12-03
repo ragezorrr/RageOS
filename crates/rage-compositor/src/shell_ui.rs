@@ -813,11 +813,29 @@ pub fn compute_dock_mag_layout(
     }
 }
 
-/// Rasterizes Dock squircle icons with smooth raised-cosine magnification, bounce lift,
-/// `4x4` running dots, divider, and bubble tooltip with bottom triangle arrow
-/// into caller-owned `pixels` scratch storage, avoiding per-frame allocations.
+/// Rasterizes a single Dock icon into transparent `raster_px x raster_px` BGRA (`Fourcc::Argb8888`) pixels for GPU caching.
+pub fn rasterize_dock_icon_rgba(slot: &DockSlot, raster_px: i32) -> (i32, Vec<u8>) {
+    let px = raster_px.max(8);
+    let mut pixels = vec![0u8; (px * px * 4) as usize];
+    let mut canvas = Canvas::new(px, px, &mut pixels);
+    let pf = px as f32;
+    if let Some(desk_icon) = slot.desktop_icon.as_deref() {
+        draw_desktop_app_icon_cached(
+            &mut canvas,
+            Rect::new(0.0, 0.0, pf, pf),
+            Some(desk_icon),
+            &slot.tooltip,
+            &slot.tooltip,
+            px,
+        );
+    } else {
+        draw_squircle_icon_cached(&mut canvas, Rect::new(0.0, 0.0, pf, pf), slot.icon, px);
+    }
+    (px, pixels)
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn render_dock_buffer_into(
+fn draw_dock_slots_pass(
     layout: &ShellLayout,
     theme: &RageTheme,
     fonts: &mut FontCache,
@@ -829,6 +847,7 @@ pub fn render_dock_buffer_into(
     bounce_lifts: &[f32],
     dock_hidden_offset: f32,
     dock_light_fg: bool,
+    draw_icons: bool,
     pixels: &mut Vec<u8>,
 ) -> MemoryRenderBuffer {
     let w = layout.dock.size.w.max(1) + DOCK_HORIZ_OVERHANG * 2;
@@ -852,7 +871,6 @@ pub fn render_dock_buffer_into(
     );
 
     let mut hovered_tooltip: Option<(f32, f32, &str)> = None;
-
     let mag_raster_px = ((theme.shell.dock_icon_size as f32 * 1.65) * (64.0 / 56.0)).round() as i32;
 
     for (idx, slot) in slots.iter().enumerate() {
@@ -876,7 +894,6 @@ pub fn render_dock_buffer_into(
             hovered_tooltip = Some((cx, iy, slot.tooltip.as_str()));
         }
 
-        // Compensate SVG 4px drop-shadow margin (56/64 visual plate) so squircles fill the icon slot like native assets
         let draw_sz = if slot.icon == IconKind::Trash {
             size
         } else {
@@ -885,27 +902,29 @@ pub fn render_dock_buffer_into(
         let ix = cx - draw_sz * 0.5;
         let press_shift = if pressed_idx == Some(idx) { 1.5 } else { 0.0 };
         let draw_iy = iy + press_shift - (draw_sz - size) * 0.5;
-        let raster_px = if mag_ramp > 0.001 {
-            mag_raster_px
-        } else {
-            draw_sz.round() as i32
-        };
-        if let Some(desk_icon) = slot.desktop_icon.as_deref() {
-            draw_desktop_app_icon_cached(
-                &mut canvas,
-                Rect::new(ix, draw_iy, draw_sz, draw_sz),
-                Some(desk_icon),
-                &slot.tooltip,
-                &slot.tooltip,
-                raster_px,
-            );
-        } else {
-            draw_squircle_icon_cached(
-                &mut canvas,
-                Rect::new(ix, draw_iy, draw_sz, draw_sz),
-                slot.icon,
-                raster_px,
-            );
+        if draw_icons {
+            let raster_px = if mag_ramp > 0.001 {
+                mag_raster_px
+            } else {
+                draw_sz.round() as i32
+            };
+            if let Some(desk_icon) = slot.desktop_icon.as_deref() {
+                draw_desktop_app_icon_cached(
+                    &mut canvas,
+                    Rect::new(ix, draw_iy, draw_sz, draw_sz),
+                    Some(desk_icon),
+                    &slot.tooltip,
+                    &slot.tooltip,
+                    raster_px,
+                );
+            } else {
+                draw_squircle_icon_cached(
+                    &mut canvas,
+                    Rect::new(ix, draw_iy, draw_sz, draw_sz),
+                    slot.icon,
+                    raster_px,
+                );
+            }
         }
         if pressed_idx == Some(idx) {
             canvas.fill_continuous_rect(
@@ -931,7 +950,6 @@ pub fn render_dock_buffer_into(
         }
     }
 
-    // Floating bubble tooltip with 12x6 pointer arrow above hovered dock icon
     if dock_hidden_offset < 4.0 {
         if let Some((cx, hovered_iy, label)) = hovered_tooltip {
             let tw = fonts.measure_width(label, 12.5);
@@ -978,6 +996,75 @@ pub fn render_dock_buffer_into(
     }
 
     MemoryRenderBuffer::from_slice(pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
+}
+
+/// Rasterizes Dock squircle icons with smooth raised-cosine magnification, bounce lift,
+/// `4x4` running dots, divider, and bubble tooltip with bottom triangle arrow
+/// into caller-owned `pixels` scratch storage.
+#[allow(clippy::too_many_arguments)]
+pub fn render_dock_buffer_into(
+    layout: &ShellLayout,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+    slots: &[DockSlot],
+    mag_ramp: f32,
+    mag_focus_x: f32,
+    hovered_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    bounce_lifts: &[f32],
+    dock_hidden_offset: f32,
+    dock_light_fg: bool,
+    pixels: &mut Vec<u8>,
+) -> MemoryRenderBuffer {
+    draw_dock_slots_pass(
+        layout,
+        theme,
+        fonts,
+        slots,
+        mag_ramp,
+        mag_focus_x,
+        hovered_idx,
+        pressed_idx,
+        bounce_lifts,
+        dock_hidden_offset,
+        dock_light_fg,
+        true,
+        pixels,
+    )
+}
+
+/// Rasterizes only the lightweight Dock overlay chrome (divider, running dots, pressed tint,
+/// and hover tooltip) so icons can be composited cleanly from GPU-cached textures.
+#[allow(clippy::too_many_arguments)]
+pub fn render_dock_overlay_buffer_into(
+    layout: &ShellLayout,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+    slots: &[DockSlot],
+    mag_ramp: f32,
+    mag_focus_x: f32,
+    hovered_idx: Option<usize>,
+    pressed_idx: Option<usize>,
+    bounce_lifts: &[f32],
+    dock_hidden_offset: f32,
+    dock_light_fg: bool,
+    pixels: &mut Vec<u8>,
+) -> MemoryRenderBuffer {
+    draw_dock_slots_pass(
+        layout,
+        theme,
+        fonts,
+        slots,
+        mag_ramp,
+        mag_focus_x,
+        hovered_idx,
+        pressed_idx,
+        bounce_lifts,
+        dock_hidden_offset,
+        dock_light_fg,
+        false,
+        pixels,
+    )
 }
 
 /// Interactive hitboxes inside Control Center (overlay-local coordinates).

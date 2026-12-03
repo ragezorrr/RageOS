@@ -385,6 +385,7 @@ impl SsdTitlebarCache {
         hovered_btn: Option<SsdButton>,
         theme: &RageTheme,
         fonts: &mut FontCache,
+        alpha: f32,
     ) -> Option<ShellRenderElement> {
         if client_geo.size.w <= 0 {
             return None;
@@ -429,7 +430,7 @@ impl SsdTitlebarCache {
             renderer,
             phys_loc,
             buffer,
-            None,
+            (alpha < 0.999).then_some(alpha.clamp(0.0, 1.0)),
             None,
             None,
             Kind::Unspecified,

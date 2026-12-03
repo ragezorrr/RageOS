@@ -155,6 +155,20 @@ impl CompositorHandler for RageState {
             window.on_commit();
             if direct_window.is_some() {
                 self.sync_shell_window_on_commit(&window);
+                let has_buffer = smithay::backend::renderer::utils::with_renderer_surface_state(
+                    surface,
+                    |rs| rs.buffer().is_some(),
+                )
+                .unwrap_or(false)
+                    || window.geometry().size.w > 0;
+                if has_buffer {
+                    let now = Instant::now();
+                    for anim in &mut self.window_open_anims {
+                        if anim.window == window && anim.started.is_none() {
+                            anim.started = Some(now);
+                        }
+                    }
+                }
             }
             if !panels_hidden {
                 if self
@@ -282,13 +296,12 @@ impl XdgShellHandler for RageState {
         let top_offset = self.theme.shell.topbar_height + 24 + (idx % 6) * 26;
         let left_offset = 48 + (idx % 6) * 28;
         let target: Point<i32, Logical> = (left_offset, top_offset).into();
-        self.space
-            .map_element(window.clone(), (target.x, target.y + 18), false);
+        self.space.map_element(window.clone(), target, false);
         if let Some(key) = window_key(&window) {
             self.window_workspaces.insert(key, self.active_workspace);
         }
         self.show_desktop_saved.clear();
-        self.window_open_anims.push((window.clone(), target, Instant::now()));
+        self.queue_window_open_anim(&window, target);
 
         if !self.session_locked {
             self.activate_window(&window, smithay::utils::SERIAL_COUNTER.next_serial());
@@ -320,7 +333,14 @@ impl XdgShellHandler for RageState {
         self.minimized_windows
             .retain(|w| !w.toplevel().is_some_and(|t| t == &surface));
         self.window_open_anims
-            .retain(|(w, _, _)| !w.toplevel().is_some_and(|t| t == &surface));
+            .retain(|a| !a.window.toplevel().is_some_and(|t| t == &surface));
+        self.minimize_anims
+            .retain(|a| !a.window.toplevel().is_some_and(|t| t == &surface));
+        self.geom_anims
+            .retain(|a| !a.window.toplevel().is_some_and(|t| t == &surface));
+        if let Some(snap_key) = found.as_ref().and_then(crate::shell::shadow_window_key) {
+            self.queue_window_close_by_shadow_key(snap_key);
+        }
         if self
             .fullscreen_window
             .as_ref()
@@ -518,7 +538,7 @@ impl XdgShellHandler for RageState {
             .cloned();
         let tb_h = found.as_ref().map_or(0, |w| self.ssd_titlebar_height(w));
         if let Some(window) = found {
-            self.window_open_anims.retain(|(w, _, _)| w != &window);
+            self.window_open_anims.retain(|a| a.window != window);
             let sid = surface.wl_surface().id().protocol_id();
             let cur_loc = self
                 .space
@@ -527,6 +547,11 @@ impl XdgShellHandler for RageState {
             let cur_sz = window.geometry().size;
             if cur_sz.w > 0 && cur_sz.h > 0 {
                 self.pre_maximize_geom.entry(sid).or_insert((cur_loc, cur_sz));
+                let from_geo = self
+                    .window_client_visual_geometry(&window)
+                    .unwrap_or_else(|| Rectangle::new(cur_loc, cur_sz));
+                let to_geo = Rectangle::new((0, top + tb_h).into(), (out_size.w, (max_h - tb_h).max(160)).into());
+                self.queue_window_geom_anim(&window, from_geo, to_geo);
             }
             self.space.map_element(window, (0, top + tb_h), false);
         }
@@ -548,6 +573,13 @@ impl XdgShellHandler for RageState {
                 .find(|w| w.toplevel().is_some_and(|t| t == &surface))
                 .cloned();
             if let Some(window) = found {
+                if let Some(from_geo) = self.window_client_visual_geometry(&window) {
+                    self.queue_window_geom_anim(
+                        &window,
+                        from_geo,
+                        Rectangle::new(loc, target_size),
+                    );
+                }
                 self.space.map_element(window, loc, false);
             }
         }
@@ -576,7 +608,7 @@ impl XdgShellHandler for RageState {
             .find(|w| w.toplevel().is_some_and(|t| t == &surface))
             .cloned();
         if let Some(window) = found {
-            self.window_open_anims.retain(|(w, _, _)| w != &window);
+            self.window_open_anims.retain(|a| a.window != window);
             let prev_loc = self.space.element_location(&window).unwrap_or((72, 56).into());
             let prev_sz = window.geometry().size;
             self.fullscreen_window = Some((window.clone(), prev_loc, prev_sz));
@@ -627,6 +659,7 @@ impl XdgShellHandler for RageState {
             {
                 self.fullscreen_window = None;
             }
+            let from_geo = self.window_client_visual_geometry(&window);
             if let Some(loc) = self.space.element_location(&window) {
                 self.pre_minimize_loc
                     .insert(surface.wl_surface().id().protocol_id(), loc);
@@ -634,7 +667,11 @@ impl XdgShellHandler for RageState {
             window.set_activated(false);
             surface.send_configure();
             self.space.unmap_elem(&window);
-            self.window_open_anims.retain(|(w, _, _)| w != &window);
+            self.window_open_anims.retain(|a| a.window != window);
+            self.geom_anims.retain(|a| a.window != window);
+            if let Some(fg) = from_geo {
+                self.queue_window_minimize_anim(&window, fg, false);
+            }
             self.minimized_windows.push(window);
             self.focus_top_window(smithay::utils::SERIAL_COUNTER.next_serial());
             self.sync_shell_windows();
@@ -1223,7 +1260,11 @@ impl RageState {
                 let _ = x11.set_suspended(false);
                 let _ = x11.set_mapped(true);
             }
-            self.space.map_element(w, restore_loc, false);
+            self.space.map_element(w.clone(), restore_loc, false);
+            let target_sz = w.geometry().size;
+            if target_sz.w > 0 && target_sz.h > 0 {
+                self.queue_window_minimize_anim(&w, Rectangle::new(restore_loc, target_sz), true);
+            }
         }
 
         let target = self
@@ -1968,27 +2009,162 @@ impl RageState {
         pointer.frame(self);
     }
 
-    /// Advances smooth ease-out glide animations for newly mapped windows.
+    /// Queues a delayed open transition that starts when the window commits its first buffer.
+    pub(crate) fn queue_window_open_anim(&mut self, window: &Window, target: Point<i32, Logical>) {
+        if self.greeter_mode {
+            return;
+        }
+        self.window_open_anims.retain(|a| &a.window != window);
+        let started = (window.geometry().size.w > 0
+            && window.wl_surface().is_some_and(|s| {
+                smithay::backend::renderer::utils::with_renderer_surface_state(s.as_ref(), |rs| {
+                    rs.buffer().is_some()
+                })
+                .unwrap_or(false)
+            }))
+        .then(Instant::now);
+        self.window_open_anims.push(crate::state::WindowOpenAnim {
+            window: window.clone(),
+            target,
+            started,
+            duration: std::time::Duration::from_millis(200),
+        });
+    }
+
+    /// Queues a fade-and-shrink close animation from the cached texture snapshot if available.
+    pub(crate) fn queue_window_close_by_shadow_key(&mut self, shadow_key: u64) {
+        if self.greeter_mode {
+            self.window_snapshots.remove(&shadow_key);
+            return;
+        }
+        if let Some(snapshot) = self.window_snapshots.remove(&shadow_key) {
+            self.closing_window_anims.push(crate::state::WindowCloseAnim {
+                snapshot,
+                started: Instant::now(),
+                duration: std::time::Duration::from_millis(150),
+            });
+        }
+    }
+
+    /// Queues a smooth Dock minimize or restore glide transition.
+    pub(crate) fn queue_window_minimize_anim(
+        &mut self,
+        window: &Window,
+        from_geo: Rectangle<i32, Logical>,
+        restoring: bool,
+    ) {
+        if self.greeter_mode || from_geo.size.w <= 0 || from_geo.size.h <= 0 {
+            return;
+        }
+        let (_, app_id) = window_title_and_app_id(window);
+        let dock_point = self.shell.dock_icon_center_for_app(app_id.as_deref());
+        self.minimize_anims.retain(|m| &m.window != window);
+        self.minimize_anims.push(crate::state::WindowMinimizeAnim {
+            window: window.clone(),
+            from_geo,
+            dock_point,
+            restoring,
+            started: Instant::now(),
+            duration: std::time::Duration::from_millis(200),
+        });
+    }
+
+    /// Queues a smooth geometry morph transition for maximize, unmaximize, and snap actions.
+    pub(crate) fn queue_window_geom_anim(
+        &mut self,
+        window: &Window,
+        from_geo: Rectangle<i32, Logical>,
+        to_geo: Rectangle<i32, Logical>,
+    ) {
+        if self.greeter_mode || from_geo == to_geo || from_geo.size.w <= 0 || to_geo.size.w <= 0 {
+            return;
+        }
+        self.geom_anims.retain(|g| &g.window != window);
+        self.geom_anims.push(crate::state::WindowGeomAnim {
+            window: window.clone(),
+            from_geo,
+            to_geo,
+            started: Instant::now(),
+            duration: std::time::Duration::from_millis(180),
+        });
+    }
+
+    /// Advances smooth GPU window/workspace animations and updates frosted backdrops selectively.
     pub fn tick_window_animations(&mut self) -> bool {
-        if self.window_open_anims.is_empty() {
+        let now = Instant::now();
+        let mut active_any = false;
+        let mut overlaps_frosted = false;
+
+        self.window_open_anims.retain(|a| {
+            if self.space.element_location(&a.window).is_none() {
+                return false;
+            }
+            let Some(started) = a.started else {
+                return true;
+            };
+            active_any = true;
+            if let Some(g) = self.space.element_geometry(&a.window) {
+                if self.shell.rect_overlaps_frosted_panels(g, false) {
+                    overlaps_frosted = true;
+                }
+            }
+            now.duration_since(started) < a.duration
+        });
+
+        if !self.closing_window_anims.is_empty() {
+            active_any = true;
+            self.closing_window_anims.retain(|ca| {
+                if self.shell.rect_overlaps_frosted_panels(ca.snapshot.visual_geo, false) {
+                    overlaps_frosted = true;
+                }
+                now.duration_since(ca.started) < ca.duration
+            });
+        }
+
+        if !self.minimize_anims.is_empty() {
+            active_any = true;
+            self.minimize_anims.retain(|ma| {
+                if ma.restoring && self.space.element_location(&ma.window).is_none() {
+                    return false;
+                }
+                if self.shell.rect_overlaps_frosted_panels(ma.from_geo, false) {
+                    overlaps_frosted = true;
+                }
+                now.duration_since(ma.started) < ma.duration
+            });
+        }
+
+        if !self.geom_anims.is_empty() {
+            active_any = true;
+            self.geom_anims.retain(|ga| {
+                if self.space.element_location(&ga.window).is_none() {
+                    return false;
+                }
+                if self.shell.rect_overlaps_frosted_panels(ga.from_geo, false)
+                    || self.shell.rect_overlaps_frosted_panels(ga.to_geo, false)
+                {
+                    overlaps_frosted = true;
+                }
+                now.duration_since(ga.started) < ga.duration
+            });
+        }
+
+        if let Some(slide) = &self.workspace_slide {
+            active_any = true;
+            overlaps_frosted = true;
+            if now.duration_since(slide.started) >= slide.duration {
+                self.workspace_slide = None;
+            }
+        }
+
+        if !active_any {
             return false;
         }
-        let now = Instant::now();
-        let mut still_running = Vec::new();
-        for (win, target, started) in self.window_open_anims.drain(..) {
-            if self.space.element_location(&win).is_none() {
-                continue;
-            }
-            let t = (now.duration_since(started).as_secs_f32() / 0.16).clamp(0.0, 1.0);
-            let ease = 1.0 - (1.0 - t).powi(3);
-            let dy = ((1.0 - ease) * 18.0).round() as i32;
-            self.space.map_element(win.clone(), (target.x, target.y + dy), false);
-            if t < 1.0 {
-                still_running.push((win, target, started));
-            }
+        if overlaps_frosted {
+            self.shell.mark_backdrop_dirty();
+        } else {
+            self.shell.mark_backdrop_stale();
         }
-        self.window_open_anims = still_running;
-        self.shell.mark_backdrop_dirty();
         true
     }
 
@@ -2014,7 +2190,8 @@ impl RageState {
 
     /// Snaps `window` to left half, right half, full work area, or centered restore.
     pub fn snap_window(&mut self, window: &Window, snap: WindowSnap) {
-        self.window_open_anims.retain(|(w, _, _)| w != window);
+        self.window_open_anims.retain(|a| &a.window != window);
+        let from_geo = self.window_client_visual_geometry(window);
         let work = self.work_area();
         let top = work.loc.y;
         let out_w = work.size.w;
@@ -2045,6 +2222,9 @@ impl RageState {
         };
 
         self.space.map_element(window.clone(), loc, false);
+        if let Some(fg) = from_geo {
+            self.queue_window_geom_anim(window, fg, Rectangle::new(loc.into(), size.into()));
+        }
         if let Some(tl) = window.toplevel().cloned() {
             tl.with_pending_state(|s| {
                 s.size = Some(size.into());
@@ -2379,6 +2559,10 @@ impl RageState {
                 let _ = x11.set_mapped(true);
             }
             self.space.map_element(w.clone(), restore_loc, false);
+            let target_sz = w.geometry().size;
+            if target_sz.w > 0 && target_sz.h > 0 {
+                self.queue_window_minimize_anim(&w, Rectangle::new(restore_loc, target_sz), true);
+            }
             self.activate_window(&w, serial);
             self.sync_shell_windows();
         }
@@ -2511,13 +2695,21 @@ impl RageState {
             self.space.unmap_elem(&w);
             parked.push((w, loc));
         }
-        self.workspace_hidden.insert(prev, parked);
+        self.workspace_hidden.insert(prev, parked.clone());
         self.active_workspace = target;
 
         if let Some(restored) = self.workspace_hidden.remove(&target) {
             for (w, loc) in restored {
                 self.space.map_element(w, loc, false);
             }
+        }
+        if !self.greeter_mode && prev != target {
+            self.workspace_slide = Some(crate::state::WorkspaceSlideAnim {
+                direction: if target > prev { 1 } else { -1 },
+                prev_windows: parked,
+                started: Instant::now(),
+                duration: std::time::Duration::from_millis(220),
+            });
         }
         self.focus_top_window(serial);
         self.sync_shell_windows();
@@ -3639,5 +3831,27 @@ mod tests {
             resolve_xdg_decoration_mode(Some(Mode::ServerSide), true),
             Mode::ClientSide
         );
+    }
+
+    #[test]
+    fn workspace_slide_and_delayed_open_anim_tick_cleanly() {
+        use smithay::reexports::wayland_server::Display;
+
+        let display: Display<RageState> = Display::new().unwrap();
+        let mut state = RageState::new(display.handle(), "rage-test-ws");
+        state.switch_workspace(2, smithay::utils::SERIAL_COUNTER.next_serial());
+        assert_eq!(state.active_workspace, 2);
+        let slide = state.workspace_slide.as_ref().expect("slide must be active");
+        assert_eq!(slide.direction, 1);
+
+        assert!(state.tick_window_animations());
+        assert!(state.shell.will_update_backdrop());
+
+        if let Some(s) = &mut state.workspace_slide {
+            s.started = Instant::now() - Duration::from_secs(1);
+        }
+        assert!(state.tick_window_animations());
+        assert!(state.workspace_slide.is_none());
+        assert!(!state.tick_window_animations());
     }
 }

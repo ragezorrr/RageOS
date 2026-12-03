@@ -13,6 +13,17 @@ use rage_theme::{
 };
 use rage_ui::{load_cached_icon, load_image_file, PremulImage};
 use smithay::{
+    backend::renderer::{
+        element::{
+            surface::WaylandSurfaceRenderElement,
+            texture::{TextureBuffer, TextureRenderElement},
+            utils::RescaleRenderElement,
+            AsRenderElements, Kind,
+        },
+        gles::{GlesRenderer, GlesTexture},
+        utils::{with_renderer_surface_state, CommitCounter},
+        Renderer,
+    },
     desktop::{PopupManager, Space, Window},
     input::{pointer::CursorImageStatus, Seat, SeatState},
     reexports::wayland_server::{
@@ -20,7 +31,7 @@ use smithay::{
         protocol::wl_surface::WlSurface,
         DisplayHandle, Resource,
     },
-    utils::{Clock, Logical, Monotonic, Point},
+    utils::{Clock, Logical, Monotonic, Point, Rectangle, Scale},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         cursor_shape::CursorShapeManagerState,
@@ -42,6 +53,7 @@ use smithay::{
             xdg::{decoration::XdgDecorationState, ShellClient, XdgShellState},
         },
         shm::ShmState,
+        seat::WaylandFocus,
         viewporter::ViewporterState,
         xdg_activation::XdgActivationState,
     },
@@ -69,6 +81,69 @@ type WorkspaceHiddenMap = HashMap<usize, Vec<(Window, Point<i32, Logical>)>>;
 type MaximizedGeom = (Point<i32, Logical>, smithay::utils::Size<i32, Logical>);
 type MaximizedGeomMap = HashMap<u32, MaximizedGeom>;
 type FullscreenWindowState = (Window, Point<i32, Logical>, smithay::utils::Size<i32, Logical>);
+
+/// Pending or active open transition triggered when a new window commits its first buffer.
+#[derive(Clone)]
+pub struct WindowOpenAnim {
+    pub window: Window,
+    pub target: Point<i32, Logical>,
+    pub started: Option<Instant>,
+    pub duration: Duration,
+}
+
+/// Zero-copy GPU texture snapshot of a mapped window's latest committed frame.
+#[derive(Clone)]
+pub struct CachedWindowSnapshot {
+    pub tex_buf: TextureBuffer<GlesTexture>,
+    pub visual_geo: Rectangle<i32, Logical>,
+    pub commit: CommitCounter,
+}
+
+/// Fade-and-shrink animation playing after a window unmaps or closes.
+#[derive(Clone)]
+pub struct WindowCloseAnim {
+    pub snapshot: CachedWindowSnapshot,
+    pub started: Instant,
+    pub duration: Duration,
+}
+
+/// Smooth glide transition between a window's frame geometry and its Dock slot icon.
+#[derive(Clone)]
+pub struct WindowMinimizeAnim {
+    pub window: Window,
+    pub from_geo: Rectangle<i32, Logical>,
+    pub dock_point: Point<i32, Logical>,
+    pub restoring: bool,
+    pub started: Instant,
+    pub duration: Duration,
+}
+
+/// Smooth geometry morph animation for maximize, unmaximize, and snap transitions.
+#[derive(Clone)]
+pub struct WindowGeomAnim {
+    pub window: Window,
+    pub from_geo: Rectangle<i32, Logical>,
+    pub to_geo: Rectangle<i32, Logical>,
+    pub started: Instant,
+    pub duration: Duration,
+}
+
+/// Horizontal GPU slide transition across virtual workspaces.
+#[derive(Clone)]
+pub struct WorkspaceSlideAnim {
+    pub direction: i32,
+    pub prev_windows: Vec<(Window, Point<i32, Logical>)>,
+    pub started: Instant,
+    pub duration: Duration,
+}
+
+smithay::render_elements! {
+    pub WindowSceneElement<=GlesRenderer>;
+    Window=WaylandSurfaceRenderElement<GlesRenderer>,
+    ScaledWindow=RescaleRenderElement<WaylandSurfaceRenderElement<GlesRenderer>>,
+    Shell=crate::shell::ShellRenderElement,
+    ScaledShell=RescaleRenderElement<crate::shell::ShellRenderElement>,
+}
 type DbusMenuLayoutPayload = (
     u32,
     (
@@ -127,7 +202,12 @@ pub struct RageState {
     last_shell_activation_at: Option<Instant>,
     pub wake: WakeSignal,
     pub keyboard_layout_idx: usize,
-    pub window_open_anims: Vec<(Window, Point<i32, Logical>, Instant)>,
+    pub window_open_anims: Vec<WindowOpenAnim>,
+    pub window_snapshots: HashMap<u64, CachedWindowSnapshot>,
+    pub closing_window_anims: Vec<WindowCloseAnim>,
+    pub minimize_anims: Vec<WindowMinimizeAnim>,
+    pub geom_anims: Vec<WindowGeomAnim>,
+    pub workspace_slide: Option<WorkspaceSlideAnim>,
     pub active_workspace: usize,
     pub window_workspaces: HashMap<u32, usize>,
     pub workspace_hidden: WorkspaceHiddenMap,
@@ -336,6 +416,11 @@ impl RageState {
             wake,
             keyboard_layout_idx: 0,
             window_open_anims: Vec::new(),
+            window_snapshots: HashMap::new(),
+            closing_window_anims: Vec::new(),
+            minimize_anims: Vec::new(),
+            geom_anims: Vec::new(),
+            workspace_slide: None,
             active_workspace: 0,
             window_workspaces: HashMap::new(),
             workspace_hidden: HashMap::new(),
@@ -854,108 +939,411 @@ impl RageState {
                 self.space.map_element(window.clone(), (loc.x, min_y), false);
             }
         }
-        for (w, target, _) in &mut self.window_open_anims {
-            if w == window && target.y < min_y {
-                target.y = min_y;
+        for anim in &mut self.window_open_anims {
+            if &anim.window == window && anim.target.y < min_y {
+                anim.target.y = min_y;
             }
         }
     }
 
-    /// Builds z-ordered render elements (client surface, SSD titlebar, shadow) from top-most to bottom-most.
-    pub fn build_window_scene_elements<E>(
+    fn record_window_snapshot(
         &mut self,
-        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+        renderer: &GlesRenderer,
+        win: &Window,
+        wkey: u64,
+        visual_geo: Rectangle<i32, Logical>,
+    ) {
+        let Some(wl_surf) = win.wl_surface() else {
+            return;
+        };
+        let ctx_id = renderer.context_id();
+        let captured = with_renderer_surface_state(wl_surf.as_ref(), |states| {
+            let commit = states.current_commit();
+            if self
+                .window_snapshots
+                .get(&wkey)
+                .is_some_and(|s| s.commit == commit && s.visual_geo == visual_geo)
+            {
+                return None;
+            }
+            let tex = states.texture::<GlesTexture>(ctx_id)?.clone();
+            let buf_scale = states.buffer_scale();
+            let buf_transform = states.buffer_transform();
+            Some(CachedWindowSnapshot {
+                tex_buf: TextureBuffer::from_texture(renderer, tex, buf_scale, buf_transform, None),
+                visual_geo,
+                commit,
+            })
+        })
+        .flatten();
+        if let Some(snap) = captured {
+            self.window_snapshots.insert(wkey, snap);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_window_render_pass(
+        &mut self,
+        renderer: &mut GlesRenderer,
+        win: &Window,
+        win_loc: Point<i32, Logical>,
+        out_origin: Point<i32, Logical>,
+        out_scale: f64,
+        hide_shell: bool,
+        is_topmost: bool,
+        is_focused: bool,
+        dx: i32,
+        dy: i32,
+        scale_xy: Option<(Point<i32, Logical>, f64, f64)>,
+        alpha: f32,
+        hovered_btn: Option<crate::ssd::SsdButton>,
+        active_keys: &mut Vec<u64>,
+        out: &mut Vec<WindowSceneElement>,
+        record_snapshot: bool,
+    ) -> bool {
+        let rel_render_loc = win_loc + Point::from((dx, dy)) - win.geometry().loc - out_origin;
+        let win_elems = AsRenderElements::<GlesRenderer>::render_elements::<
+            WaylandSurfaceRenderElement<GlesRenderer>,
+        >(
+            win,
+            renderer,
+            rel_render_loc.to_physical_precise_round(out_scale),
+            Scale::from(out_scale),
+            alpha,
+        );
+        if win_elems.is_empty() {
+            return false;
+        }
+        let scale_phys = scale_xy.map(|(origin_rel, sx, sy)| {
+            (origin_rel.to_physical_precise_round(out_scale), Scale::from((sx, sy)))
+        });
+        for we in win_elems {
+            if let Some((origin_phys, sc)) = scale_phys {
+                out.push(WindowSceneElement::ScaledWindow(
+                    RescaleRenderElement::from_element(we, origin_phys, sc),
+                ));
+            } else {
+                out.push(WindowSceneElement::Window(we));
+            }
+        }
+
+        let Some(wkey) = crate::shell::shadow_window_key(win) else {
+            return true;
+        };
+        active_keys.push(wkey);
+        let Some(base_geo) = self.window_client_visual_geometry(win) else {
+            return true;
+        };
+        if record_snapshot && scale_xy.is_none() && alpha >= 0.99 {
+            self.record_window_snapshot(renderer, win, wkey, base_geo);
+        }
+        if hide_shell {
+            return true;
+        }
+
+        let shifted_geo = Rectangle::new(base_geo.loc + Point::from((dx, dy)), base_geo.size);
+        let has_ssd = self.window_has_ssd(win);
+        if has_ssd {
+            let (title, _) = crate::handlers::window_title_and_app_id(win);
+            let maximized = self.window_is_maximized(win);
+            if let Some(tb_elem) = self.ssd_cache.render_titlebar_element(
+                renderer,
+                wkey,
+                shifted_geo,
+                out_origin,
+                out_scale,
+                title.as_deref().unwrap_or("RageOS"),
+                is_focused,
+                maximized,
+                hovered_btn,
+                &self.theme,
+                &mut self.ssd_fonts,
+                alpha,
+            ) {
+                if let Some((origin_phys, sc)) = scale_phys {
+                    out.push(WindowSceneElement::ScaledShell(
+                        RescaleRenderElement::from_element(tb_elem, origin_phys, sc),
+                    ));
+                } else {
+                    out.push(WindowSceneElement::Shell(tb_elem));
+                }
+            }
+        }
+        let frame_geo = crate::ssd::ssd_frame_rect(shifted_geo, has_ssd);
+        let rel_frame = Rectangle::new(frame_geo.loc - out_origin, frame_geo.size);
+        if let Some(sh) = self.shell.window_shadow_element_for(
+            wkey,
+            rel_frame,
+            is_topmost,
+            &self.theme,
+            alpha,
+        ) {
+            let sh_elem = crate::shell::ShellRenderElement::Glass(sh);
+            if let Some((origin_phys, sc)) = scale_phys {
+                out.push(WindowSceneElement::ScaledShell(
+                    RescaleRenderElement::from_element(sh_elem, origin_phys, sc),
+                ));
+            } else {
+                out.push(WindowSceneElement::Shell(sh_elem));
+            }
+        }
+        true
+    }
+
+    /// Builds z-ordered render elements (client surface, SSD titlebar, shadow) from top-most to bottom-most,
+    /// applying GPU-accelerated open, close, minimize, geometry morph, and workspace slide transitions.
+    pub fn build_window_scene_elements(
+        &mut self,
+        renderer: &mut GlesRenderer,
         output: &smithay::output::Output,
         out_scale: f64,
         hide_shell: bool,
-        wrap_win: impl Fn(
-            smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-                smithay::backend::renderer::gles::GlesRenderer,
-            >,
-        ) -> E,
-        wrap_shell: impl Fn(crate::shell::ShellRenderElement) -> E,
-    ) -> Vec<E> {
-        use smithay::backend::renderer::element::{
-            surface::WaylandSurfaceRenderElement, AsRenderElements,
-        };
-        use smithay::utils::{Rectangle, Scale};
-
+    ) -> Vec<WindowSceneElement> {
+        let now = Instant::now();
         let out_geo = self.space.output_geometry(output).unwrap_or_default();
         let windows: Vec<Window> = self.space.elements().rev().cloned().collect();
         let focused_key = self
             .focused_window()
             .and_then(|w| crate::shell::shadow_window_key(&w));
-        let mut active_keys = Vec::with_capacity(windows.len());
-        let mut out = Vec::with_capacity(windows.len() * 4);
+        let mut active_keys = Vec::with_capacity(windows.len() + self.minimize_anims.len());
+        let mut out = Vec::with_capacity(windows.len() * 4 + 8);
 
+        let slide_info = self.workspace_slide.as_ref().map(|s| {
+            let t = (now.duration_since(s.started).as_secs_f32()
+                / s.duration.as_secs_f32().max(0.001))
+            .clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let w = out_geo.size.w.max(320) as f32;
+            let in_dx = ((s.direction as f32 * w) * (1.0 - ease)).round() as i32;
+            let out_dx = (-(s.direction as f32 * w) * ease).round() as i32;
+            let out_alpha = 1.0 - 0.15 * ease;
+            (in_dx, out_dx, out_alpha, s.prev_windows.clone())
+        });
+        let slide_in_dx = slide_info.as_ref().map_or(0, |(dx, _, _, _)| *dx);
+
+        // 1. Render fade-and-shrink snapshots of recently closed windows on top of underlying windows.
+        for ca in &self.closing_window_anims {
+            let t = (now.duration_since(ca.started).as_secs_f32()
+                / ca.duration.as_secs_f32().max(0.001))
+            .clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let alpha = (1.0 - ease).clamp(0.0, 1.0);
+            let scale = 1.0 - 0.06 * ease as f64;
+            let vg = ca.snapshot.visual_geo;
+            let rel_loc = vg.loc - out_geo.loc;
+            let center_rel = Point::from((rel_loc.x + vg.size.w / 2, rel_loc.y + vg.size.h / 2));
+            let tex_el = crate::shell::ShellRenderElement::Tex(
+                TextureRenderElement::from_texture_buffer(
+                    rel_loc.to_f64().to_physical(out_scale),
+                    &ca.snapshot.tex_buf,
+                    Some(alpha),
+                    None,
+                    Some(vg.size),
+                    Kind::Unspecified,
+                ),
+            );
+            out.push(WindowSceneElement::ScaledShell(
+                RescaleRenderElement::from_element(
+                    tex_el,
+                    center_rel.to_physical_precise_round(out_scale),
+                    Scale::from(scale),
+                ),
+            ));
+        }
+
+        // 2. Render actively minimizing windows gliding into their Dock icon.
+        let min_out: Vec<WindowMinimizeAnim> = self
+            .minimize_anims
+            .iter()
+            .filter(|m| !m.restoring)
+            .cloned()
+            .collect();
+        for ma in min_out {
+            let t = (now.duration_since(ma.started).as_secs_f32()
+                / ma.duration.as_secs_f32().max(0.001))
+            .clamp(0.0, 1.0);
+            let ease = 1.0 - (1.0 - t).powi(3);
+            let scale = (1.0 - 0.75 * ease) as f64;
+            let alpha = (1.0 - ease).clamp(0.0, 1.0);
+            let fg = ma.from_geo;
+            let from_c = Point::from((fg.loc.x + fg.size.w / 2, fg.loc.y + fg.size.h / 2));
+            let cur_cx = from_c.x as f32 + (ma.dock_point.x - from_c.x) as f32 * ease;
+            let cur_cy = from_c.y as f32 + (ma.dock_point.y - from_c.y) as f32 * ease;
+            let cur_center = Point::from((cur_cx.round() as i32, cur_cy.round() as i32));
+            let delta = cur_center - from_c;
+            let center_rel = cur_center - out_geo.loc;
+            let _ = self.push_window_render_pass(
+                renderer,
+                &ma.window,
+                fg.loc,
+                out_geo.loc,
+                out_scale,
+                hide_shell,
+                false,
+                false,
+                delta.x,
+                delta.y,
+                Some((center_rel, scale, scale)),
+                alpha,
+                None,
+                &mut active_keys,
+                &mut out,
+                false,
+            );
+        }
+
+        // 3. Render mapped windows (open scale+fade, unminimize glide, geometry morph, workspace slide).
         for (idx, win) in windows.iter().enumerate() {
             let Some(win_loc) = self.space.element_location(win) else {
                 continue;
             };
-            let rel_render_loc = win_loc - win.geometry().loc - out_geo.loc;
-            let win_elems = AsRenderElements::<smithay::backend::renderer::gles::GlesRenderer>::render_elements::<
-                WaylandSurfaceRenderElement<smithay::backend::renderer::gles::GlesRenderer>,
-            >(
-                win,
-                renderer,
-                rel_render_loc.to_physical_precise_round(out_scale),
-                Scale::from(out_scale),
-                1.0,
-            );
-            if win_elems.is_empty() {
-                continue;
-            }
-            for we in win_elems {
-                out.push(wrap_win(we));
+            let wkey = crate::shell::shadow_window_key(win);
+            let is_focused = wkey.is_some_and(|wk| focused_key.map_or(idx == 0, |fk| fk == wk));
+            let hovered_btn = wkey.and_then(|wk| {
+                self.ssd_hovered.and_then(|h| {
+                    (h.window_key == wk).then_some(h.part).and_then(|p| match p {
+                        crate::ssd::SsdPart::Button(b) => Some(b),
+                        _ => None,
+                    })
+                })
+            });
+
+            let mut dx = slide_in_dx;
+            let mut dy = 0_i32;
+            let mut alpha = 1.0_f32;
+            let mut scale_xy: Option<(Point<i32, Logical>, f64, f64)> = None;
+
+            if let Some(ma) = self
+                .minimize_anims
+                .iter()
+                .find(|m| m.restoring && &m.window == win)
+                .cloned()
+            {
+                let t = (now.duration_since(ma.started).as_secs_f32()
+                    / ma.duration.as_secs_f32().max(0.001))
+                .clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(3);
+                let sc = (0.25 + 0.75 * ease) as f64;
+                alpha = ease.clamp(0.0, 1.0);
+                let cur_geo = self
+                    .window_client_visual_geometry(win)
+                    .unwrap_or_else(|| Rectangle::new(win_loc, win.geometry().size));
+                let target_c = Point::from((
+                    cur_geo.loc.x + cur_geo.size.w / 2,
+                    cur_geo.loc.y + cur_geo.size.h / 2,
+                ));
+                let cur_cx = ma.dock_point.x as f32 + (target_c.x - ma.dock_point.x) as f32 * ease;
+                let cur_cy = ma.dock_point.y as f32 + (target_c.y - ma.dock_point.y) as f32 * ease;
+                let cur_center = Point::from((cur_cx.round() as i32, cur_cy.round() as i32));
+                let delta = cur_center - target_c;
+                dx += delta.x;
+                dy += delta.y;
+                let origin_rel = cur_center + Point::from((slide_in_dx, 0)) - out_geo.loc;
+                scale_xy = Some((origin_rel, sc, sc));
+            } else if let Some(ga) = self.geom_anims.iter().find(|g| &g.window == win).cloned() {
+                let t = (now.duration_since(ga.started).as_secs_f32()
+                    / ga.duration.as_secs_f32().max(0.001))
+                .clamp(0.0, 1.0);
+                let ease = 1.0 - (1.0 - t).powi(4);
+                let ix = (ga.from_geo.loc.x as f32 + (ga.to_geo.loc.x - ga.from_geo.loc.x) as f32 * ease).round() as i32;
+                let iy = (ga.from_geo.loc.y as f32 + (ga.to_geo.loc.y - ga.from_geo.loc.y) as f32 * ease).round() as i32;
+                let iw = (ga.from_geo.size.w as f32 + (ga.to_geo.size.w - ga.from_geo.size.w) as f32 * ease).round().max(1.0) as f64;
+                let ih = (ga.from_geo.size.h as f32 + (ga.to_geo.size.h - ga.from_geo.size.h) as f32 * ease).round().max(1.0) as f64;
+                let cur_geo = self
+                    .window_client_visual_geometry(win)
+                    .unwrap_or_else(|| Rectangle::new(win_loc, win.geometry().size));
+                let delta_x = ix - cur_geo.loc.x;
+                let delta_y = iy - cur_geo.loc.y;
+                dx += delta_x;
+                dy += delta_y;
+                let sx = iw / cur_geo.size.w.max(1) as f64;
+                let sy = ih / cur_geo.size.h.max(1) as f64;
+                let origin_rel = Point::from((ix + slide_in_dx, iy)) - out_geo.loc;
+                scale_xy = Some((origin_rel, sx, sy));
+            } else if let Some(oa_idx) = self.window_open_anims.iter().position(|a| &a.window == win) {
+                let started = self.window_open_anims[oa_idx].started;
+                let duration = self.window_open_anims[oa_idx].duration;
+                let start_tp = match started {
+                    Some(s) => s,
+                    None => {
+                        let has_content = win.geometry().size.w > 0
+                            && win.geometry().size.h > 0
+                            && win.wl_surface().is_some_and(|s| {
+                                with_renderer_surface_state(s.as_ref(), |rs| rs.buffer().is_some())
+                                    .unwrap_or(false)
+                            });
+                        if !has_content {
+                            continue;
+                        }
+                        self.window_open_anims[oa_idx].started = Some(now);
+                        now
+                    }
+                };
+                let elapsed = now.duration_since(start_tp).as_secs_f32();
+                let t = (elapsed / duration.as_secs_f32().max(0.001)).clamp(0.0, 1.0);
+                let p = 1.0 - (1.0 - t).powi(5);
+                alpha = (elapsed / 0.14).clamp(0.0, 1.0);
+                let sc = (0.94 + 0.06 * p) as f64;
+                dy += ((1.0 - p) * 14.0).round() as i32;
+                let base_geo = self
+                    .window_client_visual_geometry(win)
+                    .unwrap_or_else(|| Rectangle::new(win_loc, win.geometry().size));
+                let center_rel = Point::from((
+                    base_geo.loc.x + dx + base_geo.size.w / 2,
+                    base_geo.loc.y + dy + base_geo.size.h / 2,
+                )) - out_geo.loc;
+                scale_xy = Some((center_rel, sc, sc));
             }
 
-            let Some(wkey) = crate::shell::shadow_window_key(win) else {
-                continue;
-            };
-            active_keys.push(wkey);
-            if hide_shell {
-                continue;
-            }
-            if let Some(win_geo) = self.window_client_visual_geometry(win) {
-                let has_ssd = self.window_has_ssd(win);
-                if has_ssd {
-                    let (title, _) = crate::handlers::window_title_and_app_id(win);
-                    let active = focused_key.map_or(idx == 0, |fk| fk == wkey);
-                    let maximized = self.window_is_maximized(win);
-                    let hovered_btn = self.ssd_hovered.and_then(|h| {
-                        (h.window_key == wkey).then_some(h.part).and_then(|p| match p {
-                            crate::ssd::SsdPart::Button(b) => Some(b),
-                            _ => None,
-                        })
-                    });
-                    if let Some(tb_elem) = self.ssd_cache.render_titlebar_element(
-                        renderer,
-                        wkey,
-                        win_geo,
-                        out_geo.loc,
-                        out_scale,
-                        title.as_deref().unwrap_or("RageOS"),
-                        active,
-                        maximized,
-                        hovered_btn,
-                        &self.theme,
-                        &mut self.ssd_fonts,
-                    ) {
-                        out.push(wrap_shell(tb_elem));
-                    }
-                }
-                let frame_geo = crate::ssd::ssd_frame_rect(win_geo, has_ssd);
-                let rel_frame = Rectangle::new(frame_geo.loc - out_geo.loc, frame_geo.size);
-                if let Some(sh) =
-                    self.shell
-                        .window_shadow_element_for(wkey, rel_frame, idx == 0, &self.theme)
-                {
-                    out.push(wrap_shell(crate::shell::ShellRenderElement::Glass(sh)));
-                }
+            self.push_window_render_pass(
+                renderer,
+                win,
+                win_loc,
+                out_geo.loc,
+                out_scale,
+                hide_shell,
+                idx == 0,
+                is_focused,
+                dx,
+                dy,
+                scale_xy,
+                alpha,
+                hovered_btn,
+                &mut active_keys,
+                &mut out,
+                true,
+            );
+        }
+
+        // 4. Render previous workspace windows sliding offscreen during workspace transition.
+        if let Some((_, out_dx, out_alpha, prev_wins)) = slide_info {
+            for (pw, pw_loc) in &prev_wins {
+                let _ = self.push_window_render_pass(
+                    renderer,
+                    pw,
+                    *pw_loc,
+                    out_geo.loc,
+                    out_scale,
+                    hide_shell,
+                    false,
+                    false,
+                    out_dx,
+                    0,
+                    None,
+                    out_alpha,
+                    None,
+                    &mut active_keys,
+                    &mut out,
+                    false,
+                );
             }
         }
+
         self.ssd_cache.retain_keys(&active_keys);
         self.shell.retain_window_shadows(&active_keys);
+        self.window_snapshots.retain(|k, _| {
+            active_keys.contains(k)
+        });
         out
     }
 
@@ -965,7 +1353,7 @@ impl RageState {
             return;
         };
         let sz = self.shell.output_size;
-        self.window_open_anims.retain(|(w, _, _)| w != &win);
+        self.window_open_anims.retain(|a| a.window != win);
         self.space.map_element(win.clone(), (0, 0), false);
         if let Some(tl) = win.toplevel() {
             tl.with_pending_state(|state| {
@@ -2244,6 +2632,7 @@ smithay::render_elements! {
     Win=smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
         smithay::backend::renderer::gles::GlesRenderer,
     >,
+    Scene=crate::state::WindowSceneElement,
 }
 
 /// Renders an offscreen framebuffer from `elems` and writes a cropped (or full) PNG to `path`.
@@ -2404,6 +2793,7 @@ impl RageState {
                 None,
                 &self.theme,
                 &mut self.ssd_fonts,
+                1.0,
             ) {
                 elems.push(ScreenshotElements::Shell(tb));
             }
@@ -2453,8 +2843,6 @@ impl RageState {
             output,
             out_scale,
             hide_shell,
-            ScreenshotElements::Win,
-            ScreenshotElements::Shell,
         );
         let mut elems: Vec<ScreenshotElements> =
             Vec::with_capacity(shell_elems.len() + win_scene.len() + 3);
@@ -2479,7 +2867,7 @@ impl RageState {
             }
         }
         elems.extend(shell_elems.into_iter().map(ScreenshotElements::Shell));
-        elems.extend(win_scene);
+        elems.extend(win_scene.into_iter().map(ScreenshotElements::Scene));
         if let Some(wp) = self.shell.wallpaper_element(renderer) {
             elems.push(ScreenshotElements::Shell(wp));
         }

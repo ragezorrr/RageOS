@@ -34,6 +34,7 @@ render_elements! {
     DesktopElements<=GlesRenderer>;
     Shell=ShellRenderElement,
     Window=WaylandSurfaceRenderElement<GlesRenderer>,
+    Scene=crate::state::WindowSceneElement,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -305,13 +306,19 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let out_scale = output.current_scale().fractional_scale();
             let hide_shell = state.has_fullscreen_window();
             if !hide_shell {
-                let renderer = backend.renderer();
-                if let Ok(preview_win_elems) =
-                    space_render_elements(renderer, [&state.space], &output, 1.0_f32)
-                {
-                    state
-                        .shell
-                        .prepare_backdrop(renderer, out_phys, out_scale, &preview_win_elems);
+                if state.shell.will_update_backdrop() {
+                    let renderer = backend.renderer();
+                    if let Ok(preview_win_elems) =
+                        space_render_elements(renderer, [&state.space], &output, 1.0_f32)
+                    {
+                        state
+                            .shell
+                            .prepare_backdrop(renderer, out_phys, out_scale, &preview_win_elems);
+                    } else {
+                        state.shell.sync_backdrop_tracking_flags();
+                    }
+                } else {
+                    state.shell.sync_backdrop_tracking_flags();
                 }
             }
 
@@ -341,8 +348,6 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     &output,
                     out_scale,
                     hide_shell,
-                    DesktopElements::Window,
-                    DesktopElements::Shell,
                 );
 
                 let mut elements: Vec<DesktopElements> =
@@ -361,7 +366,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     elements.push(DesktopElements::Shell(cur));
                 }
                 elements.extend(shell_elems.into_iter().map(DesktopElements::Shell));
-                elements.extend(win_scene);
+                elements.extend(win_scene.into_iter().map(DesktopElements::Scene));
                 if let Some(wp) = state.shell.wallpaper_element(renderer) {
                     elements.push(DesktopElements::Shell(wp));
                 }

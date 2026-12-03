@@ -265,27 +265,30 @@ pub fn spawn_app_command(exec: &str, wayland_socket: &str) {
     spawn_app_with_args(cmd, &args, wayland_socket);
 }
 
-/// Spawns a desktop application passing explicit argument vector (preserving spaces in file paths).
+/// Spawns a desktop application asynchronously off the compositor main thread (passing explicit arguments).
 pub fn spawn_app_with_args(cmd: &str, args: &[String], wayland_socket: &str) {
-    let result = rage_sys::scheduler::spawn_scoped_or_direct(
-        rage_sys::scheduler::CgroupSlice::App,
-        cmd,
-        args,
-        |command| {
-            command.env("WAYLAND_DISPLAY", wayland_socket);
-            rage_sys::scheduler::configure_child_normal_priority(command);
-        },
-    );
-    match result {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
+    let cmd = cmd.to_string();
+    let args: Vec<String> = args.to_vec();
+    let wayland_socket = wayland_socket.to_string();
+    std::thread::spawn(move || {
+        let result = rage_sys::scheduler::spawn_scoped_or_direct(
+            rage_sys::scheduler::CgroupSlice::App,
+            &cmd,
+            &args,
+            |command| {
+                command.env("WAYLAND_DISPLAY", &wayland_socket);
+                rage_sys::scheduler::configure_child_normal_priority(command);
+            },
+        );
+        match result {
+            Ok(mut child) => {
                 let _ = child.wait();
-            });
+            }
+            Err(err) => {
+                tracing::warn!(%cmd, ?args, ?err, "Failed to launch application from shell");
+            }
         }
-        Err(err) => {
-            tracing::warn!(%cmd, ?args, ?err, "Failed to launch application from shell");
-        }
-    }
+    });
 }
 
 

@@ -247,6 +247,10 @@ impl XwmHandler for RageState {
             let cur_sz = window.geometry().size;
             if cur_sz.w > 0 && cur_sz.h > 0 {
                 self.pre_maximize_geom.entry(sid).or_insert((cur_loc, cur_sz));
+                let from_geo = self
+                    .window_client_visual_geometry(&win)
+                    .unwrap_or_else(|| Rectangle::new(cur_loc, cur_sz));
+                self.queue_window_geom_anim(&win, from_geo, max_rect);
             }
             self.space.map_element(win, max_rect.loc, true);
         }
@@ -261,6 +265,9 @@ impl XwmHandler for RageState {
             .map(|(loc, sz)| Rectangle::new(loc, sz))
             .unwrap_or_else(|| Rectangle::new((72, self.theme.shell.topbar_height + 24).into(), (760, 500).into()));
         if let Some(win) = self.find_x11_window(&window) {
+            if let Some(from_geo) = self.window_client_visual_geometry(&win) {
+                self.queue_window_geom_anim(&win, from_geo, rect);
+            }
             self.space.map_element(win, rect.loc, false);
         }
         let _ = window.set_maximized(false);
@@ -296,6 +303,9 @@ impl XwmHandler for RageState {
             .map(|(loc, sz)| Rectangle::new(loc, sz))
             .unwrap_or_else(|| Rectangle::new((72, self.theme.shell.topbar_height + 24).into(), (820, 560).into()));
         if let Some(win) = self.find_x11_window(&window) {
+            if let Some(from_geo) = self.window_client_visual_geometry(&win) {
+                self.queue_window_geom_anim(&win, from_geo, rect);
+            }
             self.space.map_element(win, rect.loc, false);
         }
         let _ = window.set_fullscreen(false);
@@ -328,6 +338,10 @@ impl XwmHandler for RageState {
                     }
                 });
             self.space.map_element(win.clone(), restore_loc, false);
+            let target_sz = win.geometry().size;
+            if target_sz.w > 0 && target_sz.h > 0 {
+                self.queue_window_minimize_anim(&win, Rectangle::new(restore_loc, target_sz), true);
+            }
             self.activate_window(&win, SERIAL_COUNTER.next_serial());
             self.sync_shell_windows();
         }
@@ -451,8 +465,11 @@ impl RageState {
             (loc.x, loc.y.max(self.theme.shell.topbar_height)).into()
         };
         self.space.map_element(window.clone(), map_loc, false);
-        if !x11.is_override_redirect() && !self.session_locked {
-            self.activate_window(&window, SERIAL_COUNTER.next_serial());
+        if !x11.is_override_redirect() {
+            self.queue_window_open_anim(&window, map_loc);
+            if !self.session_locked {
+                self.activate_window(&window, SERIAL_COUNTER.next_serial());
+            }
         }
         self.sync_shell_windows();
     }
@@ -474,12 +491,25 @@ impl RageState {
             self.fullscreen_window = None;
         }
         if let Some(win) = found {
+            self.window_open_anims.retain(|a| a.window != win);
+            self.geom_anims.retain(|a| a.window != win);
             if add_to_minimized && !destroyed && !x11.is_override_redirect() {
+                let from_geo = self.window_client_visual_geometry(&win);
                 if let Some(loc) = self.space.element_location(&win) {
                     self.pre_minimize_loc.insert(x11.window_id(), loc);
                 }
                 if !self.minimized_windows.contains(&win) {
                     self.minimized_windows.push(win.clone());
+                }
+                if let Some(fg) = from_geo {
+                    self.queue_window_minimize_anim(&win, fg, false);
+                }
+            } else if destroyed {
+                self.minimize_anims.retain(|m| m.window != win);
+                if !x11.is_override_redirect() {
+                    if let Some(skey) = crate::shell::shadow_window_key(&win) {
+                        self.queue_window_close_by_shadow_key(skey);
+                    }
                 }
             }
             self.space.unmap_elem(&win);
