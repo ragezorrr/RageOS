@@ -1422,7 +1422,6 @@ impl ShellState {
                 let bucket = (t.elapsed_ms / 50.0).floor() as u32;
                 if bucket != t.last_timer_bucket {
                     t.last_timer_bucket = bucket;
-                    toasts_changed = true;
                 }
                 if t.elapsed_ms >= t.expire_ms as f32 {
                     t.exiting = true;
@@ -2012,7 +2011,7 @@ impl ShellState {
 
     fn toast_rect_xy(out_w: i32, anim_x: f32, anim_y: f32, card_h: f32) -> Rect {
         let base_x = (out_w as f32 - (TOAST_WIDTH + 14.0)).max(12.0);
-        Rect::new(base_x + anim_x, anim_y, TOAST_WIDTH, card_h.max(72.0))
+        Rect::new(base_x + anim_x, anim_y, TOAST_WIDTH, card_h.max(62.0))
     }
 
     fn toast_rect_of(&self, t: &ActiveToast) -> Rect {
@@ -2399,7 +2398,11 @@ impl ShellState {
             default_ms
         };
         let thumbnail = (!rec.image_path.trim().is_empty())
-            .then(|| load_image_file(Path::new(&rec.image_path), 96, 96, false).map(Arc::new))
+            .then(|| {
+                load_image_file(Path::new(&rec.image_path), 96, 96, false)
+                    .filter(|img| img.data.as_chunks::<4>().0.iter().any(|px| px[3] >= 8))
+                    .map(Arc::new)
+            })
             .flatten();
 
         let nc_card_w = (self.layout.notification_center.size.w as f32 - 28.0).max(180.0);
@@ -6375,15 +6378,13 @@ impl ShellState {
             for t in &self.toasts {
                 let r = self.toast_rect_of(t);
                 let alpha = Self::toast_alpha_of(t);
-                let timer_fraction = (t.expire_ms > 0)
-                    .then(|| (1.0 - t.elapsed_ms / t.expire_ms as f32).clamp(0.0, 1.0));
                 let reg = ToastHitRegions::compute(
                     r,
                     t.body_lines.len(),
                     t.actions.len(),
                     t.progress.is_some(),
                     t.thumbnail.is_some(),
-                    timer_fraction.is_some(),
+                    false,
                 );
                 let hov_act = (!t.exiting)
                     .then(|| {
@@ -6410,7 +6411,7 @@ impl ShellState {
                     t.hovered,
                     hov_act,
                     hov_cls,
-                    timer_fraction,
+                    None,
                     alpha,
                     theme,
                     &mut self.fonts,

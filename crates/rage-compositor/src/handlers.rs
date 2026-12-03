@@ -851,18 +851,65 @@ impl PrimarySelectionHandler for RageState {
     }
 }
 
+const XDG_ACTIVATION_TOKEN_TTL: Duration = Duration::from_secs(10);
+
+fn allow_xdg_activation_token(
+    session_locked: bool,
+    shell_grace: bool,
+    has_serial: bool,
+    requester_matches_focused: bool,
+) -> bool {
+    if session_locked {
+        return false;
+    }
+    if shell_grace {
+        return true;
+    }
+    has_serial && requester_matches_focused
+}
+
+fn allow_xdg_activation_request(session_locked: bool, token_age: Duration) -> bool {
+    !session_locked && token_age <= XDG_ACTIVATION_TOKEN_TTL
+}
+
 impl XdgActivationHandler for RageState {
     fn activation_state(&mut self) -> &mut XdgActivationState {
         &mut self.xdg_activation_state
     }
 
+    fn token_created(&mut self, _token: XdgActivationToken, data: XdgActivationTokenData) -> bool {
+        self.xdg_activation_state
+            .retain_tokens(|_, d| d.timestamp.elapsed() <= XDG_ACTIVATION_TOKEN_TTL);
+        let focused_client_id = self
+            .seat
+            .get_keyboard()
+            .and_then(|k| k.current_focus())
+            .and_then(|s| s.client())
+            .map(|c| c.id());
+        let requester_client_id = data
+            .surface
+            .as_ref()
+            .and_then(|s| s.client())
+            .map(|c| c.id())
+            .or(data.client_id);
+        let requester_matches_focused =
+            focused_client_id.is_some() && requester_client_id == focused_client_id;
+        allow_xdg_activation_token(
+            self.session_locked,
+            self.shell_activation_grace_active(),
+            data.serial.is_some(),
+            requester_matches_focused,
+        )
+    }
+
     fn request_activation(
         &mut self,
-        _token: XdgActivationToken,
-        _token_data: XdgActivationTokenData,
+        token: XdgActivationToken,
+        token_data: XdgActivationTokenData,
         surface: WlSurface,
     ) {
-        if self.session_locked {
+        self.xdg_activation_state.remove_token(&token);
+        if !allow_xdg_activation_request(self.session_locked, token_data.timestamp.elapsed()) {
             return;
         }
         let target = self
@@ -870,9 +917,17 @@ impl XdgActivationHandler for RageState {
             .elements()
             .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &surface))
             .cloned();
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         if let Some(window) = target {
-            self.activate_window(&window, smithay::utils::SERIAL_COUNTER.next_serial());
+            self.activate_window(&window, serial);
             self.sync_shell_windows();
+        } else if let Some(min_key) = self
+            .minimized_windows
+            .iter()
+            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &surface))
+            .and_then(window_key)
+        {
+            self.focus_window_by_key(min_key, serial);
         }
     }
 }
@@ -1264,9 +1319,11 @@ impl RageState {
             self.should_exit = true;
         }
         if let Some(tray_action) = click.tray_click {
+            self.note_shell_activation_intent();
             self.trigger_tray_click(tray_action);
         }
         if let Some((bus_name, menu_path, item_id)) = click.tray_menu_event {
+            self.note_shell_activation_intent();
             self.trigger_tray_menu_event(bus_name, menu_path, item_id);
         }
         if let Some(key) = click.focus_window_key {
@@ -3057,5 +3114,26 @@ mod tests {
             clamped_bottom <= dock_y - 4,
             "unconstrained popup bottom {clamped_bottom} still dropped under dock at {dock_y}"
         );
+    }
+
+    #[test]
+    fn xdg_activation_blocks_background_unsolicited_focus_stealing() {
+        // Background app calling QApplication::alert() (no serial, unfocused) is rejected.
+        assert!(!allow_xdg_activation_token(false, false, false, false));
+        // Background app replaying an old serial while another window is focused is rejected.
+        assert!(!allow_xdg_activation_token(false, false, true, false));
+        // Focused app without an input serial (programmatic self-alert) is rejected.
+        assert!(!allow_xdg_activation_token(false, false, false, true));
+        // Focused app launching or raising with a valid input serial is allowed.
+        assert!(allow_xdg_activation_token(false, false, true, true));
+        // Shell tray click / notification action grace allows external activation when unlocked,
+        // but never while session is locked.
+        assert!(allow_xdg_activation_token(false, true, false, false));
+        assert!(!allow_xdg_activation_token(true, true, true, true));
+
+        // Activation requests enforce lock state and token TTL.
+        assert!(allow_xdg_activation_request(false, Duration::from_secs(2)));
+        assert!(!allow_xdg_activation_request(false, Duration::from_secs(11)));
+        assert!(!allow_xdg_activation_request(true, Duration::from_secs(1)));
     }
 }

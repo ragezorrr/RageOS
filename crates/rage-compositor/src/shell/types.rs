@@ -735,9 +735,9 @@ impl ShellLayout {
                     sum_h += 8.0;
                 }
                 sum_h += match ent {
-                    NcDisplayEntry::Single(idx) => history[*idx].card_h.max(72.0),
+                    NcDisplayEntry::Single(idx) => history[*idx].card_h.max(62.0),
                     NcDisplayEntry::CollapsedStack { indices, .. } => {
-                        history[indices[0]].card_h.max(72.0) + 10.0
+                        history[indices[0]].card_h.max(62.0) + 10.0
                     }
                     NcDisplayEntry::GroupHeader { .. } => 26.0,
                 };

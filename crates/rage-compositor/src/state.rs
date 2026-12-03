@@ -120,6 +120,7 @@ pub struct RageState {
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub idle_inhibitors: Vec<WlSurface>,
     pub last_input_at: Instant,
+    last_shell_activation_at: Option<Instant>,
     pub wake: WakeSignal,
     pub keyboard_layout_idx: usize,
     pub window_open_anims: Vec<(Window, Point<i32, Logical>, Instant)>,
@@ -307,6 +308,7 @@ impl RageState {
             idle_inhibit_manager_state,
             idle_inhibitors: Vec::new(),
             last_input_at: Instant::now(),
+            last_shell_activation_at: None,
             wake,
             keyboard_layout_idx: 0,
             window_open_anims: Vec::new(),
@@ -466,7 +468,11 @@ impl RageState {
                 }
             }
         }
-        for cmd in self.shell.take_notif_actions() {
+        let notif_cmds = self.shell.take_notif_actions();
+        for cmd in notif_cmds {
+            if matches!(cmd, crate::shell::NotifShellCommand::InvokeAction { .. }) {
+                self.note_shell_activation_intent();
+            }
             let _ = self.notif_cmd_tx.send(cmd);
         }
         while let Ok(items) = self.tray_rx.try_recv() {
@@ -1056,6 +1062,17 @@ impl RageState {
 
     pub fn note_user_activity(&mut self) {
         self.last_input_at = Instant::now();
+    }
+
+    /// Records a user-initiated shell action (tray or notification interaction) that may
+    /// legitimately trigger an external `xdg_activation_v1` request shortly afterwards.
+    pub fn note_shell_activation_intent(&mut self) {
+        self.last_shell_activation_at = Some(Instant::now());
+    }
+
+    pub fn shell_activation_grace_active(&self) -> bool {
+        self.last_shell_activation_at
+            .is_some_and(|t| t.elapsed() <= Duration::from_secs(2))
     }
 
     fn check_idle_autolock(&mut self) {

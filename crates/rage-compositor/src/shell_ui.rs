@@ -1496,17 +1496,17 @@ pub fn compute_notification_body_and_height(
     has_progress: bool,
     has_thumb: bool,
     max_body_lines: usize,
-    has_timer_bar: bool,
+    _has_timer_bar: bool,
 ) -> (Vec<String>, f32) {
     let body_x_off = 60.0;
-    let right_pad = if has_thumb { 68.0 } else { 14.0 };
+    let right_pad = if has_thumb { 64.0 } else { 14.0 };
     let body_w = (card_w - body_x_off - right_pad).max(60.0);
     let body_lines = wrap_notification_body(fonts, body, body_w, 12.0, max_body_lines);
     let line_count = body_lines.len().max(1);
-    // Tier 1 (header y=20) + Tier 2 (summary y=37.5) + Tier 3 (body start y=44 -> line_h 15.5)
-    let mut h = 44.0 + line_count as f32 * 15.5 + 12.0;
+    // Compact 2-tier card: row 1 bold title (y=23) + row 2 wrapped body (y=40.5 -> line_h 15.5)
+    let mut h = 30.0 + line_count as f32 * 15.5 + 12.0;
     if has_thumb {
-        h = h.max(82.0);
+        h = h.max(74.0);
     }
     if has_progress {
         h += 16.0;
@@ -1514,10 +1514,7 @@ pub fn compute_notification_body_and_height(
     if action_count > 0 {
         h += 34.0;
     }
-    if has_timer_bar {
-        h += 4.0;
-    }
-    (body_lines, h.clamp(72.0, 156.0).round())
+    (body_lines, h.clamp(62.0, 148.0).round())
 }
 
 /// Interactive hitboxes inside a notification card (toast or Notification Center item).
@@ -1537,17 +1534,16 @@ impl ToastHitRegions {
         action_count: usize,
         has_progress: bool,
         has_thumb: bool,
-        has_timer_bar: bool,
+        _has_timer_bar: bool,
     ) -> Self {
-        let close_btn = Rect::new(rect.x + rect.w - 26.0, rect.y + 10.0, 18.0, 18.0);
-        let thumb_rect = has_thumb.then(|| Rect::new(rect.x + rect.w - 58.0, rect.y + 26.0, 46.0, 46.0));
-        let lines_bottom = rect.y + 44.0 + body_line_count.max(1) as f32 * 15.5;
-        let timer_pad = if has_timer_bar { 4.0 } else { 0.0 };
+        let close_btn = Rect::new(rect.x + rect.w - 26.0, rect.y + 8.0, 18.0, 18.0);
+        let thumb_rect = has_thumb.then(|| Rect::new(rect.x + rect.w - 54.0, rect.y + 24.0, 42.0, 42.0));
+        let lines_bottom = rect.y + 30.0 + body_line_count.max(1) as f32 * 15.5;
 
         let count = action_count.min(3);
         let mut action_btns = Vec::with_capacity(count);
         if count > 0 {
-            let btn_y = rect.y + rect.h - 10.0 - timer_pad - 26.0;
+            let btn_y = rect.y + rect.h - 10.0 - 26.0;
             let gap = 6.0;
             let total_w = (rect.w - 24.0).max(60.0);
             let btn_w = ((total_w - gap * (count.saturating_sub(1) as f32)) / count as f32).max(40.0);
@@ -1562,7 +1558,7 @@ impl ToastHitRegions {
             let py = if let Some(first_btn) = action_btns.first() {
                 (first_btn.y - 12.0).max(lines_bottom + 4.0)
             } else {
-                (rect.y + rect.h - 16.0 - timer_pad).max(lines_bottom + 4.0)
+                (rect.y + rect.h - 16.0).max(lines_bottom + 4.0)
             };
             Rect::new(rect.x + 12.0, py, (rect.w - 60.0).max(60.0), 6.0)
         });
@@ -1718,8 +1714,8 @@ impl NotificationCenterRegions {
                 content_h += 8.0;
             }
             content_h += match ent {
-                NcDisplayEntry::Single(idx) => history[*idx].card_h.max(72.0),
-                NcDisplayEntry::CollapsedStack { indices, .. } => history[indices[0]].card_h.max(72.0) + 10.0,
+                NcDisplayEntry::Single(idx) => history[*idx].card_h.max(62.0),
+                NcDisplayEntry::CollapsedStack { indices, .. } => history[indices[0]].card_h.max(62.0) + 10.0,
                 NcDisplayEntry::GroupHeader { .. } => 26.0,
             };
         }
@@ -1736,7 +1732,7 @@ impl NotificationCenterRegions {
             }
             match ent {
                 NcDisplayEntry::Single(hist_idx) => {
-                    let ch = history[hist_idx].card_h.max(72.0);
+                    let ch = history[hist_idx].card_h.max(62.0);
                     let card = Rect::new(12.0, cy, card_w, ch);
                     let item = &history[hist_idx];
                     let toast_reg = ToastHitRegions::compute(
@@ -1756,9 +1752,9 @@ impl NotificationCenterRegions {
                     cy += ch;
                 }
                 NcDisplayEntry::CollapsedStack { app_key, indices, .. } => {
-                    let ch = history[indices[0]].card_h.max(72.0);
+                    let ch = history[indices[0]].card_h.max(62.0);
                     let card = Rect::new(12.0, cy, card_w, ch);
-                    let close_btn = Rect::new(card.x + card.w - 26.0, card.y + 10.0, 18.0, 18.0);
+                    let close_btn = Rect::new(card.x + card.w - 26.0, card.y + 8.0, 18.0, 18.0);
                     entries.push(NcRegionEntry::CollapsedStack {
                         app_key,
                         indices,
@@ -3406,31 +3402,24 @@ fn draw_launcher_app_cell(
     canvas.draw_text(fonts, &label, tx + (cell_w - lw) * 0.5, iy + icon_sz + 18.0, 12.5, white);
 }
 
-/// Shared renderer for toast banners and Notification Center cards including close & action pills.
-#[allow(clippy::too_many_arguments)]
+/// Resolves the compact 2-tier notification title and body without repeating the app name.
 fn resolve_notification_card_text<'a>(
     app_name: &'a str,
     summary: &'a str,
     body_lines: &'a [String],
-) -> (bool, &'a str, Option<&'a str>, &'a [String]) {
-    let clean_app = app_name.trim();
+) -> (&'a str, &'a [String]) {
     let clean_sum = summary.trim();
-    let app_lbl_src = if clean_app.is_empty() {
-        "Notification"
+    if !clean_sum.is_empty() {
+        (clean_sum, body_lines)
+    } else if let Some((first, rest)) = body_lines.split_first() {
+        (first.as_str(), rest)
     } else {
-        clean_app
-    };
-    let sum_duplicates_app = clean_sum.is_empty()
-        || (!clean_app.is_empty() && clean_sum.to_lowercase() == clean_app.to_lowercase());
-    if !sum_duplicates_app {
-        (true, app_lbl_src, Some(clean_sum), body_lines)
-    } else if body_lines.is_empty() {
-        (false, app_lbl_src, Some(app_lbl_src), &[])
-    } else {
-        (true, app_lbl_src, None, body_lines)
+        let clean_app = app_name.trim();
+        (if clean_app.is_empty() { "Notification" } else { clean_app }, &[])
     }
 }
 
+/// Shared renderer for toast banners and Notification Center cards including close & action pills.
 #[allow(clippy::too_many_arguments)]
 fn draw_toast_card_contents(
     canvas: &mut Canvas,
@@ -3444,7 +3433,7 @@ fn draw_toast_card_contents(
     summary: &str,
     body_lines: &[String],
     actions: &[(String, String)],
-    urgency: u8,
+    _urgency: u8,
     progress: Option<u8>,
     thumbnail: Option<&PremulImage>,
     card_hovered: bool,
@@ -3452,8 +3441,8 @@ fn draw_toast_card_contents(
     hovered_close: bool,
     time_label: Option<&str>,
     stack_badge: Option<&str>,
-    is_toast: bool,
-    timer_fraction: Option<f32>,
+    _is_toast: bool,
+    _timer_fraction: Option<f32>,
 ) {
     let palette = theme.palette();
     let is_dark = matches!(theme.mode, ThemeMode::Dark);
@@ -3472,25 +3461,8 @@ fn draw_toast_card_contents(
     } else {
         Color::from_rgb_hex(0x5E636E)
     };
-    let is_critical = urgency >= 2;
-    let crit_col = if is_dark {
-        Color::from_rgb_hex(0xFF453A)
-    } else {
-        Color::from_rgb_hex(0xFF3B30)
-    };
 
-    if is_critical {
-        canvas.fill_rounded_rect(
-            card.x + 3.0,
-            card.y + 10.0,
-            3.0,
-            (card.h - 20.0).max(16.0),
-            1.5,
-            crit_col,
-        );
-    }
-
-    let icon_r = Rect::new(card.x + 12.0, card.y + 14.0, 38.0, 38.0);
+    let icon_r = Rect::new(card.x + 12.0, card.y + 12.0, 38.0, 38.0);
     let icon_hint = (!app_icon.trim().is_empty()).then_some(app_icon);
     let app_id_hint = if desktop_entry.is_empty() {
         app_name
@@ -3499,7 +3471,7 @@ fn draw_toast_card_contents(
     };
     draw_desktop_app_icon(canvas, icon_r, icon_hint, app_id_hint, app_name);
 
-    let show_close = !is_toast || card_hovered || hovered_close;
+    let show_close = !_is_toast || card_hovered || hovered_close;
     let close_cx = reg.close_btn.x + reg.close_btn.w * 0.5;
     let close_cy = reg.close_btn.y + reg.close_btn.h * 0.5;
     if show_close {
@@ -3519,7 +3491,7 @@ fn draw_toast_card_contents(
         draw_glyph_icon(canvas, close_cx, close_cy, 9.0, IconKind::Close, title_ink);
     }
 
-    // Tier 1: Micro header row (app name + CRITICAL pill + right-aligned timestamp)
+    // Right-aligned top metadata: timestamp + optional collapsed stack pill + hover close button
     let ts_str = time_label.unwrap_or("");
     let ts_w = if ts_str.is_empty() {
         0.0
@@ -3536,51 +3508,23 @@ fn draw_toast_card_contents(
             fonts,
             ts_str,
             header_right - ts_w,
-            card.y + 19.5,
+            card.y + 21.5,
             10.5,
             micro_ink,
         );
     }
 
-    let (show_app_header, app_lbl_src, explicit_title, effective_body) =
-        resolve_notification_card_text(app_name, summary, body_lines);
-
-    let crit_w = if is_critical { 54.0 } else { 0.0 };
+    let (title_txt, effective_body) = resolve_notification_card_text(app_name, summary, body_lines);
     let stack_str = stack_badge.unwrap_or("");
     let stack_w = if stack_str.is_empty() {
         0.0
     } else {
         fonts.measure_width_bold(stack_str, 9.0) + 12.0
     };
-    let app_w = if show_app_header {
-        let app_max = ((header_right
-            - ts_w
-            - if ts_w > 0.0 { 8.0 } else { 0.0 }
-            - if stack_w > 0.0 { stack_w + 6.0 } else { 0.0 })
-            - (card.x + 60.0)
-            - if is_critical { crit_w + 6.0 } else { 0.0 })
-        .max(36.0);
-        let app_elided = fonts.elide_text(app_lbl_src, app_max, 10.5, true);
-        let w = fonts.measure_width_bold(&app_elided, 10.5);
-        canvas.draw_text_bold(fonts, &app_elided, card.x + 60.0, card.y + 19.5, 10.5, micro_ink);
-        w
-    } else {
-        0.0
-    };
-
-    if is_critical {
-        let bx = card.x + 60.0 + if show_app_header { app_w + 6.0 } else { 0.0 };
-        let by = card.y + 9.5;
-        canvas.fill_rounded_rect(bx, by, 52.0, 14.0, 7.0, crit_col.with_alpha(0.18));
-        canvas.stroke_rounded_rect(bx, by, 52.0, 14.0, 7.0, 0.75, crit_col.with_alpha(0.55));
-        let lbl = "CRITICAL";
-        let cw = fonts.measure_width_bold(lbl, 8.5);
-        canvas.draw_text_bold(fonts, lbl, bx + (52.0 - cw) * 0.5, by + 10.0, 8.5, crit_col);
-    }
 
     if !stack_str.is_empty() {
         let sb_x = header_right - ts_w - if ts_w > 0.0 { 6.0 } else { 0.0 } - stack_w;
-        let sb_y = card.y + 9.5;
+        let sb_y = card.y + 11.5;
         canvas.fill_rounded_rect(sb_x, sb_y, stack_w, 14.0, 7.0, palette.accent.with_alpha(0.18));
         let sw = fonts.measure_width_bold(stack_str, 9.0);
         canvas.draw_text_bold(fonts, stack_str, sb_x + (stack_w - sw) * 0.5, sb_y + 10.5, 9.0, palette.accent);
@@ -3600,36 +3544,31 @@ fn draw_toast_card_contents(
         );
     }
 
-    // Tier 2 & Tier 3: Bold summary + wrapped body, promoting body cleanly if summary repeats app_name.
+    // Compact 2-tier text: bold title + wrapped body lines
+    let header_meta_left = header_right
+        - ts_w
+        - if ts_w > 0.0 { 8.0 } else { 0.0 }
+        - if stack_w > 0.0 { stack_w + 6.0 } else { 0.0 };
+    let title_max = (header_meta_left - (card.x + 60.0)).max(50.0);
+    let sum_elided = fonts.elide_text(title_txt, title_max, 13.0, true);
+    canvas.draw_text_bold(fonts, &sum_elided, card.x + 60.0, card.y + 23.0, 13.0, title_ink);
+
     let text_right = if let Some(tr) = reg.thumb_rect {
         tr.x - 10.0
     } else {
         card.x + card.w - 14.0
     };
-    let text_max = (text_right - (card.x + 60.0)).max(50.0);
-    if let Some(title) = explicit_title {
-        let sum_elided = fonts.elide_text(title, text_max, 13.0, true);
-        canvas.draw_text_bold(fonts, &sum_elided, card.x + 60.0, card.y + 37.0, 13.0, title_ink);
-        for (li, line) in effective_body.iter().enumerate() {
-            canvas.draw_text(
-                fonts,
-                line,
-                card.x + 60.0,
-                card.y + 54.0 + li as f32 * 15.5,
-                12.0,
-                body_ink,
-            );
-        }
-    } else {
-        for (li, line) in effective_body.iter().enumerate() {
-            let y = card.y + 38.0 + li as f32 * 15.5;
-            if li == 0 {
-                let elided = fonts.elide_text(line, text_max, 12.5, true);
-                canvas.draw_text_bold(fonts, &elided, card.x + 60.0, y, 12.5, title_ink);
-            } else {
-                canvas.draw_text(fonts, line, card.x + 60.0, y, 12.0, body_ink);
-            }
-        }
+    let body_max = (text_right - (card.x + 60.0)).max(50.0);
+    for (li, line) in effective_body.iter().enumerate() {
+        let elided = fonts.elide_text(line, body_max, 12.0, false);
+        canvas.draw_text(
+            fonts,
+            &elided,
+            card.x + 60.0,
+            card.y + 40.5 + li as f32 * 15.5,
+            12.0,
+            body_ink,
+        );
     }
 
     // Optional Progress Bar
@@ -3656,23 +3595,63 @@ fn draw_toast_card_contents(
         );
     }
 
-    // Full-width Bottom Action Strip (1-3 evenly distributed glass pills)
+    // Full-width Bottom Action Strip (1-3 translucent micro-glass pills)
     for (ai, (ab, (_, lbl))) in reg.action_btns.iter().zip(actions.iter()).enumerate() {
         let hov = hovered_action == Some(ai);
         let primary = ai == 0;
-        let bg = if primary {
-            if hov {
-                palette.accent.with_alpha(0.92)
-            } else {
-                palette.accent
-            }
-        } else if is_dark {
-            Color::from_rgba8(255, 255, 255, if hov { 56 } else { 32 })
+        let bg = if is_dark {
+            Color::from_rgba8(
+                255,
+                255,
+                255,
+                if hov {
+                    58
+                } else if primary {
+                    40
+                } else {
+                    26
+                },
+            )
         } else {
-            Color::from_rgba8(255, 255, 255, if hov { 222 } else { 170 })
+            Color::from_rgba8(
+                255,
+                255,
+                255,
+                if hov {
+                    228
+                } else if primary {
+                    188
+                } else {
+                    148
+                },
+            )
         };
         let ar = ab.h * 0.5;
         canvas.fill_rounded_rect(ab.x, ab.y, ab.w, ab.h, ar, bg);
+        if !is_dark {
+            canvas.stroke_rounded_rect(
+                ab.x,
+                ab.y,
+                ab.w,
+                ab.h,
+                ar,
+                0.75,
+                Color::from_rgba8(0, 0, 0, 18),
+            );
+        }
+        let rim_alpha = if is_dark {
+            if hov {
+                0.40
+            } else if primary {
+                0.28
+            } else {
+                0.20
+            }
+        } else if hov {
+            0.90
+        } else {
+            0.78
+        };
         canvas.stroke_rounded_rect(
             ab.x + 0.5,
             ab.y + 0.5,
@@ -3680,13 +3659,8 @@ fn draw_toast_card_contents(
             ab.h - 1.0,
             ar - 0.5,
             0.75,
-            Color::from_rgb_hex(0xFFFFFF).with_alpha(if primary || is_dark { 0.30 } else { 0.68 }),
+            Color::from_rgb_hex(0xFFFFFF).with_alpha(rim_alpha),
         );
-        let text_col = if primary {
-            Color::from_rgb_hex(0xFFFFFF)
-        } else {
-            title_ink
-        };
         let elided = fonts.elide_text(lbl, (ab.w - 12.0).max(16.0), 11.5, primary);
         let lw = if primary {
             fonts.measure_width_bold(&elided, 11.5)
@@ -3700,7 +3674,7 @@ fn draw_toast_card_contents(
                 ab.x + (ab.w - lw) * 0.5,
                 ab.y + 17.0,
                 11.5,
-                text_col,
+                title_ink,
             );
         } else {
             canvas.draw_text(
@@ -3709,25 +3683,8 @@ fn draw_toast_card_contents(
                 ab.x + (ab.w - lw) * 0.5,
                 ab.y + 17.0,
                 11.5,
-                text_col,
+                title_ink,
             );
-        }
-    }
-
-    // Hairline timer bar along bottom edge for expiring toasts
-    if is_toast {
-        if let Some(frac) = timer_fraction {
-            let f = frac.clamp(0.0, 1.0);
-            if f > 0.01 {
-                let track_w = (card.w - 28.0).max(20.0);
-                let bw = (track_w * f).max(4.0);
-                let col = if card_hovered {
-                    palette.accent.with_alpha(0.32)
-                } else {
-                    palette.accent.with_alpha(0.72)
-                };
-                canvas.fill_rounded_rect(card.x + 14.0, card.y + card.h - 4.0, bw, 2.0, 1.0, col);
-            }
         }
     }
 }
@@ -3756,7 +3713,7 @@ pub fn render_notification_toast(
     fonts: &mut FontCache,
 ) -> MemoryRenderBuffer {
     let w = card_w.round().max(180.0) as i32;
-    let h = card_h.round().max(72.0) as i32;
+    let h = card_h.round().max(62.0) as i32;
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     let mut canvas = Canvas::new(w, h, &mut pixels);
     let local_card = Rect::new(0.0, 0.0, w as f32, h as f32);
@@ -4021,23 +3978,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn notification_card_text_deduplicates_repeated_app_name_and_summary() {
-        let body = vec!["You have a new message".to_string()];
+    fn notification_card_text_uses_compact_two_tier_layout() {
+        let body = vec!["You have a new message".to_string(), "Line 2".to_string()];
         assert_eq!(
-            resolve_notification_card_text("Messenger", "Messenger", &body),
-            (true, "Messenger", None, body.as_slice())
+            resolve_notification_card_text("Google Chrome", "Новые задачи ОТР GSM!", &body),
+            ("Новые задачи ОТР GSM!", body.as_slice())
         );
         assert_eq!(
-            resolve_notification_card_text("Чат", "чат", &body),
-            (true, "Чат", None, body.as_slice())
+            resolve_notification_card_text("Telegram Desktop", "", &body),
+            ("You have a new message", &body[1..])
         );
         assert_eq!(
-            resolve_notification_card_text("Messenger", "Messenger", &[]),
-            (false, "Messenger", Some("Messenger"), &[][..])
-        );
-        assert_eq!(
-            resolve_notification_card_text("Files", "Copy Complete", &body),
-            (true, "Files", Some("Copy Complete"), body.as_slice())
+            resolve_notification_card_text("Messenger", "", &[]),
+            ("Messenger", &[][..])
         );
     }
 }
