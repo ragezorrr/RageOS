@@ -7,6 +7,7 @@ license.workspace = true
 [dependencies]
 rage-theme.workspace = true
 rage-proto.workspace = true
+rage-sys.workspace = true
 fontdue.workspace = true
 futures-lite.workspace = true
 smithay-client-toolkit.workspace = true

@@ -23,7 +23,7 @@ pub struct PremulImage {
 fn pixmap_to_premul_bgra(pixmap: &tiny_skia::Pixmap) -> PremulImage {
     let src = pixmap.data();
     let mut data = Vec::with_capacity(src.len());
-    for px in src.chunks_exact(4) {
+    for px in src.as_chunks::<4>().0 {
         data.push(px[2]); // B
         data.push(px[1]); // G
         data.push(px[0]); // R
@@ -89,7 +89,7 @@ fn recolor_monochrome_if_unclassed(svg_bytes: &[u8], bgra: &mut [u8], tint: Colo
     let tr = tint.r.clamp(0.0, 1.0);
     let tg = tint.g.clamp(0.0, 1.0);
     let tb = tint.b.clamp(0.0, 1.0);
-    for px in bgra.chunks_exact_mut(4) {
+    for px in bgra.as_chunks_mut::<4>().0 {
         let a = px[3];
         if a == 0 {
             continue;
@@ -162,7 +162,7 @@ fn rgba_to_premul_bgra(rgba: image::RgbaImage) -> Option<PremulImage> {
     let h = rgba.height() as i32;
     let raw = rgba.into_raw();
     let mut data = Vec::with_capacity(raw.len());
-    for px in raw.chunks_exact(4) {
+    for px in raw.as_chunks::<4>().0 {
         let a = px[3];
         if a == 255 {
             data.push(px[2]);
@@ -381,9 +381,19 @@ struct IconCacheKey {
     tint_rgb: Option<[u8; 3]>,
 }
 
+const MAX_ICON_CACHE_ENTRIES: usize = 512;
+const MAX_ICON_PATH_CACHE_ENTRIES: usize = 1024;
+
 static ICON_CACHE: OnceLock<Mutex<HashMap<IconCacheKey, Option<Arc<PremulImage>>>>> =
     OnceLock::new();
 static ICON_PATH_CACHE: OnceLock<Mutex<HashMap<String, Option<PathBuf>>>> = OnceLock::new();
+
+fn insert_bounded<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, key: K, val: V, max_entries: usize) {
+    if !map.contains_key(&key) && map.len() >= max_entries {
+        map.clear();
+    }
+    map.insert(key, val);
+}
 
 /// Clears cached icon-lookup misses (`None`) so newly installed applications immediately get icons.
 pub fn invalidate_missing_icons() {
@@ -412,7 +422,7 @@ fn find_icon_file(name: &str) -> Option<PathBuf> {
     }
     let found = find_icon_file_uncached(trimmed);
     if let Ok(mut guard) = path_cache.lock() {
-        guard.insert(trimmed.to_string(), found.clone());
+        insert_bounded(&mut guard, trimmed.to_string(), found.clone(), MAX_ICON_PATH_CACHE_ENTRIES);
     }
     found
 }
@@ -529,7 +539,7 @@ pub fn load_cached_icon_arc(
     }
 
     if let Ok(mut guard) = cache.lock() {
-        guard.insert(key, rendered.clone());
+        insert_bounded(&mut guard, key, rendered.clone(), MAX_ICON_CACHE_ENTRIES);
     }
     rendered
 }
@@ -700,5 +710,15 @@ mod tests {
         assert_eq!(&centered.data[center_idx..center_idx + 4], &[20, 80, 240, 255]);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn bounded_cache_evicts_when_reaching_capacity() {
+        let mut map = HashMap::new();
+        for i in 0..8 {
+            insert_bounded(&mut map, i, i * 10, 4);
+        }
+        assert!(map.len() <= 4);
+        assert_eq!(map.get(&7), Some(&70));
     }
 }

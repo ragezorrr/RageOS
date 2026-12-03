@@ -149,7 +149,7 @@ impl AuthHitRegions {
 
     pub fn compute(width: f32, height: f32, model: &AuthModel) -> Self {
         let layout_pill = Self::layout_pill_rect(width);
-        let pod_w = (width - 48.0).min(248.0).max(160.0);
+        let pod_w = (width - 48.0).clamp(160.0, 248.0);
         let pod_x = (width - pod_w) * 0.5;
         let pod_h = if model.is_greeter { 182.0 } else { 158.0 };
         let pod_y = (height - 64.0 - pod_h).max(200.0);
@@ -244,6 +244,7 @@ impl AuthHitRegions {
 }
 
 /// Renders the exact reference Lock/Login AuthView onto `canvas`.
+#[allow(clippy::too_many_arguments)]
 pub fn render_auth_screen(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,

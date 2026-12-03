@@ -206,12 +206,12 @@ impl CalcApp {
         let start_x = (width - grid_w) * 0.5;
         let start_y = (height - 16.0 - grid_h).max(top_area);
         let mut out = [(0, 0.0, 0.0, d); 20];
-        for i in 0..20 {
+        for (i, slot) in out.iter_mut().enumerate() {
             let r = (i / 4) as f32;
             let c = (i % 4) as f32;
             let cx = start_x + c * (d + gap) + d * 0.5;
             let cy = start_y + r * (d + gap) + d * 0.5;
-            out[i] = (i, cx, cy, d * 0.5);
+            *slot = (i, cx, cy, d * 0.5);
         }
         out
     }

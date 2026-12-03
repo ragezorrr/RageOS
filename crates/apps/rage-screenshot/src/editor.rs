@@ -264,6 +264,7 @@ impl ImageDocument {
         })
     }
 
+    #[allow(dead_code)]
     pub fn from_premul(path: PathBuf, source: PremulImage) -> Self {
         Self {
             path,
@@ -297,10 +298,12 @@ impl ImageDocument {
         }
     }
 
+    #[allow(dead_code)]
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
 
+    #[allow(dead_code)]
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
     }
@@ -567,7 +570,7 @@ fn crop_bgra_buffer(src_w: i32, src_h: i32, src: &[u8], crop: CropRect) -> (i32,
 
 fn bgra_premul_to_straight_rgba(bgra: &[u8]) -> Vec<u8> {
     let mut rgba = Vec::with_capacity(bgra.len());
-    for px in bgra.chunks_exact(4) {
+    for px in bgra.as_chunks::<4>().0 {
         let a = px[3];
         if a == 0 {
             rgba.extend_from_slice(&[0, 0, 0, 0]);
@@ -590,7 +593,7 @@ mod tests {
 
     fn synthetic_doc(w: i32, h: i32) -> ImageDocument {
         let mut data = vec![0u8; (w * h * 4) as usize];
-        for px in data.chunks_exact_mut(4) {
+        for px in data.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[30, 40, 220, 255]); // BGR + A
         }
         ImageDocument::from_premul(

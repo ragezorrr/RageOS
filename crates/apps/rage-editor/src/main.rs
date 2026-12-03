@@ -704,10 +704,9 @@ impl RageApp for EditorApp {
         match sym {
             Keysym::Delete => {
                 let line_len = self.buffer.lines[self.buffer.cursor_row].chars().count();
-                if self.buffer.cursor_col < line_len {
-                    self.buffer.move_right();
-                    self.buffer.backspace();
-                } else if self.buffer.cursor_row + 1 < self.buffer.lines.len() {
+                if self.buffer.cursor_col < line_len
+                    || self.buffer.cursor_row + 1 < self.buffer.lines.len()
+                {
                     self.buffer.move_right();
                     self.buffer.backspace();
                 }

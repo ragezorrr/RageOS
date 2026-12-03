@@ -293,7 +293,7 @@ mod tests {
                 assert_eq!(img.width, px);
                 assert_eq!(img.height, px);
                 assert!(
-                    img.data.chunks_exact(4).any(|p| p[3] > 200),
+                    img.data.as_chunks::<4>().0.iter().any(|p| p[3] > 200),
                     "cursor {:?} at {}x must have opaque pixels",
                     shape,
                     scale

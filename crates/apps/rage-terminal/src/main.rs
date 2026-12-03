@@ -694,7 +694,7 @@ fn spawn_pty_shell(cols: u16, rows: u16) -> Option<(File, File, libc::pid_t)> {
             &mut slave,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
-            &mut initial_ws,
+            &raw mut initial_ws,
         )
     };
     if rc != 0 {
@@ -1000,8 +1000,10 @@ struct TerminalApp {
 
 impl TerminalApp {
     fn new() -> Self {
-        let mut theme = RageTheme::default();
-        theme.mode = ThemeMode::Dark;
+        let theme = RageTheme {
+            mode: ThemeMode::Dark,
+            ..RageTheme::default()
+        };
         let font_size = 13.5_f32;
         let mut fonts = FontCache::new();
         let sampled_w = fonts.measure_width_mono("MMMMMMMMMM", font_size) / 10.0;

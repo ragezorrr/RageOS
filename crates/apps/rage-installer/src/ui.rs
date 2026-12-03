@@ -781,8 +781,10 @@ pub fn draw_search_field(
     focused: bool,
     opacity: f32,
 ) {
-    let mut theme = RageTheme::default();
-    theme.mode = if colors.dark { ThemeMode::Dark } else { ThemeMode::Light };
+    let theme = RageTheme {
+        mode: if colors.dark { ThemeMode::Dark } else { ThemeMode::Light },
+        ..RageTheme::default()
+    };
     let ui = UiInteraction {
         pointer_x: ui_parent.pointer_x,
         pointer_y: ui_parent.pointer_y,

@@ -61,6 +61,42 @@ impl ClientData for ClientState {
     }
 }
 
+type WorkspaceHiddenMap = HashMap<usize, Vec<(Window, Point<i32, Logical>)>>;
+type MaximizedGeom = (Point<i32, Logical>, smithay::utils::Size<i32, Logical>);
+type MaximizedGeomMap = HashMap<u32, MaximizedGeom>;
+type FullscreenWindowState = (Window, Point<i32, Logical>, smithay::utils::Size<i32, Logical>);
+type DbusMenuLayoutPayload = (
+    u32,
+    (
+        i32,
+        HashMap<String, zbus::zvariant::OwnedValue>,
+        Vec<zbus::zvariant::OwnedValue>,
+    ),
+);
+
+/// Thread-safe compositor wakeup handle wrapping an optional `calloop::ping::Ping`
+/// (`None` in unit tests; attached by the DRM backend event loop).
+#[derive(Clone, Default)]
+pub struct WakeSignal {
+    ping: Arc<Mutex<Option<calloop::ping::Ping>>>,
+}
+
+impl WakeSignal {
+    pub fn set_ping(&self, ping: calloop::ping::Ping) {
+        if let Ok(mut guard) = self.ping.lock() {
+            *guard = Some(ping);
+        }
+    }
+
+    pub fn notify(&self) {
+        if let Ok(guard) = self.ping.lock() {
+            if let Some(p) = guard.as_ref() {
+                p.ping();
+            }
+        }
+    }
+}
+
 /// Global compositor state shared across protocol handlers and backends.
 pub struct RageState {
     pub display_handle: DisplayHandle,
@@ -84,11 +120,12 @@ pub struct RageState {
     pub idle_inhibit_manager_state: IdleInhibitManagerState,
     pub idle_inhibitors: Vec<WlSurface>,
     pub last_input_at: Instant,
+    pub wake: WakeSignal,
     pub keyboard_layout_idx: usize,
     pub window_open_anims: Vec<(Window, Point<i32, Logical>, Instant)>,
     pub active_workspace: usize,
     pub window_workspaces: HashMap<u32, usize>,
-    pub workspace_hidden: HashMap<usize, Vec<(Window, Point<i32, Logical>)>>,
+    pub workspace_hidden: WorkspaceHiddenMap,
     pub show_desktop_saved: Vec<(Window, Point<i32, Logical>)>,
     pub gesture_fingers: u32,
     pub gesture_dx: f64,
@@ -117,8 +154,8 @@ pub struct RageState {
     pub cursor_dirty: bool,
     pub greeter_mode: bool,
     pub greeter_child: Option<std::process::Child>,
-    pub fullscreen_window: Option<(Window, Point<i32, Logical>, smithay::utils::Size<i32, Logical>)>,
-    pub pre_maximize_geom: std::collections::HashMap<u32, (Point<i32, Logical>, smithay::utils::Size<i32, Logical>)>,
+    pub fullscreen_window: Option<FullscreenWindowState>,
+    pub pre_maximize_geom: MaximizedGeomMap,
     pub pre_minimize_loc: std::collections::HashMap<u32, Point<i32, Logical>>,
     pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
     pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
@@ -190,7 +227,7 @@ enum ShellDbusCommand {
 
 #[derive(Debug, Clone)]
 pub enum NotificationEvent {
-    Pushed(NotificationRecord),
+    Pushed(Box<NotificationRecord>),
     Closed(u32),
 }
 
@@ -229,22 +266,23 @@ impl RageState {
             |_| true,
         );
 
+        let wake = WakeSignal::default();
         let theme = rage_theme::load_or_default_theme();
-        let shell = ShellState::new(&theme);
+        let shell = ShellState::new_with_wake(&theme, wake.clone());
         let dmabuf_state = smithay::wayland::dmabuf::DmabufState::new();
         let xwayland_shell_state =
             smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&display_handle);
-        let theme_rx = spawn_theme_sync();
-        let (notif_rx, notif_cmd_tx) = spawn_notification_bridge();
-        let tray_rx = spawn_tray_sync();
+        let theme_rx = spawn_theme_sync(wake.clone());
+        let (notif_rx, notif_cmd_tx) = spawn_notification_bridge(wake.clone());
+        let tray_rx = spawn_tray_sync(wake.clone());
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let screenshot_status = Arc::new(Mutex::new(ScreenshotStatus {
             state: "idle".into(),
             path: String::new(),
         }));
-        let shell_cmd_rx = spawn_shell_dbus_service(screenshot_status.clone());
-        let sleep_lock_rx = spawn_logind_sleep_lock_watcher();
-        let polkit_rx = spawn_polkit_sync();
+        let shell_cmd_rx = spawn_shell_dbus_service(screenshot_status.clone(), wake.clone());
+        let sleep_lock_rx = spawn_logind_sleep_lock_watcher(wake.clone());
+        let polkit_rx = spawn_polkit_sync(wake.clone());
         let (polkit_result_tx, polkit_result_rx) = mpsc::channel();
         let (clipboard_tx, clipboard_rx) = mpsc::channel();
 
@@ -269,6 +307,7 @@ impl RageState {
             idle_inhibit_manager_state,
             idle_inhibitors: Vec::new(),
             last_input_at: Instant::now(),
+            wake,
             keyboard_layout_idx: 0,
             window_open_anims: Vec::new(),
             active_workspace: 0,
@@ -328,6 +367,11 @@ impl RageState {
             input_prefs_dirty: true,
             display_prefs_dirty: false,
         }
+    }
+
+    /// Attaches the compositor event-loop `Ping` source to [`WakeSignal`].
+    pub fn attach_wake_ping(&mut self, ping: calloop::ping::Ping) {
+        self.wake.set_ping(ping);
     }
 
     pub fn client_state_default() -> Arc<ClientState> {
@@ -415,7 +459,7 @@ impl RageState {
         while let Ok(ev) = self.notif_rx.try_recv() {
             match ev {
                 NotificationEvent::Pushed(rec) => {
-                    self.shell.push_notification_record(rec);
+                    self.shell.push_notification_record(*rec);
                 }
                 NotificationEvent::Closed(id) => {
                     self.shell.dismiss_notification(id);
@@ -553,6 +597,7 @@ impl RageState {
     pub fn flush_polkit_actions(&mut self, serial: smithay::utils::Serial) {
         if let Some((cookie, password)) = self.shell.take_polkit_submit() {
             let tx = self.polkit_result_tx.clone();
+            let wake = self.wake.clone();
             std::thread::spawn(move || {
                 let ok = futures_lite::future::block_on(async {
                     let conn = zbus::Connection::session().await.ok()?;
@@ -569,7 +614,9 @@ impl RageState {
                     reply.body().deserialize::<bool>().ok()
                 })
                 .unwrap_or(false);
-                let _ = tx.send((cookie, ok));
+                if tx.send((cookie, ok)).is_ok() {
+                    wake.notify();
+                }
             });
         }
         if let Some(cookie) = self.shell.take_polkit_cancel() {
@@ -679,6 +726,7 @@ impl RageState {
     /// Executes an interactive StatusNotifierItem click or DBusMenu fetch on a background thread.
     pub fn trigger_tray_click(&self, action: TrayClickAction) {
         let tx = self.tray_menu_tx.clone();
+        let wake = self.wake.clone();
         std::thread::spawn(move || {
             let _ = futures_lite::future::block_on(async move {
                 let conn = zbus::Connection::session().await?;
@@ -690,11 +738,16 @@ impl RageState {
                             fetch_dbusmenu_items(&conn, &action.item.bus_name, menu_path).await
                         {
                             if !items.is_empty() {
-                                let _ = tx.send((
-                                    format!("tray:{}", action.item.service),
-                                    action.anchor_x,
-                                    items,
-                                ));
+                                if tx
+                                    .send((
+                                        format!("tray:{}", action.item.service),
+                                        action.anchor_x,
+                                        items,
+                                    ))
+                                    .is_ok()
+                                {
+                                    wake.notify();
+                                }
                                 return Ok::<(), zbus::Error>(());
                             }
                         }
@@ -1016,22 +1069,9 @@ impl RageState {
         }
     }
 
-    /// Sends a boolean preference setter call to `org.rageos.Theme` on a background thread.
+    /// Sends a boolean preference setter call to `org.rageos.Theme` on the shared session D-Bus worker.
     pub fn push_theme_bool_dbus(&self, method: &'static str, value: bool) {
-        std::thread::spawn(move || {
-            let _ = futures_lite::future::block_on(async {
-                let conn = zbus::Connection::session().await?;
-                conn.call_method(
-                    Some(THEME_SERVICE),
-                    THEME_PATH,
-                    Some("org.rageos.Theme"),
-                    method,
-                    &(value,),
-                )
-                .await?;
-                Ok::<(), zbus::Error>(())
-            });
-        });
+        rage_sys::dbus_clients::push_theme_bool(method, value);
     }
 
     pub fn push_dark_mode_dbus(&self) {
@@ -1088,7 +1128,7 @@ fn sync_csd_button_layout(theme: &RageTheme) {
     });
 }
 
-fn spawn_theme_sync() -> mpsc::Receiver<ThemeSnapshot> {
+fn spawn_theme_sync(wake: WakeSignal) -> mpsc::Receiver<ThemeSnapshot> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = futures_lite::future::block_on(async move {
@@ -1110,7 +1150,9 @@ fn spawn_theme_sync() -> mpsc::Receiver<ThemeSnapshot> {
                     .await
                 {
                     if let Ok(snap) = reply.body().deserialize::<ThemeSnapshot>() {
-                        let _ = tx.send(snap);
+                        if tx.send(snap).is_ok() {
+                            wake.notify();
+                        }
                         break;
                     }
                 }
@@ -1123,6 +1165,7 @@ fn spawn_theme_sync() -> mpsc::Receiver<ThemeSnapshot> {
                     if tx.send(snap).is_err() {
                         break;
                     }
+                    wake.notify();
                 }
             }
             Ok::<(), zbus::Error>(())
@@ -1131,7 +1174,9 @@ fn spawn_theme_sync() -> mpsc::Receiver<ThemeSnapshot> {
     rx
 }
 
-fn spawn_notification_bridge() -> (
+fn spawn_notification_bridge(
+    wake: WakeSignal,
+) -> (
     mpsc::Receiver<NotificationEvent>,
     mpsc::Sender<crate::shell::NotifShellCommand>,
 ) {
@@ -1144,6 +1189,7 @@ fn spawn_notification_bridge() -> (
             let receiver_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
             let alive_flag = receiver_alive.clone();
             let tx_round = tx.clone();
+            let wake_round = wake.clone();
             let _ = futures_lite::future::block_on(async move {
                 let conn = zbus::Connection::session().await?;
                 let proxy = zbus::Proxy::new(
@@ -1158,25 +1204,29 @@ fn spawn_notification_bridge() -> (
                     .await
                 {
                     for rec in initial {
-                        if tx_round.send(NotificationEvent::Pushed(rec)).is_err() {
+                        if tx_round.send(NotificationEvent::Pushed(Box::new(rec))).is_err() {
                             alive_flag.store(false, std::sync::atomic::Ordering::Relaxed);
                             return Ok::<(), zbus::Error>(());
                         }
+                        wake_round.notify();
                     }
                 }
                 let mut pushed = proxy.receive_signal("NotificationPushed").await?;
                 let mut closed = proxy.receive_signal("NotificationClosed").await?;
                 let tx_pushed = tx_round.clone();
                 let tx_closed = tx_round;
+                let wake_pushed = wake_round.clone();
+                let wake_closed = wake_round;
                 let alive_p = alive_flag.clone();
                 let alive_c = alive_flag;
                 let push_fut = async move {
                     while let Some(msg) = pushed.next().await {
                         if let Ok((rec,)) = msg.body().deserialize::<(NotificationRecord,)>() {
-                            if tx_pushed.send(NotificationEvent::Pushed(rec)).is_err() {
+                            if tx_pushed.send(NotificationEvent::Pushed(Box::new(rec))).is_err() {
                                 alive_p.store(false, std::sync::atomic::Ordering::Relaxed);
                                 break;
                             }
+                            wake_pushed.notify();
                         }
                     }
                 };
@@ -1187,6 +1237,7 @@ fn spawn_notification_bridge() -> (
                                 alive_c.store(false, std::sync::atomic::Ordering::Relaxed);
                                 break;
                             }
+                            wake_closed.notify();
                         }
                     }
                 };
@@ -1262,7 +1313,7 @@ pub fn decode_sni_icon_pixmap(
         .or_else(|| valid.max_by_key(|(w, _, _)| *w))?;
 
     let (sw, sh, src) = (chosen.0, chosen.1, &chosen.2);
-    let has_visible = src.chunks_exact(4).any(|px| px[0] > 0);
+    let has_visible = src.as_chunks::<4>().0.iter().any(|px| px[0] > 0);
     if !has_visible {
         return None;
     }
@@ -1472,14 +1523,7 @@ async fn fetch_dbusmenu_items(
         .call_method("GetLayout", &(0i32, 2i32, Vec::<&str>::new()))
         .await
         .ok()?;
-    let (_rev, root): (
-        u32,
-        (
-            i32,
-            HashMap<String, zbus::zvariant::OwnedValue>,
-            Vec<zbus::zvariant::OwnedValue>,
-        ),
-    ) = reply.body().deserialize().ok()?;
+    let (_rev, root): DbusMenuLayoutPayload = reply.body().deserialize().ok()?;
     let mut out = Vec::new();
     for child in &root.2 {
         parse_dbusmenu_node(child, bus_name, menu_path, &mut out, "");
@@ -1610,7 +1654,7 @@ async fn resolve_tray_items(conn: &zbus::Connection, raw_items: Vec<String>) -> 
     out
 }
 
-fn spawn_tray_sync() -> mpsc::Receiver<Vec<TrayItem>> {
+fn spawn_tray_sync(wake: WakeSignal) -> mpsc::Receiver<Vec<TrayItem>> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = futures_lite::future::block_on(async move {
@@ -1655,7 +1699,9 @@ fn spawn_tray_sync() -> mpsc::Receiver<Vec<TrayItem>> {
                 .await
             {
                 let resolved = resolve_tray_items(&conn, items).await;
-                let _ = tx.send(resolved);
+                if tx.send(resolved).is_ok() {
+                    wake.notify();
+                }
             }
             let mut stream = proxy.receive_all_signals().await?;
             use futures_lite::StreamExt;
@@ -1673,6 +1719,7 @@ fn spawn_tray_sync() -> mpsc::Receiver<Vec<TrayItem>> {
                         if tx.send(resolved).is_err() {
                             break;
                         }
+                        wake.notify();
                     }
                 }
             }
@@ -1685,6 +1732,7 @@ fn spawn_tray_sync() -> mpsc::Receiver<Vec<TrayItem>> {
 struct ShellDbusService {
     cmd_tx: mpsc::Sender<ShellDbusCommand>,
     screenshot_status: Arc<Mutex<ScreenshotStatus>>,
+    wake: WakeSignal,
 }
 
 #[zbus::interface(name = "org.rageos.Shell")]
@@ -1698,6 +1746,7 @@ impl ShellDbusService {
         {
             return false;
         }
+        self.wake.notify();
         reply_rx
             .recv_timeout(Duration::from_secs(5))
             .unwrap_or(false)
@@ -1714,14 +1763,19 @@ impl ShellDbusService {
             guard.state = "pending".into();
             guard.path = path.clone();
         }
-        self.cmd_tx
+        let sent = self
+            .cmd_tx
             .send(ShellDbusCommand::StartScreenshot {
                 mode,
                 path,
                 include_pointer,
                 exclude_app_id,
             })
-            .is_ok()
+            .is_ok();
+        if sent {
+            self.wake.notify();
+        }
+        sent
     }
 
     fn poll_screenshot_result(&self) -> (String, String) {
@@ -1733,42 +1787,63 @@ impl ShellDbusService {
     }
 
     fn refresh_apps(&self) -> bool {
-        self.cmd_tx.send(ShellDbusCommand::RefreshApps).is_ok()
+        let sent = self.cmd_tx.send(ShellDbusCommand::RefreshApps).is_ok();
+        if sent {
+            self.wake.notify();
+        }
+        sent
     }
 
     fn set_display_mode(&self, width: i32, height: i32) -> bool {
         if width < 640 || height < 480 {
             return false;
         }
-        self.cmd_tx
+        let sent = self
+            .cmd_tx
             .send(ShellDbusCommand::SetDisplayMode(width, height))
-            .is_ok()
+            .is_ok();
+        if sent {
+            self.wake.notify();
+        }
+        sent
     }
 
     fn show_confirm_dialog(&self, action: String) -> bool {
-        self.cmd_tx
+        let sent = self
+            .cmd_tx
             .send(ShellDbusCommand::ShowConfirmDialog(action))
-            .is_ok()
+            .is_ok();
+        if sent {
+            self.wake.notify();
+        }
+        sent
     }
 
     fn show_wifi_password_modal(&self, ssid: String, security: String) -> bool {
         if ssid.trim().is_empty() {
             return false;
         }
-        self.cmd_tx
+        let sent = self
+            .cmd_tx
             .send(ShellDbusCommand::ShowWifiPasswordModal { ssid, security })
-            .is_ok()
+            .is_ok();
+        if sent {
+            self.wake.notify();
+        }
+        sent
     }
 }
 
 fn spawn_shell_dbus_service(
     screenshot_status: Arc<Mutex<ScreenshotStatus>>,
+    wake: WakeSignal,
 ) -> mpsc::Receiver<ShellDbusCommand> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         for attempt in 0..10 {
             let tx_c = tx.clone();
             let status_c = screenshot_status.clone();
+            let wake_c = wake.clone();
             let res = futures_lite::future::block_on(async move {
                 let conn = zbus::connection::Builder::session()?
                     .name(SHELL_SERVICE)?
@@ -1777,6 +1852,7 @@ fn spawn_shell_dbus_service(
                         ShellDbusService {
                             cmd_tx: tx_c,
                             screenshot_status: status_c,
+                            wake: wake_c,
                         },
                     )?
                     .build()
@@ -1798,7 +1874,7 @@ fn spawn_shell_dbus_service(
 }
 
 /// Watches `org.freedesktop.login1.Manager.PrepareForSleep` so laptops automatically lock before suspend.
-fn spawn_logind_sleep_lock_watcher() -> mpsc::Receiver<()> {
+fn spawn_logind_sleep_lock_watcher(wake: WakeSignal) -> mpsc::Receiver<()> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = futures_lite::future::block_on(async move {
@@ -1814,8 +1890,11 @@ fn spawn_logind_sleep_lock_watcher() -> mpsc::Receiver<()> {
             use futures_lite::StreamExt;
             while let Some(msg) = stream.next().await {
                 if let Ok(going_to_sleep) = msg.body().deserialize::<bool>() {
-                    if going_to_sleep && tx.send(()).is_err() {
-                        break;
+                    if going_to_sleep {
+                        if tx.send(()).is_err() {
+                            break;
+                        }
+                        wake.notify();
                     }
                 }
             }
@@ -1825,7 +1904,7 @@ fn spawn_logind_sleep_lock_watcher() -> mpsc::Receiver<()> {
     rx
 }
 
-fn spawn_polkit_sync() -> mpsc::Receiver<PolkitEvent> {
+fn spawn_polkit_sync(wake: WakeSignal) -> mpsc::Receiver<PolkitEvent> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = futures_lite::future::block_on(async move {
@@ -1836,13 +1915,17 @@ fn spawn_polkit_sync() -> mpsc::Receiver<PolkitEvent> {
                 if let Ok((cookie, user, action_id, message)) =
                     reply.body().deserialize::<(String, String, String, String)>()
                 {
-                    if !cookie.is_empty() {
-                        let _ = tx.send(PolkitEvent::Prompt {
-                            cookie,
-                            user,
-                            action_id,
-                            message,
-                        });
+                    if !cookie.is_empty()
+                        && tx
+                            .send(PolkitEvent::Prompt {
+                                cookie,
+                                user,
+                                action_id,
+                                message,
+                            })
+                            .is_ok()
+                    {
+                        wake.notify();
                     }
                 }
             }
@@ -1866,6 +1949,7 @@ fn spawn_polkit_sync() -> mpsc::Receiver<PolkitEvent> {
                             {
                                 break;
                             }
+                            wake.notify();
                         }
                     }
                     Some("PolkitDismissed") => {
@@ -1873,6 +1957,7 @@ fn spawn_polkit_sync() -> mpsc::Receiver<PolkitEvent> {
                             if tx.send(PolkitEvent::Dismissed(cookie)).is_err() {
                                 break;
                             }
+                            wake.notify();
                         }
                     }
                     _ => {}
@@ -1947,7 +2032,7 @@ where
             let unpremul_buf;
             let src_bytes = if transparent_bg {
                 let mut tmp = bytes.to_vec();
-                for px in tmp.chunks_exact_mut(4) {
+                for px in tmp.as_chunks_mut::<4>().0 {
                     let a = px[3];
                     if a > 0 && a < 255 {
                         let af = a as u16;

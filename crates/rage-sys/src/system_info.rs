@@ -1,8 +1,10 @@
 //! Hardware, OS metadata, memory/CPU telemetry, and sysfs backlight control.
 
 use std::{
+    collections::HashMap,
     fs, io,
     io::Write,
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{SystemTime, UNIX_EPOCH},
@@ -767,6 +769,96 @@ pub fn trigger_system_reboot() {
     });
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NetInterfaceInfo {
+    pub name: String,
+    pub operstate: String,
+    pub ipv4: String,
+}
+
+fn format_ipv4_cidr(addr_be: [u8; 4], netmask_be: Option<[u8; 4]>) -> String {
+    let ip = Ipv4Addr::from(addr_be);
+    match netmask_be {
+        Some(mask) => {
+            let prefix = u32::from_be_bytes(mask).count_ones();
+            format!("{ip}/{prefix}")
+        }
+        None => ip.to_string(),
+    }
+}
+
+fn collect_ipv4_addrs_native() -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut ptr: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` writes a heap-allocated linked list or non-zero on error;
+    // when it returns 0, `freeifaddrs(ptr)` releases it before returning.
+    if unsafe { libc::getifaddrs(&mut ptr) } != 0 || ptr.is_null() {
+        return out;
+    }
+
+    let mut cur = ptr;
+    while !cur.is_null() {
+        // SAFETY: `cur` walks non-null nodes of the list returned by `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_name.is_null() && !ifa.ifa_addr.is_null() {
+            // SAFETY: `ifa.ifa_addr` is a valid `sockaddr` pointer for this entry.
+            let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+            if family == libc::AF_INET {
+                // SAFETY: `sa_family == AF_INET` ensures `sockaddr_in` layout.
+                let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                let addr_bytes = sin.sin_addr.s_addr.to_ne_bytes();
+                let mask_bytes = if !ifa.ifa_netmask.is_null()
+                    && unsafe { (*ifa.ifa_netmask).sa_family } as i32 == libc::AF_INET
+                {
+                    let mask_sin = unsafe { &*(ifa.ifa_netmask as *const libc::sockaddr_in) };
+                    Some(mask_sin.sin_addr.s_addr.to_ne_bytes())
+                } else {
+                    None
+                };
+                if let Ok(name) = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_str() {
+                    out.entry(name.to_string())
+                        .or_insert_with(|| format_ipv4_cidr(addr_bytes, mask_bytes));
+                }
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+
+    // SAFETY: `ptr` was non-null and initialized by `getifaddrs`.
+    unsafe { libc::freeifaddrs(ptr) };
+    out
+}
+
+/// Enumerates network interfaces from `/sys/class/net` with native `getifaddrs(3)` IPv4 addresses.
+pub fn scan_net_interfaces_native() -> Vec<NetInterfaceInfo> {
+    let ipv4_map = collect_ipv4_addrs_native();
+    let Ok(entries) = fs::read_dir("/sys/class/net") else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name == "lo" {
+            continue;
+        }
+        let operstate = fs::read_to_string(entry.path().join("operstate"))
+            .unwrap_or_else(|_| "unknown".into())
+            .trim()
+            .to_uppercase();
+        let ipv4 = ipv4_map
+            .get(&name)
+            .cloned()
+            .unwrap_or_else(|| "No IPv4".into());
+        rows.push(NetInterfaceInfo {
+            name,
+            operstate,
+            ipv4,
+        });
+    }
+    rows.sort_by(|a, b| a.name.cmp(&b.name));
+    rows
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -826,5 +918,20 @@ tmpfs /tmp tmpfs rw 0 0
         assert_eq!(vols[1].label, "My USB Drive");
         assert_eq!(vols[1].mount, PathBuf::from("/run/media/anc/My USB Drive"));
         assert!(vols[1].removable);
+    }
+
+    #[test]
+    fn formats_ipv4_cidr_and_reads_native_interfaces() {
+        assert_eq!(
+            format_ipv4_cidr([192, 168, 1, 42], Some([255, 255, 255, 0])),
+            "192.168.1.42/24"
+        );
+        assert_eq!(format_ipv4_cidr([10, 0, 0, 5], None), "10.0.0.5");
+        let addrs = collect_ipv4_addrs_native();
+        if let Some(lo_ip) = addrs.get("lo") {
+            assert_eq!(lo_ip, "127.0.0.1/8");
+        }
+        let ifaces = scan_net_interfaces_native();
+        assert!(ifaces.iter().all(|i| i.name != "lo"));
     }
 }

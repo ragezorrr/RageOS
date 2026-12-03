@@ -81,7 +81,7 @@ pub fn sample_top_processes(limit: usize) -> Vec<ProcRow> {
             rss_kb: rss_pages * 4,
         });
     }
-    rows.sort_by(|a, b| b.rss_kb.cmp(&a.rss_kb));
+    rows.sort_by_key(|r| std::cmp::Reverse(r.rss_kb));
     rows.truncate(limit);
     rows
 }
@@ -459,7 +459,8 @@ impl RageApp for MonitorApp {
         let purple = Color::from_rgb_hex(0x8266FF);
         let green = Color::from_rgb_hex(0x35BF56);
 
-        let cards: [(&str, String, Color, IconKind, Option<&[f32]>, MonitorPage); 4] = [
+        type MonitorCard<'a> = (&'a str, String, Color, IconKind, Option<&'a [f32]>, MonitorPage);
+        let cards: [MonitorCard<'_>; 4] = [
             (
                 "Processes",
                 format!("{} running", self.procs.len()),

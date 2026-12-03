@@ -83,6 +83,7 @@ impl ThumbnailCache {
     }
 }
 
+#[derive(Debug, Clone)]
 pub enum QuickPreviewContent {
     Image(Arc<PremulImage>),
     Text(Vec<String>),
@@ -94,7 +95,9 @@ pub enum QuickPreviewContent {
     },
 }
 
+#[derive(Debug, Clone)]
 pub struct QuickPreviewState {
+    #[allow(dead_code)]
     pub path: PathBuf,
     pub name: String,
     pub subtitle: String,

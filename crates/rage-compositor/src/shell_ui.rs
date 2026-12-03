@@ -1,6 +1,6 @@
 //! Rasterizes crisp UI foreground textures (`MemoryRenderBuffer`) for adaptive TopBar,
 //! dynamic Dock with raised-cosine magnification & arrow tooltips, multi-panel Control Center,
-//! adaptive Launchpad with pagination & folders, Context/Global Menus, and unified LockScreen.
+//! adaptive App Launcher with pagination & folders, Context/Global Menus, and unified LockScreen.
 
 use std::{collections::HashSet, time::Instant};
 
@@ -17,7 +17,7 @@ use smithay::{
 };
 
 use crate::shell::{
-    ActiveOverlay, ActiveScreenshotPreview, ControlCenterSubpanel, DockSlot, LaunchpadItem,
+    ActiveOverlay, ActiveScreenshotPreview, ControlCenterSubpanel, DockSlot, LauncherGridItem,
     NotificationHistoryItem, PolkitPromptState, PopupMenu, RegionHandle, ScreenshotSaveTarget,
     ScreenshotSelectMode, ScreenshotSelectState, ShellLayout, ShellModel,
 };
@@ -305,6 +305,7 @@ fn draw_topbar_keyboard_indicator(
 }
 
 /// Draws the monochrome capsule battery with inset charge bar, terminal nub, and cutout bolt.
+#[allow(clippy::too_many_arguments)]
 fn draw_topbar_battery_capsule(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -374,7 +375,9 @@ fn draw_topbar_battery_capsule(
 /// Rasterizes the 32px TopBar with adaptive foreground contrast, user avatar, Global Menu,
 /// right-side status capsules (overflow chevron, layout, pill battery, Wi-Fi/Ethernet, Focus,
 /// Search, Control Center), and right-aligned tabular clock.
-pub fn render_topbar_buffer(
+/// Renders the TopBar reusing caller-owned `scratch` ARGB8888 pixel storage.
+#[allow(clippy::too_many_arguments)]
+pub fn render_topbar_buffer_into(
     layout: &ShellLayout,
     theme: &RageTheme,
     fonts: &mut FontCache,
@@ -384,10 +387,11 @@ pub fn render_topbar_buffer(
     user_avatar: Option<&PremulImage>,
     pointer_x: f32,
     pointer_y: f32,
+    scratch: &mut Vec<u8>,
 ) -> (MemoryRenderBuffer, TopBarRegions) {
     let w = layout.topbar.size.w.max(1);
     let h = layout.topbar.size.h.max(1);
-    let (pixels, reg) = rasterize_topbar_pixels(
+    let reg = rasterize_topbar_pixels_into(
         layout,
         theme,
         fonts,
@@ -397,12 +401,14 @@ pub fn render_topbar_buffer(
         user_avatar,
         pointer_x,
         pointer_y,
+        scratch,
     );
-    let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
+    let buf = MemoryRenderBuffer::from_slice(scratch, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
     (buf, reg)
 }
 
 /// Rasterizes the 32px TopBar into a premultiplied ARGB8888 byte buffer alongside hitboxes.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn rasterize_topbar_pixels(
     layout: &ShellLayout,
@@ -415,10 +421,42 @@ pub(crate) fn rasterize_topbar_pixels(
     pointer_x: f32,
     pointer_y: f32,
 ) -> (Vec<u8>, TopBarRegions) {
+    let mut pixels = Vec::new();
+    let reg = rasterize_topbar_pixels_into(
+        layout,
+        theme,
+        fonts,
+        model,
+        overlay,
+        open_menu,
+        user_avatar,
+        pointer_x,
+        pointer_y,
+        &mut pixels,
+    );
+    (pixels, reg)
+}
+
+/// Rasterizes the 32px TopBar into caller-owned `pixels`, resizing and clearing in place.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rasterize_topbar_pixels_into(
+    layout: &ShellLayout,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+    model: &ShellModel,
+    overlay: ActiveOverlay,
+    open_menu: Option<&PopupMenu>,
+    user_avatar: Option<&PremulImage>,
+    pointer_x: f32,
+    pointer_y: f32,
+    pixels: &mut Vec<u8>,
+) -> TopBarRegions {
     let w = layout.topbar.size.w.max(1);
     let h = layout.topbar.size.h.max(1);
-    let mut pixels = vec![0u8; (w * h * 4) as usize];
-    let mut canvas = Canvas::new(w, h, &mut pixels);
+    let needed = (w * h * 4) as usize;
+    pixels.resize(needed, 0);
+    pixels.fill(0);
+    let mut canvas = Canvas::new(w, h, pixels);
     let reg = TopBarRegions::compute(layout, fonts, model);
 
     let light_fg = model.top_light_fg;
@@ -653,7 +691,7 @@ pub(crate) fn rasterize_topbar_pixels(
         );
     }
 
-    (pixels, reg)
+    reg
 }
 
 /// Computed hitboxes and dynamic glass expansion for magnified Dock slots (desktop logical coords).
@@ -776,9 +814,10 @@ pub fn compute_dock_mag_layout(
 }
 
 /// Rasterizes Dock squircle icons with smooth raised-cosine magnification, bounce lift,
-/// `4x4` running dots, divider, and bubble tooltip with bottom triangle arrow.
+/// `4x4` running dots, divider, and bubble tooltip with bottom triangle arrow
+/// into caller-owned `pixels` scratch storage, avoiding per-frame allocations.
 #[allow(clippy::too_many_arguments)]
-pub fn render_dock_buffer(
+pub fn render_dock_buffer_into(
     layout: &ShellLayout,
     theme: &RageTheme,
     fonts: &mut FontCache,
@@ -790,11 +829,14 @@ pub fn render_dock_buffer(
     bounce_lifts: &[f32],
     dock_hidden_offset: f32,
     dock_light_fg: bool,
+    pixels: &mut Vec<u8>,
 ) -> MemoryRenderBuffer {
     let w = layout.dock.size.w.max(1) + DOCK_HORIZ_OVERHANG * 2;
     let h = layout.dock.size.h.max(1) + DOCK_TOOLTIP_HEADROOM;
-    let mut pixels = vec![0u8; (w * h * 4) as usize];
-    let mut canvas = Canvas::new(w, h, &mut pixels);
+    let needed = (w * h * 4) as usize;
+    pixels.resize(needed, 0);
+    pixels.fill(0);
+    let mut canvas = Canvas::new(w, h, pixels);
     let palette = theme.palette();
 
     let buf_x0 = (layout.dock.loc.x - DOCK_HORIZ_OVERHANG) as f32;
@@ -935,7 +977,7 @@ pub fn render_dock_buffer(
         }
     }
 
-    MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
+    MemoryRenderBuffer::from_slice(pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
 }
 
 /// Interactive hitboxes inside Control Center (overlay-local coordinates).
@@ -1028,6 +1070,7 @@ impl ControlCenterRegions {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_cc_tile(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -1093,6 +1136,7 @@ fn draw_cc_tile(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_level_slider(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -1153,9 +1197,9 @@ fn draw_level_slider(
     draw_glyph_icon(canvas, rect.x + r, rect.y + r, 13.0, icon, Color::from_rgb_hex(0x323238));
 }
 
-/// Adaptive Launchpad grid metrics matching reference resolution thresholds.
+/// Adaptive App Launcher grid metrics matching reference resolution thresholds.
 #[derive(Debug, Clone, Copy)]
-pub struct LaunchpadMetrics {
+pub struct LauncherGridMetrics {
     pub cols: usize,
     #[allow(dead_code)]
     pub rows: usize,
@@ -1172,7 +1216,7 @@ pub struct LaunchpadMetrics {
     pub dot_step: f32,
 }
 
-impl LaunchpadMetrics {
+impl LauncherGridMetrics {
     pub fn compute(w: f32, h: f32) -> Self {
         let cols: usize = if w < 720.0 {
             4
@@ -1915,9 +1959,9 @@ pub fn render_overlay_buffer(
     fonts: &mut FontCache,
     model: &ShellModel,
     subpanel: ControlCenterSubpanel,
-    launchpad_items: &[LaunchpadItem],
-    launchpad_page: usize,
-    launchpad_folder_open: Option<usize>,
+    launcher_items: &[LauncherGridItem],
+    launcher_page: usize,
+    launcher_folder_open: Option<usize>,
     auth_model: &mut AuthModel,
     polkit_prompt: Option<&PolkitPromptState>,
     screenshot_select: Option<&ScreenshotSelectState>,
@@ -2281,7 +2325,7 @@ pub fn render_overlay_buffer(
             let h = layout.launcher.size.h.max(1);
             let mut pixels = vec![0u8; (w * h * 4) as usize];
             let mut canvas = Canvas::new(w, h, &mut pixels);
-            let m = LaunchpadMetrics::compute(w as f32, h as f32);
+            let m = LauncherGridMetrics::compute(w as f32, h as f32);
             let white = Color::from_rgb_hex(0xFFFFFF);
 
             // Search Pill (circular capsule with inner depth gradient, clear badge, and specular rim)
@@ -2346,10 +2390,10 @@ pub fn render_overlay_buffer(
                 );
             }
 
-            if let Some(folder_idx) = launchpad_folder_open {
-                if let Some(LaunchpadItem::Folder { title, entries }) = launchpad_items.get(folder_idx) {
+            if let Some(folder_idx) = launcher_folder_open {
+                if let Some(LauncherGridItem::Folder { title, entries }) = launcher_items.get(folder_idx) {
                     canvas.fill_rounded_rect(0.0, 0.0, w as f32, h as f32, 0.0, Color::from_rgba8(0, 0, 0, 76));
-                    let fcols = m.cols.min(4).max(2);
+                    let fcols = m.cols.clamp(2, 4);
                     let frows = entries.len().div_ceil(fcols).max(1);
                     let fw = (fcols as f32 * 112.0 + 48.0).min(w as f32 - 48.0);
                     let fh = (frows as f32 * 104.0 + 92.0).min(h as f32 - 120.0);
@@ -2362,32 +2406,32 @@ pub fn render_overlay_buffer(
                         let c = idx % fcols;
                         let cell_x = fx + 24.0 + c as f32 * 112.0;
                         let cell_y = fy + 64.0 + r as f32 * 104.0;
-                        draw_launchpad_app_cell(&mut canvas, fonts, cell_x, cell_y, 108.0, 98.0, m.icon_sz.min(56.0), app, ui);
+                        draw_launcher_app_cell(&mut canvas, fonts, cell_x, cell_y, 108.0, 98.0, m.icon_sz.min(56.0), app, ui);
                     }
                     let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
                     return Some((Rect::new(0.0, 0.0, w as f32, h as f32), buf));
                 }
             }
 
-            let total_pages = launchpad_items.len().div_ceil(m.per_page).max(1);
-            let cur_page = launchpad_page.min(total_pages - 1);
+            let total_pages = launcher_items.len().div_ceil(m.per_page).max(1);
+            let cur_page = launcher_page.min(total_pages - 1);
             let start = cur_page * m.per_page;
 
-            if launchpad_items.is_empty() {
+            if launcher_items.is_empty() {
                 let msg = "No matching applications";
                 let mw = fonts.measure_width(msg, 15.0);
                 canvas.draw_text(fonts, msg, (w as f32 - mw) * 0.5, h as f32 * 0.45, 15.0, white.with_alpha(0.65));
             } else {
-                for (i, item) in launchpad_items.iter().skip(start).take(m.per_page).enumerate() {
+                for (i, item) in launcher_items.iter().skip(start).take(m.per_page).enumerate() {
                     let r = i / m.cols;
                     let c = i % m.cols;
                     let tx = m.start_x + c as f32 * (m.cell_w + m.gap);
                     let ty = m.start_y + r as f32 * (m.cell_h + m.gap);
                     match item {
-                        LaunchpadItem::App(entry) => {
-                            draw_launchpad_app_cell(&mut canvas, fonts, tx, ty, m.cell_w, m.cell_h, m.icon_sz, entry, ui);
+                        LauncherGridItem::App(entry) => {
+                            draw_launcher_app_cell(&mut canvas, fonts, tx, ty, m.cell_w, m.cell_h, m.icon_sz, entry, ui);
                         }
-                        LaunchpadItem::Folder { title, entries } => {
+                        LauncherGridItem::Folder { title, entries } => {
                             let hovered = ui.pointer_x >= tx
                                 && ui.pointer_x <= tx + m.cell_w
                                 && ui.pointer_y >= ty
@@ -3318,7 +3362,8 @@ fn wrap_two_lines(fonts: &mut FontCache, text: &str, max_w: f32, size: f32) -> (
     (l1, l2)
 }
 
-fn draw_launchpad_app_cell(
+#[allow(clippy::too_many_arguments)]
+fn draw_launcher_app_cell(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
     tx: f32,
@@ -3749,7 +3794,7 @@ pub fn render_notification_toast(
 
     let a = fade_alpha.clamp(0.0, 1.0);
     if a < 0.995 {
-        for px in pixels.chunks_exact_mut(4) {
+        for px in pixels.as_chunks_mut::<4>().0 {
             px[0] = (px[0] as f32 * a).round() as u8;
             px[1] = (px[1] as f32 * a).round() as u8;
             px[2] = (px[2] as f32 * a).round() as u8;

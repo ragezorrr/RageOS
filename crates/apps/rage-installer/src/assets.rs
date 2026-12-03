@@ -132,7 +132,7 @@ impl AssetCache {
     pub fn theme_icon(&self, logical_name: &str, size_px: i32) -> Option<PremulImage> {
         let candidates: &[&str] = match logical_name {
             "preferences-desktop-locale" => &["preferences-desktop-locale", "locale"],
-            "drive-harddisk" => &["drive-harddisk", "rage-disks", "gnome-disks"],
+            "drive-harddisk" => &["drive-harddisk", "rage-disks", "drive-harddisk-system"],
             "drive-harddisk-usb" => &[
                 "drive-harddisk-usb",
                 "drive-removable-media",

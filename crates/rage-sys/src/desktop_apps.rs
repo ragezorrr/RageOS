@@ -141,7 +141,7 @@ pub fn applications_fingerprint() -> u64 {
             continue;
         };
         1u8.hash(&mut hasher);
-        if let Ok(mtime) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))) {
+        if let Ok(mtime) = meta.modified().and_then(|t| t.duration_since(UNIX_EPOCH).map_err(std::io::Error::other)) {
             mtime.as_secs().hash(&mut hasher);
             mtime.subsec_nanos().hash(&mut hasher);
         }
@@ -215,7 +215,7 @@ pub fn scan_applications() -> Vec<DesktopEntry> {
     }
 
     let mut list: Vec<_> = seen.into_values().collect();
-    list.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    list.sort_by_key(|a| a.name.to_lowercase());
     list
 }
 

@@ -650,7 +650,7 @@ fn render_offscreen_png(path: &str, view_name: &str, dark: bool) {
 
     // BGRA -> RGBA for PNG export
     let mut rgba = vec![0u8; pixels.len()];
-    for (src, dst) in pixels.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+    for (src, dst) in pixels.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0) {
         dst[0] = src[2];
         dst[1] = src[1];
         dst[2] = src[0];

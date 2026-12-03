@@ -2801,6 +2801,7 @@ pub(crate) fn hit_test_context_menu(
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_context_menu_items(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -2817,6 +2818,7 @@ fn draw_context_menu_items(
 }
 
 /// Renders context menu items using a precomputed hovered item index.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_context_menu_items_hovered(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -2945,7 +2947,7 @@ pub(crate) fn draw_context_menu_shell(
 }
 
 /// Renders a standalone floating context menu card with soft drop shadow for `xdg_popup` surfaces.
-#[allow(dead_code)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub(crate) fn draw_context_menu_popup(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -3100,7 +3102,7 @@ fn hit_press_popups(
                 value: ActionValue::Bool(false),
             });
             res.needs_redraw = true;
-            return true;
+            true
         }
         Widget::ComboBox {
             rect,
@@ -3131,7 +3133,7 @@ fn hit_press_popups(
                 value: ActionValue::Bool(false),
             });
             res.needs_redraw = true;
-            return true;
+            true
         }
         Widget::ScrollArea { children, .. }
         | Widget::Card { children, .. }
@@ -3496,7 +3498,6 @@ fn hit_press_node(
                 value: ActionValue::Index(idx),
             });
             res.needs_redraw = true;
-            return true;
         }
         Widget::ComboBox {
             rect,
@@ -3736,8 +3737,10 @@ mod tests {
     #[test]
     fn combobox_flips_upward_near_bottom_and_dismisses_outside() {
         let theme = RageTheme::default();
-        let mut ui = UiInteraction::default();
-        ui.viewport_height = 240.0;
+        let mut ui = UiInteraction {
+            viewport_height: 240.0,
+            ..UiInteraction::default()
+        };
         let combo_rect = Rect::new(20.0, 190.0, 180.0, 32.0);
         let options = vec!["Alpha".into(), "Beta".into(), "Gamma".into()];
         let pop = combobox_popup_rect(combo_rect, options.len(), ui.viewport_height);
@@ -3995,9 +3998,11 @@ mod tests {
         assert!(!caret_blink_visible(t0 + std::time::Duration::from_millis(1050), t0));
         assert!(caret_blink_visible(t0 + std::time::Duration::from_millis(1060), t0));
 
-        let mut ui = UiInteraction::default();
-        ui.caret_epoch = t0;
-        ui.now = t0 + std::time::Duration::from_millis(200);
+        let mut ui = UiInteraction {
+            caret_epoch: t0,
+            now: t0 + std::time::Duration::from_millis(200),
+            ..UiInteraction::default()
+        };
         assert!(ui.caret_visible());
         ui.now = t0 + std::time::Duration::from_millis(600);
         assert!(!ui.caret_visible());
@@ -4058,7 +4063,7 @@ mod tests {
             let out_w = cw * scale;
             let out_h = (ch * states.len() as i32 + gap * (states.len() as i32 - 1)) * scale;
             let mut rgba = vec![0u8; (out_w * out_h * 4) as usize];
-            for c in rgba.chunks_exact_mut(4) {
+            for c in rgba.as_chunks_mut::<4>().0 {
                 c.copy_from_slice(&[20, 20, 24, 255]);
             }
             for (idx, (_, checked, held, mid)) in states.iter().enumerate() {
@@ -4130,8 +4135,10 @@ mod tests {
         let w = 240_i32;
         let h = 210_i32;
         let mut buf = vec![0u8; (w * h * 4) as usize];
-        let mut light_theme = RageTheme::default();
-        light_theme.mode = ThemeMode::Light;
+        let light_theme = RageTheme {
+            mode: ThemeMode::Light,
+            ..RageTheme::default()
+        };
         {
             let mut canvas = Canvas::new(w, h, &mut buf);
             canvas.clear(Color::from_rgba8(245, 245, 248, 255));
@@ -4181,8 +4188,10 @@ mod tests {
                     let mut bg_c = Canvas::new(cw, ch, &mut cell);
                     bg_c.clear(Color::from_rgba8(245, 245, 248, 255));
                 }
-                let mut t = RageTheme::default();
-                t.mode = if dark { ThemeMode::Dark } else { ThemeMode::Light };
+                let t = RageTheme {
+                    mode: if dark { ThemeMode::Dark } else { ThemeMode::Light },
+                    ..RageTheme::default()
+                };
                 let hover_y = if dark { 24.0 + 6.0 + 10.0 } else { 24.0 + 6.0 + 116.0 + 10.0 };
                 {
                     let mut c = Canvas::new(cw, ch, &mut cell);

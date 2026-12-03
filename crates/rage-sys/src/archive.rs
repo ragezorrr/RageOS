@@ -309,6 +309,7 @@ fn walk_source_recursive(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn write_local_header<W: Write>(
     w: &mut W,
     flags: u16,
@@ -1017,7 +1018,7 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let mut updates = 0usize;
-        let zip_path = compress_to_zip(&[proj.clone()], &root, &cancel, |_| {
+        let zip_path = compress_to_zip(std::slice::from_ref(&proj), &root, &cancel, |_| {
             updates += 1;
         })
         .unwrap();

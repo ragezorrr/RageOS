@@ -153,7 +153,7 @@ impl IconKind {
             Self::Clock => &["rage-clock", "preferences-system-time"],
             Self::Stopwatch => &["stopwatch-symbolic", "preferences-system-time"],
             Self::Timer => &["alarm-symbolic", "preferences-system-time"],
-            Self::Disks => &["rage-disks", "gnome-disks"],
+            Self::Disks => &["rage-disks", "drive-harddisk-system", "drive-harddisk"],
             Self::DriveRemovable => &["drive-removable-media", "drive-harddisk"],
             Self::Store => &["rage-store", "system-software-install"],
             Self::Trash => &["user-trash", "rage-trash"],
@@ -807,7 +807,7 @@ mod tests {
             let mut pixels = vec![0u8; 24 * 24 * 4];
             let mut canvas = Canvas::new(24, 24, &mut pixels);
             draw_glyph_icon(&mut canvas, 12.0, 12.0, 14.0, kind, Color::from_rgb_hex(0xFFFFFF));
-            let opaque = pixels.chunks_exact(4).filter(|p| p[3] > 20).count();
+            let opaque = pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 20).count();
             assert!(opaque >= 12, "{kind:?} glyph painted too few pixels ({opaque})");
             assert!(
                 opaque < 24 * 24 / 2,
@@ -837,9 +837,9 @@ mod tests {
             assert!(!names.is_empty(), "{kind:?} should map to symbolic SVG");
             let img = load_cached_icon_arc(names, 16, Some(tint))
                 .unwrap_or_else(|| panic!("{kind:?} failed to load symbolic SVG {names:?}"));
-            let active_px = img.data.chunks_exact(4).filter(|p| p[3] > 16).count();
+            let active_px = img.data.as_chunks::<4>().0.iter().filter(|p| p[3] > 16).count();
             assert!(
-                active_px >= 24 && active_px < 16 * 16,
+                (24..16 * 16).contains(&active_px),
                 "{kind:?} SVG rasterized unexpected pixel count {active_px}"
             );
         }

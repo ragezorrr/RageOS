@@ -463,7 +463,7 @@ fn render_discover_view(
     let mut y = vp.y + 14.0 - vm.scroll_y;
     let start_y = y;
 
-    // Hero Spotlight Card
+    // Hero Featured Card
     let hero = Rect::new(x, y, inner_w, 154.0);
     canvas.fill_continuous_gradient(
         hero.x,
@@ -646,6 +646,7 @@ fn render_discover_view(
     (y - start_y) + 28.0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_category_view(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -831,13 +832,14 @@ fn render_curated_grid(
         }
     }
 
-    let rows = (apps.len() + cols - 1) / cols;
+    let rows = apps.len().div_ceil(cols);
     if rows > 0 {
         y += rows as f32 * (card_h + gap) - gap;
     }
     y
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_search_view(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -1055,6 +1057,7 @@ fn render_installed_view(
     (y - start_y) + 28.0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_updates_view(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -1549,6 +1552,7 @@ fn render_package_row(
     y + 76.0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_detail_view(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,

@@ -156,7 +156,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 continue;
             }
         }
-        if let Err(err) = init_gpu(&mut runtime, &loop_handle, dev_id as u64, &path) {
+        if let Err(err) = init_gpu(&mut runtime, &loop_handle, dev_id, &path) {
             warn!(?path, ?err, "Skipping DRM device");
         }
     }
@@ -166,6 +166,11 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             smithay::utils::Point::from((out_sz.w as f64 * 0.5, out_sz.h as f64 * 0.5));
         runtime.state.launch_greeter(&runtime.socket_name);
     }
+
+    // Wake immediately on background D-Bus/watcher/clipboard notifications
+    let (wake_ping, wake_source) = calloop::ping::make_ping()?;
+    runtime.state.attach_wake_ping(wake_ping);
+    loop_handle.insert_source(wake_source, |_, _, _| {})?;
 
     // Wake immediately when existing Wayland clients send requests
     if let Ok(wayland_fd) = runtime.display.backend().poll_fd().try_clone_to_owned() {
@@ -245,12 +250,12 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let lh_udev = loop_handle.clone();
     loop_handle.insert_source(udev, move |event, _, rt| match event {
         UdevEvent::Added { device_id, path } => {
-            if let Err(err) = init_gpu(rt, &lh_udev, device_id as u64, &path) {
+            if let Err(err) = init_gpu(rt, &lh_udev, device_id, &path) {
                 warn!(?path, ?err, "Failed to initialize hotplugged GPU");
             }
         }
         UdevEvent::Removed { device_id } => {
-            if let Some(gpu) = rt.gpus.remove(&(device_id as u64)) {
+            if let Some(gpu) = rt.gpus.remove(&device_id) {
                 for surf in gpu.surfaces.into_values() {
                     rt.state.space.unmap_output(&surf.output);
                 }
@@ -273,7 +278,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let dispatch_timeout = if force_render || prev_animated || any_vblank_pending {
             Duration::from_millis(16)
         } else {
-            Duration::from_millis(50)
+            runtime.state.shell.next_idle_timeout()
         };
         if event_loop
             .dispatch(Some(dispatch_timeout), &mut runtime)
@@ -290,7 +295,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
         runtime.state.poll_theme_sync();
         if runtime.state.take_input_prefs_dirty() {
-            let prefs = runtime.state.theme.prefs.clone();
+            let prefs = runtime.state.theme.prefs;
             for dev in &mut runtime.libinput_devices {
                 apply_libinput_prefs(dev, &prefs);
             }
@@ -516,7 +521,7 @@ fn init_gpu(
         rt.dmabuf_initialized = true;
     }
 
-    let key = dev_id as u64;
+    let key = dev_id;
     loop_handle.insert_source(notifier, move |event, _, rt| match event {
         DrmEvent::VBlank(crtc) => {
             let elapsed_ms = rt.start_time.elapsed().as_millis() as u32;
@@ -912,18 +917,6 @@ fn apply_libinput_prefs(device: &mut input::Device, prefs: &rage_theme::DesktopP
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn maps_pointer_speed_percentage_to_libinput_range() {
-        assert!((pointer_speed_to_libinput_accel(0) + 1.0).abs() < 1e-6);
-        assert!(pointer_speed_to_libinput_accel(50).abs() < 1e-6);
-        assert!((pointer_speed_to_libinput_accel(100) - 1.0).abs() < 1e-6);
-    }
-}
-
 /// Applies HiDPI scale factor and optional `width x height` DRM modeset to active outputs.
 fn apply_drm_display_prefs(rt: &mut DrmRuntime, mode_req: Option<(i32, i32)>) {
     let scale = rt.state.display_scale();
@@ -977,4 +970,16 @@ fn apply_drm_display_prefs(rt: &mut DrmRuntime, mode_req: Option<(i32, i32)>) {
     }
     rt.state.sync_fractional_scales();
     rt.state.shell.mark_backdrop_dirty();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_pointer_speed_percentage_to_libinput_range() {
+        assert!((pointer_speed_to_libinput_accel(0) + 1.0).abs() < 1e-6);
+        assert!(pointer_speed_to_libinput_accel(50).abs() < 1e-6);
+        assert!((pointer_speed_to_libinput_accel(100) - 1.0).abs() < 1e-6);
+    }
 }

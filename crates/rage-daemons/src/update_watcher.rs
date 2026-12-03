@@ -52,10 +52,11 @@ pub fn spawn_update_watcher(conn: Connection) {
             while let Some(msg) = stream.next().await {
                 if let Ok((id, key)) = msg.body().deserialize::<(u32, String)>() {
                     let expected = *tracked_poll.lock().expect("update notif lock");
-                    if id == expected && key == "open_updates" {
-                        if Command::new("rage-store").arg("--updates").spawn().is_err() {
-                            let _ = Command::new("rage-settings").arg("--software-update").spawn();
-                        }
+                    if id == expected
+                        && key == "open_updates"
+                        && Command::new("rage-store").arg("--updates").spawn().is_err()
+                    {
+                        let _ = Command::new("rage-settings").arg("--software-update").spawn();
                     }
                 }
             }

@@ -769,11 +769,9 @@ impl InstallerApp {
             Step::Welcome | Step::Result => {
                 self.pending_window_op = Some(WindowOp::Close);
             }
-            Step::Disk => {
-                if self.selected_disk().is_some() {
-                    self.manual = true;
-                    self.go(Step::Partition);
-                }
+            Step::Disk if self.selected_disk().is_some() => {
+                self.manual = true;
+                self.go(Step::Partition);
             }
             _ => {}
         }
@@ -1201,6 +1199,7 @@ impl InstallerApp {
 
     // --- Page Painting ---
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_step(
         &mut self,
         step: Step,
@@ -1236,6 +1235,7 @@ impl InstallerApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_page_header(
         &mut self,
         layout: &PageLayout,
@@ -1434,6 +1434,7 @@ impl InstallerApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_disk_page(
         &mut self,
         dx: f32,
@@ -1718,6 +1719,7 @@ impl InstallerApp {
         (fs_col, use_col, format_col, format_w)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_partition_page(
         &mut self,
         dx: f32,
@@ -2096,6 +2098,7 @@ impl InstallerApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_account_page(
         &mut self,
         dx: f32,
@@ -2373,6 +2376,7 @@ impl InstallerApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_timezone_page(
         &mut self,
         dx: f32,
@@ -3835,7 +3839,7 @@ fn render_offscreen_png(
     }
     // Convert premultiplied BGRA to straight RGBA for PNG encoding
     let mut rgba = vec![0u8; bgra.len()];
-    for (src, dst) in bgra.chunks_exact(4).zip(rgba.chunks_exact_mut(4)) {
+    for (src, dst) in bgra.as_chunks::<4>().0.iter().zip(rgba.as_chunks_mut::<4>().0) {
         let a = src[3];
         if a == 0 {
             dst.copy_from_slice(&[0, 0, 0, 0]);

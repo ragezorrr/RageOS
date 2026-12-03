@@ -303,10 +303,7 @@ impl PartitionPlan {
         if part.mount_point == MOUNT_BIOS_BOOT {
             fs_type.clear();
         }
-        if part.is_new() {
-            part.fs_type = fs_type;
-            part.format = !part.fs_type.is_empty();
-        } else if format && !part.mount_point.is_empty() {
+        if part.is_new() || (format && !part.mount_point.is_empty()) {
             part.fs_type = fs_type;
             part.format = !part.fs_type.is_empty();
         } else {

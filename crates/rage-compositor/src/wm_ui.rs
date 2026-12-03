@@ -258,6 +258,7 @@ impl OverviewLayout {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_overview_buffer(
     output_w: f32,
     output_h: f32,
@@ -657,6 +658,7 @@ pub fn render_not_responding_buffer(
     (r, buf)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_frosted_action_pill(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -708,6 +710,7 @@ fn draw_frosted_action_pill(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_solid_action_pill(
     canvas: &mut Canvas<'_>,
     fonts: &mut FontCache,
@@ -972,6 +975,7 @@ impl WifiModalLayout {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn render_wifi_modal_buffer(
     output_w: f32,
     output_h: f32,

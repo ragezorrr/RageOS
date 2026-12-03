@@ -432,7 +432,7 @@ pub fn spawn_polkit_agent(bridge: Arc<PolkitBridge>) {
         return;
     }
     std::thread::spawn(move || {
-        let _ = futures_lite::future::block_on(async move {
+        let () = futures_lite::future::block_on(async move {
             let Ok(builder) = Builder::system() else {
                 warn!("System D-Bus unavailable; skipping Polkit agent registration");
                 return;

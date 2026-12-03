@@ -12,6 +12,9 @@ use rage_theme::Color;
 
 use crate::media::PremulImage;
 
+const MAX_CACHED_GLYPHS: usize = 8192;
+const MAX_TABULAR_ADVANCES: usize = 128;
+
 /// Rasterized glyph cache entry.
 #[derive(Debug, Clone)]
 struct CachedGlyph {
@@ -228,6 +231,9 @@ impl FontCache {
         if !self.glyphs.contains_key(&key) {
             let font = self.pick_font(px_size, weight_kind)?;
             let (metrics, bitmap) = font.rasterize(ch, px_size);
+            if self.glyphs.len() >= MAX_CACHED_GLYPHS {
+                self.glyphs.clear();
+            }
             self.glyphs.insert(key, CachedGlyph { metrics, bitmap });
         }
         self.glyphs.get(&key)
@@ -245,6 +251,9 @@ impl FontCache {
                 .fold(0.0_f32, f32::max),
             None => px_size * 0.58,
         };
+        if self.tabular_digit_advance.len() >= MAX_TABULAR_ADVANCES {
+            self.tabular_digit_advance.clear();
+        }
         self.tabular_digit_advance.insert(key, max_w);
         max_w
     }
@@ -362,7 +371,7 @@ impl<'a> Canvas<'a> {
 
     pub fn clear(&mut self, color: Color) {
         let px = encode_argb8888(color);
-        for chunk in self.pixels.chunks_exact_mut(4) {
+        for chunk in self.pixels.as_chunks_mut::<4>().0 {
             chunk.copy_from_slice(&px);
         }
     }
@@ -606,8 +615,9 @@ impl<'a> Canvas<'a> {
                 b = (b * trans.2) * (1.0 - mix_a) + tint.b * mix_a;
 
                 if depth < band + 1.0 {
-                    let key = (-0.7071 * nx - 0.7071 * ny).clamp(0.0, 1.0);
-                    let fill = (0.7071 * nx + 0.7071 * ny).clamp(0.0, 1.0);
+                    let diag = std::f32::consts::FRAC_1_SQRT_2;
+                    let key = (-diag * nx - diag * ny).clamp(0.0, 1.0);
+                    let fill = (diag * nx + diag * ny).clamp(0.0, 1.0);
                     let dir = 0.28 + 0.72 * key.max(0.65 * fill);
                     let line = (1.0 + d / 1.35).clamp(0.0, 1.0);
                     let sharp = line.powf(1.55);
@@ -644,6 +654,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_rect_shaped(
         &mut self,
         x: f32,
@@ -710,7 +721,7 @@ impl<'a> Canvas<'a> {
                     let row_start = ((py * self.width + fast_l) * 4) as usize;
                     let row_end = ((py * self.width + fast_r + 1) * 4) as usize;
                     if row_end <= self.pixels.len() {
-                        for chunk in self.pixels[row_start..row_end].chunks_exact_mut(4) {
+                        for chunk in self.pixels[row_start..row_end].as_chunks_mut::<4>().0 {
                             chunk.copy_from_slice(&solid_px);
                         }
                     }
@@ -751,6 +762,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draws an anti-aliased circular rounded border ring.
+    #[allow(clippy::too_many_arguments)]
     pub fn stroke_rounded_rect(
         &mut self,
         x: f32,
@@ -765,6 +777,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draws an anti-aliased continuous superellipse border ring.
+    #[allow(clippy::too_many_arguments)]
     pub fn stroke_continuous_rect(
         &mut self,
         x: f32,
@@ -778,6 +791,7 @@ impl<'a> Canvas<'a> {
         self.stroke_rect_shaped(x, y, w, h, radius, thickness, true, color);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn stroke_rect_shaped(
         &mut self,
         x: f32,
@@ -956,7 +970,7 @@ impl<'a> Canvas<'a> {
                     let row_start = ((py * self.width + fast_l) * 4) as usize;
                     let row_end = ((py * self.width + fast_r + 1) * 4) as usize;
                     if row_end <= self.pixels.len() {
-                        for chunk in self.pixels[row_start..row_end].chunks_exact_mut(4) {
+                        for chunk in self.pixels[row_start..row_end].as_chunks_mut::<4>().0 {
                             chunk.copy_from_slice(&solid_px);
                         }
                     }
@@ -996,6 +1010,7 @@ impl<'a> Canvas<'a> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_dual_pill_sdf(
         &mut self,
         bx0: f32,
@@ -1174,6 +1189,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draws an anti-aliased rounded rectangle with a vertical gradient.
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_rounded_gradient(
         &mut self,
         x: f32,
@@ -1188,6 +1204,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draws an anti-aliased continuous superellipse rectangle with a vertical gradient.
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_continuous_gradient(
         &mut self,
         x: f32,
@@ -1201,6 +1218,7 @@ impl<'a> Canvas<'a> {
         self.fill_gradient_shaped(x, y, w, h, radius, true, top_color, bottom_color);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn fill_gradient_shaped(
         &mut self,
         x: f32,
@@ -1275,7 +1293,7 @@ impl<'a> Canvas<'a> {
                     let row_start = ((py * self.width + fast_l) * 4) as usize;
                     let row_end = ((py * self.width + fast_r + 1) * 4) as usize;
                     if row_end <= self.pixels.len() {
-                        for chunk in self.pixels[row_start..row_end].chunks_exact_mut(4) {
+                        for chunk in self.pixels[row_start..row_end].as_chunks_mut::<4>().0 {
                             chunk.copy_from_slice(&solid_px);
                         }
                     }
@@ -1570,8 +1588,14 @@ impl<'a> Canvas<'a> {
                         n += 1;
                     }
                 }
-                if n > 0 {
-                    let (b, g, r, a) = ((sb / n) as u8, (sg / n) as u8, (sr / n) as u8, (sa / n) as u8);
+                if let Some(cnt) = std::num::NonZeroU32::new(n) {
+                    let cnt = cnt.get();
+                    let (b, g, r, a) = (
+                        (sb / cnt) as u8,
+                        (sg / cnt) as u8,
+                        (sr / cnt) as u8,
+                        (sa / cnt) as u8,
+                    );
                     for py in by..be_y {
                         for px in bx..be_x {
                             let i = ((py * self.width + px) * 4) as usize;
@@ -1818,6 +1842,7 @@ impl<'a> Canvas<'a> {
     }
 
     #[inline]
+    #[allow(clippy::too_many_arguments)]
     fn blend_premul_pixel(&mut self, x: i32, y: i32, pb: u8, pg: u8, pr: u8, pa: u8, cov: f32) {
         if x < self.clip.0
             || y < self.clip.1
@@ -1896,6 +1921,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Blits a premultiplied image cropped inside an anti-aliased continuous superellipse rectangle.
+    #[allow(clippy::too_many_arguments)]
     pub fn fill_image_rounded(
         &mut self,
         x: f32,
@@ -2093,6 +2119,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draws a soft external drop shadow around a capsule/rounded-pill without darkening its transparent interior.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_outer_pill_shadow(
         &mut self,
         x: f32,
@@ -2195,6 +2222,7 @@ impl<'a> Canvas<'a> {
     }
 
     /// Draws UTF-8 text with tabular (`tnum`) fixed-width numerals for jitter-free clocks & metrics.
+    #[allow(clippy::too_many_arguments)]
     pub fn draw_text_tabular(
         &mut self,
         fonts: &mut FontCache,
@@ -2217,6 +2245,7 @@ impl<'a> Canvas<'a> {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn draw_text_internal(
         &mut self,
         fonts: &mut FontCache,

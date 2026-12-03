@@ -2026,6 +2026,7 @@ dependencies = [
  "futures-lite",
  "image",
  "rage-proto",
+ "rage-sys",
  "rage-theme",
  "resvg",
  "smithay-client-toolkit",

@@ -313,7 +313,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let exit_flag = Arc::new(AtomicBool::new(false));
     let service_flag = exit_flag.clone();
     std::thread::spawn(move || {
-        let _ = futures_lite::future::block_on(async move {
+        let () = futures_lite::future::block_on(async move {
             let Ok(builder) = Builder::session() else {
                 return;
             };

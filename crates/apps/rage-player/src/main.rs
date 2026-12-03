@@ -39,8 +39,10 @@ impl Drop for PlayerApp {
 
 impl PlayerApp {
     fn open(path: Option<PathBuf>) -> Self {
-        let mut theme = RageTheme::default();
-        theme.mode = ThemeMode::Dark;
+        let theme = RageTheme {
+            mode: ThemeMode::Dark,
+            ..RageTheme::default()
+        };
         let status = match &path {
             Some(p) => format!("Ready: {}", p.file_name().and_then(|s| s.to_str()).unwrap_or("Media")),
             None => "Drop or pass a video/audio file path to play".into(),

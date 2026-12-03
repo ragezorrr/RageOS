@@ -2,67 +2,60 @@ use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     process::Command,
-    sync::{mpsc, Arc, Mutex},
+    sync::{mpsc, Arc},
     time::{Duration, Instant, UNIX_EPOCH},
 };
 
 use rage_sys::{
     audio::{get_sink_volume, set_sink_mute, set_sink_volume, set_source_mute},
     dbus_clients::{
-        send_mpris_command, set_bluetooth_powered_dbus, set_wifi_enabled_dbus, system_bus,
-        NetworkManagerProxy,
+        connect_wifi_network_dbus, dispatch_power_profile, get_power_profile_dbus,
+        send_mpris_command, set_bluetooth_powered_dbus, set_wifi_enabled_dbus,
     },
     desktop_apps::{applications_fingerprint, scan_applications, search_applications, DesktopEntry},
     system_info::{
-        current_clock_label, current_clock_label_fmt, current_date_and_time, current_username,
-        is_live_session, list_backlights, list_local_users, read_battery_info,
-        read_network_bar_status, set_backlight_ratio, verify_user_password, BacklightDevice,
+        current_clock_label_fmt, current_date_and_time, is_live_session, list_backlights,
+        list_local_users, set_backlight_ratio, verify_user_password, BacklightDevice,
         BatteryInfo, NetworkBarStatus,
     },
     trash::{empty_trash, list_trash},
 };
 use rage_proto::NotificationRecord;
-use rage_theme::{Color, DockStyle, RageTheme, ThemeMode, WallpaperFill};
+use rage_theme::{DockStyle, RageTheme, ThemeMode};
 use rage_ui::{
-    clipboard_set_png_file, image_dimensions, load_image_file, load_wallpaper_file,
-    resolve_asset_path, AuthModel, FontCache, IconKind, PremulImage, Rect, UiInteraction,
+    clipboard_set_png_file, image_dimensions, load_image_file, AuthModel, FontCache, IconKind,
+    PremulImage, Rect, UiInteraction,
 };
 use smithay::{
-    backend::{
-        allocator::Fourcc,
-        renderer::{
-            element::{
-                memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
-                surface::WaylandSurfaceRenderElement,
-                Id, Kind,
-            },
-            gles::{element::PixelShaderElement, GlesPixelProgram, GlesRenderer, Uniform},
-            utils::CommitCounter,
+    backend::renderer::{
+        element::{
+            memory::{MemoryRenderBuffer, MemoryRenderBufferRenderElement},
+            Id, Kind,
         },
+        gles::{element::PixelShaderElement, GlesRenderer, Uniform},
+        utils::CommitCounter,
     },
-    desktop::space::SpaceRenderElements,
     input::{
         keyboard::{keysyms, Keysym},
         pointer::CursorImageStatus,
     },
-    reexports::wayland_server::Resource,
     render_elements,
-    utils::{Logical, Physical, Point, Rectangle, Size, Transform},
+    utils::{Logical, Point, Rectangle, Size},
 };
 
 use crate::{
     cursor::{CursorShape, CursorTheme},
     shaders::{BackdropTextures, BlurPipeline, BlurredGlassElement, ShellShaders},
     shell_ui::{
-        build_nc_display_entries, compute_dock_mag_layout, compute_notification_body_and_height,
-        format_relative_notif_time, hit_test_region_handle, region_capture_pill_rect,
-        render_dock_buffer, render_notification_toast, render_osd_capsule, render_overlay_buffer,
-        render_popup_menu_buffer, render_screenshot_preview_card, render_topbar_buffer,
-        render_topbar_scrim, ControlCenterRegions, LaunchpadMetrics, NcDisplayEntry, NcRegionEntry,
-        NotificationCenterRegions, PolkitDialogRegions, ScreenshotPreviewRegions,
-        ScreenshotToolbarRegions, ToastHitRegions, TopBarRegions, DOCK_HORIZ_OVERHANG,
-        DOCK_TOOLTIP_HEADROOM, TOAST_WIDTH,
+        compute_dock_mag_layout, compute_notification_body_and_height, format_relative_notif_time,
+        hit_test_region_handle, region_capture_pill_rect, render_dock_buffer_into, render_notification_toast,
+        render_osd_capsule, render_overlay_buffer, render_popup_menu_buffer,
+        render_screenshot_preview_card, render_topbar_buffer_into, ControlCenterRegions,
+        LauncherGridMetrics, NcRegionEntry, NotificationCenterRegions, PolkitDialogRegions,
+        ScreenshotPreviewRegions, ScreenshotToolbarRegions, ToastHitRegions, TopBarRegions,
+        DOCK_HORIZ_OVERHANG, DOCK_TOOLTIP_HEADROOM, TOAST_WIDTH,
     },
+    state::WakeSignal,
     wm_ui::{
         render_clipboard_buffer, render_confirm_dialog_buffer, render_not_responding_buffer,
         render_overview_buffer, render_power_splash_buffer, render_switcher_buffer,
@@ -72,874 +65,29 @@ use crate::{
         SwitcherLayout, WifiModalLayout, WifiPasswordState,
     },
 };
+
+mod dock;
+mod types;
+mod wallpaper;
+mod workers;
 #[cfg(test)]
-use crate::wm_ui::render_power_splash_pixels;
-#[cfg(test)]
-use crate::shell_ui::dock_slot_magnification;
+mod tests;
+
+pub use types::*;
+pub use workers::{spawn_app_command, spawn_app_with_args};
+
+use dock::{dock_slot_key, load_pinned_apps};
+use wallpaper::load_user_avatar_image;
+use workers::{
+    scan_wifi_networks_nmcli, spawn_backlight_worker, spawn_network_watcher,
+    spawn_power_watcher, spawn_volume_worker,
+};
 
 render_elements! {
     pub ShellRenderElement<=GlesRenderer>;
     Frosted=BlurredGlassElement,
     Glass=PixelShaderElement,
     Ui=MemoryRenderBufferRenderElement<GlesRenderer>,
-}
-
-/// Interactive shell overlay currently open on top of the desktop.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ActiveOverlay {
-    #[default]
-    None,
-    Launcher,
-    ControlCenter,
-    NotificationCenter,
-    LockScreen,
-    PolkitAuth,
-    ScreenshotSelect,
-    WindowSwitcher,
-    Overview,
-    ClipboardHistory,
-    NotResponding,
-    ConfirmDialog,
-    WifiPassword,
-    PowerSplash,
-}
-
-/// Interactive capture target mode inside `ActiveOverlay::ScreenshotSelect`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScreenshotSelectMode {
-    Region,
-    Window,
-}
-
-/// Destination policy chosen inside the compositor screenshot HUD.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ScreenshotSaveTarget {
-    #[default]
-    FileAndClipboard,
-    ClipboardOnly,
-    FileOnly,
-}
-
-/// Drag / resize handle around a locked `ScreenshotSelectMode::Region` selection box.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RegionHandle {
-    Move,
-    TopLeft,
-    Top,
-    TopRight,
-    Left,
-    Right,
-    BottomLeft,
-    Bottom,
-    BottomRight,
-}
-
-/// Live UI state for native interactive Region / Window screenshot selection.
-#[derive(Debug, Clone)]
-pub struct ScreenshotSelectState {
-    pub mode: ScreenshotSelectMode,
-    pub dest_path: String,
-    pub include_pointer: bool,
-    pub delay_secs: u8,
-    pub save_target: ScreenshotSaveTarget,
-    pub suppress_preview_card: bool,
-    pub drag_start: Option<(f32, f32)>,
-    pub drag_current: Option<(f32, f32)>,
-    pub locked_rect: Option<Rect>,
-    pub active_handle: Option<(RegionHandle, (f32, f32), Rect)>,
-    pub hovered_handle: Option<RegionHandle>,
-    pub last_box_click: Option<Instant>,
-    pub hovered_window_rect: Option<Rect>,
-    pub hovered_window_key: Option<u64>,
-    pub hovered_window_title: Option<String>,
-    pub countdown_until: Option<Instant>,
-    pub countdown_last_rem: u8,
-    pub countdown_crop: Option<Rect>,
-    pub countdown_window_key: Option<u64>,
-}
-
-impl ScreenshotSelectState {
-    /// Returns the normalized drag rectangle clamped to output bounds when at least 2x2 logical px.
-    pub fn selection_rect(&self, max_w: f32, max_h: f32) -> Option<Rect> {
-        let (a, b) = (self.drag_start?, self.drag_current?);
-        let x0 = a.0.min(b.0).clamp(0.0, max_w);
-        let y0 = a.1.min(b.1).clamp(0.0, max_h);
-        let x1 = a.0.max(b.0).clamp(0.0, max_w);
-        let y1 = a.1.max(b.1).clamp(0.0, max_h);
-        let w = x1 - x0;
-        let h = y1 - y0;
-        if w >= 2.0 && h >= 2.0 {
-            Some(Rect::new(x0, y0, w, h))
-        } else {
-            None
-        }
-    }
-
-    /// Returns either the confirmed locked adjustment box or the in-progress drag box.
-    pub fn active_region_rect(&self, max_w: f32, max_h: f32) -> Option<Rect> {
-        self.locked_rect.or_else(|| self.selection_rect(max_w, max_h))
-    }
-
-    fn apply_handle_drag(&mut self, px: f32, py: f32, max_w: f32, max_h: f32) {
-        let Some((handle, origin, base)) = self.active_handle else {
-            return;
-        };
-        let min_sz = 12.0_f32;
-        let dx = px - origin.0;
-        let dy = py - origin.1;
-        let mut x0 = base.x;
-        let mut y0 = base.y;
-        let mut x1 = base.x + base.w;
-        let mut y1 = base.y + base.h;
-
-        match handle {
-            RegionHandle::Move => {
-                x0 = (base.x + dx).clamp(0.0, (max_w - base.w).max(0.0));
-                y0 = (base.y + dy).clamp(0.0, (max_h - base.h).max(0.0));
-                x1 = x0 + base.w;
-                y1 = y0 + base.h;
-            }
-            RegionHandle::TopLeft => {
-                x0 = (base.x + dx).clamp(0.0, (x1 - min_sz).max(0.0));
-                y0 = (base.y + dy).clamp(0.0, (y1 - min_sz).max(0.0));
-            }
-            RegionHandle::Top => {
-                y0 = (base.y + dy).clamp(0.0, (y1 - min_sz).max(0.0));
-            }
-            RegionHandle::TopRight => {
-                x1 = (x1 + dx).clamp((x0 + min_sz).min(max_w), max_w);
-                y0 = (base.y + dy).clamp(0.0, (y1 - min_sz).max(0.0));
-            }
-            RegionHandle::Left => {
-                x0 = (base.x + dx).clamp(0.0, (x1 - min_sz).max(0.0));
-            }
-            RegionHandle::Right => {
-                x1 = (x1 + dx).clamp((x0 + min_sz).min(max_w), max_w);
-            }
-            RegionHandle::BottomLeft => {
-                x0 = (base.x + dx).clamp(0.0, (x1 - min_sz).max(0.0));
-                y1 = (y1 + dy).clamp((y0 + min_sz).min(max_h), max_h);
-            }
-            RegionHandle::Bottom => {
-                y1 = (y1 + dy).clamp((y0 + min_sz).min(max_h), max_h);
-            }
-            RegionHandle::BottomRight => {
-                x1 = (x1 + dx).clamp((x0 + min_sz).min(max_w), max_w);
-                y1 = (y1 + dy).clamp((y0 + min_sz).min(max_h), max_h);
-            }
-        }
-        self.locked_rect = Some(Rect::new(x0, y0, (x1 - x0).max(min_sz), (y1 - y0).max(min_sz)));
-    }
-
-    fn nudge_locked_rect(&mut self, dx: f32, dy: f32, max_w: f32, max_h: f32) -> bool {
-        let Some(r) = self.locked_rect else {
-            return false;
-        };
-        let nx = (r.x + dx).clamp(0.0, (max_w - r.w).max(0.0));
-        let ny = (r.y + dy).clamp(0.0, (max_h - r.h).max(0.0));
-        self.locked_rect = Some(Rect::new(nx, ny, r.w, r.h));
-        true
-    }
-}
-
-/// Finalized interactive screenshot request handed off to the compositor capture pipeline.
-#[derive(Debug, Clone)]
-pub struct CompletedScreenshotSelection {
-    pub path: String,
-    pub crop: Option<Rect>,
-    pub include_pointer: bool,
-    pub save_target: ScreenshotSaveTarget,
-    pub suppress_preview_card: bool,
-    pub target_window_key: Option<u64>,
-}
-
-/// Floating Quick Screenshot Preview Card shown after a global screenshot completes.
-#[derive(Debug, Clone)]
-pub struct ActiveScreenshotPreview {
-    pub path: PathBuf,
-    pub copied_at: Option<Instant>,
-    pub dims: Option<(u32, u32)>,
-    pub thumbnail: Option<PremulImage>,
-    pub created_at: Instant,
-    pub hovered: bool,
-}
-
-/// Interactive PolicyKit password prompt state rendered over Liquid Glass.
-#[derive(Debug, Clone)]
-pub struct PolkitPromptState {
-    pub cookie: String,
-    pub user: String,
-    pub action_id: String,
-    pub message: String,
-    pub password: String,
-    pub error: Option<String>,
-    pub submitting: bool,
-    pub shake_start: Option<Instant>,
-}
-
-/// Active view inside the Control Center panel.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum ControlCenterSubpanel {
-    #[default]
-    Main,
-    Wifi,
-    Bluetooth,
-    Sound,
-}
-
-/// Launchpad grid entry: standalone application or grouped folder.
-#[derive(Debug, Clone)]
-pub enum LaunchpadItem {
-    App(DesktopEntry),
-    Folder {
-        title: String,
-        entries: Vec<DesktopEntry>,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum DockAction {
-    ToggleLauncher,
-    LaunchOrFocus { app_id: String, exec: String },
-    OpenTrash,
-    Divider,
-}
-
-#[derive(Debug, Clone)]
-pub struct DockSlot {
-    pub rect: Rect,
-    pub icon: IconKind,
-    pub desktop_icon: Option<String>,
-    pub tooltip: String,
-    pub running: bool,
-    pub is_divider: bool,
-    pub action: DockAction,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum PopupAction {
-    LaunchExec(String),
-    FocusApp(String),
-    MinimizeApp(String),
-    QuitApp(String),
-    TogglePinApp(String),
-    TrayMenuEvent {
-        bus_name: String,
-        menu_path: String,
-        item_id: i32,
-    },
-    ActivateTrayOverflow(usize),
-    SetKeyboardLayout(usize),
-    ToggleShowInputName,
-    ToggleBatteryPct,
-    ToggleDnd,
-    ToggleWifi,
-    ConnectWifi(String),
-    SetPowerProfile(String),
-    MinimizeFocused,
-    MaximizeFocused,
-    CloseFocused,
-    ToggleLauncher,
-    OpenOverview,
-    ToggleShowDesktop,
-    OpenClipboardHistory,
-    SwitchWorkspace(usize),
-    ToggleDockAutoHide,
-    ToggleDockMagnify,
-    ToggleDarkMode,
-    EmptyTrash,
-    LockScreen,
-    Sleep,
-    Restart,
-    PowerOff,
-    Logout,
-    Noop,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PowerAction {
-    Sleep,
-    Restart,
-    PowerOff,
-}
-
-#[derive(Debug, Clone)]
-pub struct PopupMenuItem {
-    pub label: String,
-    pub action: PopupAction,
-    pub icon: Option<IconKind>,
-    pub toggle_state: Option<bool>,
-    pub disabled: bool,
-    pub is_separator: bool,
-    pub is_header: bool,
-    pub destructive: bool,
-}
-
-impl PopupMenuItem {
-    pub fn item(label: impl Into<String>, action: PopupAction) -> Self {
-        Self {
-            label: label.into(),
-            action,
-            icon: None,
-            toggle_state: None,
-            disabled: false,
-            is_separator: false,
-            is_header: false,
-            destructive: false,
-        }
-    }
-
-    pub fn toggle(label: impl Into<String>, on: bool, action: PopupAction) -> Self {
-        Self {
-            label: label.into(),
-            action,
-            icon: None,
-            toggle_state: Some(on),
-            disabled: false,
-            is_separator: false,
-            is_header: false,
-            destructive: false,
-        }
-    }
-
-    pub fn with_icon(mut self, icon: IconKind) -> Self {
-        self.icon = Some(icon);
-        self
-    }
-
-    pub fn disabled(label: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            action: PopupAction::Noop,
-            icon: None,
-            toggle_state: None,
-            disabled: true,
-            is_separator: false,
-            is_header: false,
-            destructive: false,
-        }
-    }
-
-    pub fn destructive(label: impl Into<String>, action: PopupAction) -> Self {
-        Self {
-            label: label.into(),
-            action,
-            icon: None,
-            toggle_state: None,
-            disabled: false,
-            is_separator: false,
-            is_header: false,
-            destructive: true,
-        }
-    }
-
-    pub fn header(label: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            action: PopupAction::Noop,
-            icon: None,
-            toggle_state: None,
-            disabled: false,
-            is_separator: false,
-            is_header: true,
-            destructive: false,
-        }
-    }
-
-    pub fn separator() -> Self {
-        Self {
-            label: String::new(),
-            action: PopupAction::Noop,
-            icon: None,
-            toggle_state: None,
-            disabled: false,
-            is_separator: true,
-            is_header: false,
-            destructive: false,
-        }
-    }
-}
-
-/// Shared row height for popup layout, hit-testing, and rendering.
-pub(crate) fn popup_item_height(item: &PopupMenuItem) -> f32 {
-    if item.is_separator {
-        14.0
-    } else if item.is_header {
-        26.0
-    } else {
-        34.0
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct PopupMenu {
-    pub tag: String,
-    pub rect: Rect,
-    pub items: Vec<PopupMenuItem>,
-}
-
-impl PopupMenu {
-    pub fn new(
-        tag: impl Into<String>,
-        x: f32,
-        y: f32,
-        width: f32,
-        output_size: Size<i32, Logical>,
-        items: Vec<PopupMenuItem>,
-    ) -> Self {
-        let h: f32 = 12.0 + items.iter().map(popup_item_height).sum::<f32>();
-        let max_x = (output_size.w as f32 - width - 8.0).max(8.0);
-        let max_y = (output_size.h as f32 - h - 8.0).max(8.0);
-        Self {
-            tag: tag.into(),
-            rect: Rect::new(x.clamp(8.0, max_x), y.clamp(8.0, max_y), width, h),
-            items,
-        }
-    }
-
-    pub fn item_index_at(&self, px: f32, py: f32) -> Option<usize> {
-        if !self.rect.contains(px, py) {
-            return None;
-        }
-        let lx = px - self.rect.x;
-        let ly = py - self.rect.y;
-        let mut y = 6.0;
-        for (idx, item) in self.items.iter().enumerate() {
-            let row_h = popup_item_height(item);
-            if item.is_separator {
-                y += row_h;
-                continue;
-            }
-            let row = Rect::new(6.0, y, self.rect.w - 12.0, row_h);
-            if row.contains(lx, ly) {
-                return if item.is_header || item.disabled { None } else { Some(idx) };
-            }
-            y += row_h;
-        }
-        None
-    }
-
-    pub fn item_at(&self, px: f32, py: f32) -> Option<&PopupMenuItem> {
-        self.item_index_at(px, py).map(|i| &self.items[i])
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct TrayItem {
-    pub service: String,
-    pub bus_name: String,
-    pub object_path: String,
-    pub id: String,
-    pub title: String,
-    pub icon_pixmap: Option<PremulImage>,
-    pub menu_path: Option<String>,
-    pub item_is_menu: bool,
-}
-
-impl PartialEq for TrayItem {
-    fn eq(&self, other: &Self) -> bool {
-        self.service == other.service
-            && self.bus_name == other.bus_name
-            && self.object_path == other.object_path
-            && self.id == other.id
-            && self.title == other.title
-            && self.menu_path == other.menu_path
-            && self.item_is_menu == other.item_is_menu
-            && self.icon_pixmap.as_ref().map(|p| (&p.width, &p.height, &p.data))
-                == other.icon_pixmap.as_ref().map(|p| (&p.width, &p.height, &p.data))
-    }
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub struct TrayClickAction {
-    pub item: TrayItem,
-    pub x: i32,
-    pub y: i32,
-    pub anchor_x: f32,
-    pub is_right_click: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WifiNetworkEntry {
-    pub active: bool,
-    pub ssid: String,
-    pub signal: u8,
-    pub security: String,
-    pub saved: bool,
-}
-
-impl WifiNetworkEntry {
-    pub fn is_secured(&self) -> bool {
-        let s = self.security.trim();
-        !s.is_empty() && s != "--" && !s.eq_ignore_ascii_case("open")
-    }
-}
-
-#[derive(Debug, Clone)]
-struct WifiConnectResult {
-    ssid: String,
-    security: String,
-    ok: bool,
-    error_msg: Option<String>,
-    was_saved_attempt: bool,
-}
-
-#[derive(Debug, Clone)]
-pub struct ShellModel {
-    pub clock_text: String,
-    pub focused_app_name: String,
-    pub focused_app_id: Option<String>,
-    pub username: String,
-    pub battery_pct: u8,
-    pub battery_charging: bool,
-    pub battery_ac_online: bool,
-    pub battery_present: bool,
-    pub battery_status_text: String,
-    pub power_profile: String,
-    pub wifi_networks: Vec<WifiNetworkEntry>,
-    pub top_light_fg: bool,
-    pub top_gradient: bool,
-    pub dock_light_fg: bool,
-    pub wifi_enabled: bool,
-    pub wifi_connected: bool,
-    pub ethernet_connected: bool,
-    pub wifi_signal_pct: u8,
-    pub bluetooth_enabled: bool,
-    pub dnd_enabled: bool,
-    pub show_battery: bool,
-    pub show_battery_pct: bool,
-    pub show_input_name: bool,
-    pub show_wifi: bool,
-    pub show_search: bool,
-    pub tray_overflow_expanded: bool,
-    pub clock_24h: bool,
-    pub notif_banners: bool,
-    pub notif_lockscreen: bool,
-    pub notif_lockscreen_mode: u8,
-    pub notif_duration_secs: u8,
-    pub notif_sound: bool,
-    pub night_color: bool,
-    pub reduce_transparency: bool,
-    pub camera_enabled: bool,
-    pub mic_enabled: bool,
-    pub brightness: f32,
-    pub volume: f32,
-    pub media_title: String,
-    pub media_playing: bool,
-    pub launcher_query: String,
-    pub keyboard_layout: String,
-    pub tray_items: Vec<TrayItem>,
-    pub notif_unread_count: usize,
-}
-
-impl Default for ShellModel {
-    fn default() -> Self {
-        let batt = read_battery_info();
-        let net = if cfg!(test) {
-            NetworkBarStatus::default()
-        } else {
-            read_network_bar_status()
-        };
-        Self {
-            clock_text: current_clock_label(),
-            focused_app_name: "RageOS".into(),
-            focused_app_id: None,
-            username: current_username(),
-            battery_pct: batt.percent,
-            battery_charging: batt.charging,
-            battery_ac_online: batt.ac_online,
-            battery_present: batt.present,
-            battery_status_text: batt.status,
-            power_profile: "balanced".into(),
-            wifi_networks: Vec::new(),
-            top_light_fg: true,
-            top_gradient: true,
-            dock_light_fg: false,
-            wifi_enabled: true,
-            wifi_connected: net.wifi_connected,
-            ethernet_connected: net.ethernet_connected,
-            wifi_signal_pct: net.wifi_signal_pct,
-            bluetooth_enabled: true,
-            dnd_enabled: false,
-            show_battery: true,
-            show_battery_pct: false,
-            show_input_name: false,
-            show_wifi: true,
-            show_search: true,
-            tray_overflow_expanded: false,
-            clock_24h: true,
-            notif_banners: true,
-            notif_lockscreen: true,
-            notif_lockscreen_mode: 2,
-            notif_duration_secs: 5,
-            notif_sound: true,
-            night_color: false,
-            reduce_transparency: false,
-            camera_enabled: true,
-            mic_enabled: true,
-            brightness: 0.80,
-            volume: 0.60,
-            media_title: "No media playing".into(),
-            media_playing: false,
-            launcher_query: String::new(),
-            keyboard_layout: "US".into(),
-            tray_items: Vec::new(),
-            notif_unread_count: 0,
-        }
-    }
-}
-
-/// Pure geometry layout computed from `RageTheme`, output dimensions, and dynamic Dock item count.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct ShellLayout {
-    pub fullscreen: Rectangle<i32, Logical>,
-    pub topbar: Rectangle<i32, Logical>,
-    pub dock: Rectangle<i32, Logical>,
-    pub dock_radius: f32,
-    pub control_center: Rectangle<i32, Logical>,
-    pub notification_center: Rectangle<i32, Logical>,
-    pub launcher: Rectangle<i32, Logical>,
-    pub polkit_dialog: Rectangle<i32, Logical>,
-}
-
-impl ShellLayout {
-    pub fn compute(theme: &RageTheme, output_size: Size<i32, Logical>, dock_icon_count: usize) -> Self {
-        Self::compute_with_dividers(theme, output_size, dock_icon_count, 1)
-    }
-
-    pub fn compute_with_dividers(
-        theme: &RageTheme,
-        output_size: Size<i32, Logical>,
-        dock_icon_count: usize,
-        divider_count: usize,
-    ) -> Self {
-        let w = output_size.w.max(1);
-        let h = output_size.h.max(1);
-
-        let fullscreen = Rectangle::from_size((w, h).into());
-        let topbar = Rectangle::from_size((w, theme.shell.topbar_height).into());
-
-        // Dynamic Dock width strictly sized to its icon slots + dividers + padding (DockMetrics scale)
-        let icon_sz = theme.shell.dock_icon_size;
-        let gap = ((icon_sz as f32 * 16.0 / 54.0).round() as i32).max(8);
-        let divider_w = ((gap as f32 * 1.5).round() as i32).max(16);
-        let pad_x = theme.shell.dock_padding_x;
-        let icons = dock_icon_count.max(1) as i32;
-        let dividers = (divider_count as i32).clamp(1, icons.max(1));
-        let gaps = (icons - 1 - dividers).max(0);
-        let natural_dock_w = icons * icon_sz + gaps * gap + dividers * divider_w + pad_x * 2;
-
-        let (dock_w, dock_x, dock_margin, dock_radius) = match theme.shell.dock_style {
-            DockStyle::Floating => {
-                let dw = natural_dock_w.min((w - 24).max(120));
-                let dx = (w - dw) / 2;
-                (
-                    dw,
-                    dx,
-                    theme.shell.dock_bottom_margin,
-                    theme.geometry.dock_radius,
-                )
-            }
-            DockStyle::FullPanel => (w, 0, 0, 0.0),
-        };
-        let dock_y = (h - theme.shell.dock_height - dock_margin).max(0);
-        let dock = Rectangle::new((dock_x, dock_y).into(), (dock_w, theme.shell.dock_height).into());
-
-        let cc_w = 360.min(w - 24).max(220);
-        let cc_h = 392.min(h - theme.shell.topbar_height - 32).max(200);
-        let cc_x = (w - cc_w - 8).max(0);
-        let cc_y = theme.shell.topbar_height + 6;
-        let control_center = Rectangle::new((cc_x, cc_y).into(), (cc_w, cc_h).into());
-
-        let launcher = fullscreen;
-
-        let pw = 440.min(w - 32).max(260);
-        let ph = 248.min(h - 64).max(200);
-        let nc_w = 348.min(w - 24).max(240);
-        let nc_h = 520
-            .min(h - theme.shell.topbar_height - theme.shell.dock_height - 24)
-            .max(240);
-        let nc_x = (w - nc_w - 8).max(0);
-        let nc_y = theme.shell.topbar_height + 6;
-        let notification_center = Rectangle::new((nc_x, nc_y).into(), (nc_w, nc_h).into());
-
-        let px = (w - pw) / 2;
-        let py = ((h - ph) as f32 * 0.42).round() as i32;
-        let polkit_dialog = Rectangle::new((px, py).into(), (pw, ph).into());
-
-        Self {
-            fullscreen,
-            topbar,
-            dock,
-            dock_radius,
-            control_center,
-            notification_center,
-            launcher,
-            polkit_dialog,
-        }
-    }
-
-    pub fn notification_center_rect_for(
-        &self,
-        dnd_enabled: bool,
-        history: &[NotificationHistoryItem],
-        expanded_groups: &HashSet<String>,
-    ) -> Rectangle<i32, Logical> {
-        let base = self.notification_center;
-        let header_h = if dnd_enabled { 84.0 } else { 52.0 };
-        let desired_h = if history.is_empty() {
-            header_h + 116.0
-        } else {
-            let grouped = build_nc_display_entries(history, expanded_groups);
-            let mut sum_h = 0.0_f32;
-            for (i, ent) in grouped.iter().enumerate() {
-                if i > 0 {
-                    sum_h += 8.0;
-                }
-                sum_h += match ent {
-                    NcDisplayEntry::Single(idx) => history[*idx].card_h.max(72.0),
-                    NcDisplayEntry::CollapsedStack { indices, .. } => {
-                        history[indices[0]].card_h.max(72.0) + 10.0
-                    }
-                    NcDisplayEntry::GroupHeader { .. } => 26.0,
-                };
-            }
-            header_h + sum_h + 14.0
-        };
-        let clamped_h = (desired_h.round() as i32).clamp(142, base.size.h.max(142));
-        Rectangle::new(base.loc, (base.size.w, clamped_h).into())
-    }
-}
-
-#[derive(Debug, Clone, Copy)]
-struct DockBounce {
-    started: Instant,
-    launching: bool,
-    stop_at: Option<f32>,
-}
-
-/// Outcome of routing a pointer click through the Shell.
-#[derive(Debug, Default, PartialEq)]
-pub struct ShellClickResult {
-    pub consumed: bool,
-    pub theme_changed: bool,
-    pub launch_exec: Option<String>,
-    pub dock_click_app_id: Option<String>,
-    pub focus_app_id: Option<String>,
-    pub minimize_app_id: Option<String>,
-    pub quit_app_id: Option<String>,
-    pub close_focused_window: bool,
-    pub minimize_focused_window: bool,
-    pub maximize_focused_window: bool,
-    pub switch_keyboard_layout: bool,
-    pub set_keyboard_layout_index: Option<usize>,
-    pub show_input_name_changed: Option<bool>,
-    pub power_action: Option<PowerAction>,
-    pub logout: bool,
-    pub lock_changed: Option<bool>,
-    pub dnd_changed: Option<bool>,
-    pub show_battery_pct_changed: Option<bool>,
-    pub dock_auto_hide_changed: Option<bool>,
-    pub dock_magnify_changed: Option<bool>,
-    pub tray_click: Option<TrayClickAction>,
-    pub tray_menu_event: Option<(String, String, i32)>,
-    pub focus_window_key: Option<u32>,
-    pub close_window_key: Option<u32>,
-    pub switch_workspace: Option<usize>,
-    pub open_overview: bool,
-    pub toggle_show_desktop: bool,
-    pub clipboard_select: Option<String>,
-    pub force_quit_window_key: Option<u32>,
-    pub wait_not_responding: bool,
-    pub launch_args: Option<(String, Vec<String>)>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum BackdropTier {
-    Clear,
-    Crisp,
-    Medium,
-    Deep,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct ShadowStyleKey([u32; 4]);
-
-impl ShadowStyleKey {
-    fn new(radius: f32, spread: f32, opacity: f32, contact: f32) -> Self {
-        Self([
-            radius.to_bits(),
-            spread.to_bits(),
-            opacity.to_bits(),
-            contact.to_bits(),
-        ])
-    }
-}
-
-struct CachedShadowElem {
-    elem: PixelShaderElement,
-    style: ShadowStyleKey,
-}
-
-fn sync_cached_shadow(
-    slot: &mut Option<CachedShadowElem>,
-    shader: &GlesPixelProgram,
-    area: Rectangle<i32, Logical>,
-    radius: f32,
-    spread: f32,
-    opacity: f32,
-    contact: f32,
-) -> PixelShaderElement {
-    let key = ShadowStyleKey::new(radius, spread, opacity, contact);
-    let build_uniforms = || {
-        vec![
-            Uniform::new("u_radius", radius),
-            Uniform::new("u_spread", spread),
-            Uniform::new("u_opacity", opacity),
-            Uniform::new("u_contact", contact),
-        ]
-    };
-    match slot {
-        Some(cached) => {
-            cached.elem.resize(area, None);
-            if cached.style != key {
-                cached.elem.update_uniforms(build_uniforms());
-                cached.style = key;
-            }
-            cached.elem.clone()
-        }
-        None => {
-            let elem = PixelShaderElement::new(
-                shader.clone(),
-                area,
-                None,
-                1.0,
-                build_uniforms(),
-                Kind::Unspecified,
-            );
-            *slot = Some(CachedShadowElem {
-                elem: elem.clone(),
-                style: key,
-            });
-            elem
-        }
-    }
-}
-
-pub(crate) fn shadow_window_key(win: &smithay::desktop::Window) -> Option<u64> {
-    if let Some(tl) = win.toplevel() {
-        Some(tl.wl_surface().id().protocol_id() as u64)
-    } else {
-        win.x11_surface()
-            .map(|x| (1_u64 << 32) | (x.window_id() as u64))
-    }
-}
-
-fn rects_overlap(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> bool {
-    a.loc.x < b.loc.x + b.size.w
-        && a.loc.x + a.size.w > b.loc.x
-        && a.loc.y < b.loc.y + b.size.h
-        && a.loc.y + a.size.h > b.loc.y
 }
 
 /// Compositor-integrated desktop shell state.
@@ -958,8 +106,8 @@ pub struct ShellState {
     pub polkit_prompt: Option<PolkitPromptState>,
     pending_polkit_submit: Option<(String, String)>,
     pending_polkit_cancel: Option<String>,
-    pub launchpad_page: usize,
-    pub launchpad_folder_open: Option<usize>,
+    pub launcher_page: usize,
+    pub launcher_folder_open: Option<usize>,
     pub dock_auto_hide: bool,
     pub dock_magnify: bool,
     pub pinned_apps: Vec<String>,
@@ -1020,6 +168,8 @@ pub struct ShellState {
     night_color_elem: Option<PixelShaderElement>,
     topbar_ui_buf: Option<MemoryRenderBuffer>,
     dock_ui_buf: Option<MemoryRenderBuffer>,
+    topbar_pixels: Vec<u8>,
+    dock_pixels: Vec<u8>,
     popup_ui_buf: Option<MemoryRenderBuffer>,
     overlay_ui_buf: Option<(Rect, MemoryRenderBuffer)>,
     cursor_theme: CursorTheme,
@@ -1072,8 +222,8 @@ pub struct ShellState {
     last_popup_hover: Option<usize>,
     last_topbar_hover: Option<u16>,
     last_overlay_hovered: bool,
-    launchpad_item_count: usize,
-    launchpad_folder_len: usize,
+    launcher_item_count: usize,
+    launcher_folder_len: usize,
     lock_auth_rx: Option<mpsc::Receiver<bool>>,
     pub snap_preview: Option<(crate::handlers::WindowSnap, Rect)>,
     pub active_workspace: usize,
@@ -1121,292 +271,8 @@ pub struct ShellState {
     init_vol_rx: mpsc::Receiver<f32>,
     volume_tx: mpsc::Sender<(f32, Option<bool>)>,
     backlight_tx: mpsc::Sender<(BacklightDevice, f32)>,
+    wake: WakeSignal,
 }
-
-fn spawn_power_watcher(initial: BatteryInfo) -> mpsc::Receiver<BatteryInfo> {
-    let (tx, rx) = mpsc::channel();
-    if cfg!(test) {
-        return rx;
-    }
-    let last_sent = Arc::new(Mutex::new(initial));
-    let push_if_changed = move |tx: &mpsc::Sender<BatteryInfo>, last: &Mutex<BatteryInfo>| {
-        let cur = read_battery_info();
-        if let Ok(mut guard) = last.lock() {
-            if *guard != cur {
-                *guard = cur.clone();
-                let _ = tx.send(cur);
-            }
-        }
-    };
-
-    let tx_dbus = tx.clone();
-    let last_dbus = Arc::clone(&last_sent);
-    std::thread::spawn(move || {
-        let _ = futures_lite::future::block_on(async move {
-            let conn = system_bus().await?;
-            let proxy = zbus::Proxy::new(
-                &conn,
-                "org.freedesktop.UPower",
-                "/org/freedesktop/UPower/devices/DisplayDevice",
-                "org.freedesktop.DBus.Properties",
-            )
-            .await?;
-            let mut stream = proxy.receive_signal("PropertiesChanged").await?;
-            push_if_changed(&tx_dbus, &last_dbus);
-            use futures_lite::StreamExt;
-            while stream.next().await.is_some() {
-                push_if_changed(&tx_dbus, &last_dbus);
-            }
-            Ok::<(), zbus::Error>(())
-        });
-    });
-
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(2));
-        let cur = read_battery_info();
-        if let Ok(mut guard) = last_sent.lock() {
-            if *guard != cur {
-                *guard = cur.clone();
-                if tx.send(cur).is_err() {
-                    break;
-                }
-            }
-        }
-    });
-    rx
-}
-
-fn spawn_network_watcher(initial: NetworkBarStatus) -> mpsc::Receiver<NetworkBarStatus> {
-    let (tx, rx) = mpsc::channel();
-    if cfg!(test) {
-        return rx;
-    }
-    let mut last_sent = initial;
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_secs(2));
-        let cur = read_network_bar_status();
-        if cur != last_sent {
-            last_sent = cur;
-            if tx.send(cur).is_err() {
-                break;
-            }
-        }
-    });
-    rx
-}
-
-fn unescape_nmcli_field(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            if let Some(next) = chars.next() {
-                out.push(next);
-            }
-        } else {
-            out.push(c);
-        }
-    }
-    out
-}
-
-fn parse_nmcli_wifi_list(
-    raw: &str,
-    saved: &std::collections::HashSet<String>,
-) -> Vec<WifiNetworkEntry> {
-    let mut by_ssid: std::collections::HashMap<String, WifiNetworkEntry> =
-        std::collections::HashMap::new();
-    for line in raw.lines() {
-        let mut parts = line.splitn(4, ':');
-        let active = parts.next().is_some_and(|s| s.trim() == "yes");
-        let signal = parts
-            .next()
-            .and_then(|s| s.trim().parse::<u8>().ok())
-            .unwrap_or(0);
-        let security = parts.next().unwrap_or("").trim().to_string();
-        let ssid_raw = parts.next().unwrap_or("").trim();
-        let ssid = unescape_nmcli_field(ssid_raw);
-        if ssid.is_empty() {
-            continue;
-        }
-        let is_saved = saved.contains(&ssid);
-        let entry = WifiNetworkEntry {
-            active,
-            ssid: ssid.clone(),
-            signal,
-            security,
-            saved: is_saved,
-        };
-        match by_ssid.get_mut(&ssid) {
-            Some(existing) => {
-                if (entry.active && !existing.active)
-                    || (entry.active == existing.active && entry.signal > existing.signal)
-                {
-                    *existing = entry;
-                }
-            }
-            None => {
-                by_ssid.insert(ssid, entry);
-            }
-        }
-    }
-    let mut nets: Vec<WifiNetworkEntry> = by_ssid.into_values().collect();
-    nets.sort_by(|a, b| {
-        b.active
-            .cmp(&a.active)
-            .then_with(|| b.signal.cmp(&a.signal))
-            .then_with(|| a.ssid.cmp(&b.ssid))
-    });
-    nets.truncate(8);
-    nets
-}
-
-fn scan_wifi_networks_nmcli() -> (Option<bool>, Vec<WifiNetworkEntry>) {
-    let enabled = futures_lite::future::block_on(async {
-        let conn = system_bus().await.ok()?;
-        let proxy = NetworkManagerProxy::new(&conn).await.ok()?;
-        proxy.wireless_enabled().await.ok()
-    });
-    let mut saved = std::collections::HashSet::new();
-    if let Ok(out) = Command::new("nmcli")
-        .args(["-t", "-f", "NAME,TYPE", "connection", "show"])
-        .output()
-    {
-        if out.status.success() {
-            for line in String::from_utf8_lossy(&out.stdout).lines() {
-                if let Some((name, ctype)) = line.rsplit_once(':') {
-                    if ctype.trim() == "802-11-wireless" {
-                        let clean = unescape_nmcli_field(name.trim());
-                        if !clean.is_empty() {
-                            saved.insert(clean);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut nets = Vec::new();
-    if let Ok(out) = Command::new("nmcli")
-        .args(["-t", "-f", "ACTIVE,SIGNAL,SECURITY,SSID", "dev", "wifi", "list"])
-        .output()
-    {
-        if out.status.success() {
-            nets = parse_nmcli_wifi_list(&String::from_utf8_lossy(&out.stdout), &saved);
-        }
-    }
-    (enabled, nets)
-}
-
-fn spawn_volume_worker() -> mpsc::Sender<(f32, Option<bool>)> {
-    let (tx, rx) = mpsc::channel::<(f32, Option<bool>)>();
-    if !cfg!(test) {
-        std::thread::spawn(move || {
-            while let Ok(mut latest) = rx.recv() {
-                while let Ok(newer) = rx.try_recv() {
-                    if latest.1.is_some() && newer.1.is_none() {
-                        latest = (newer.0, latest.1);
-                    } else {
-                        latest = newer;
-                    }
-                }
-                if let Some(mute) = latest.1 {
-                    let _ = set_sink_mute(mute);
-                    if !mute {
-                        let _ = set_sink_volume(latest.0);
-                    }
-                } else {
-                    let _ = set_sink_volume(latest.0);
-                }
-            }
-        });
-    }
-    tx
-}
-
-fn spawn_backlight_worker() -> mpsc::Sender<(BacklightDevice, f32)> {
-    let (tx, rx) = mpsc::channel::<(BacklightDevice, f32)>();
-    if !cfg!(test) {
-        std::thread::spawn(move || {
-            while let Ok(mut latest) = rx.recv() {
-                while let Ok(newer) = rx.try_recv() {
-                    latest = newer;
-                }
-                let _ = set_backlight_ratio(&latest.0, latest.1);
-            }
-        });
-    }
-    tx
-}
-
-#[derive(Debug, Clone)]
-pub struct ActiveOsd {
-    pub icon: IconKind,
-    pub label: String,
-    pub value: Option<f32>,
-    pub expires_at: Instant,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum NotifShellCommand {
-    InvokeAction { id: u32, action_key: String },
-    Dismiss { id: u32, reason: u32 },
-}
-
-#[derive(Debug, Clone)]
-pub struct ActiveToast {
-    pub id: u32,
-    pub app_name: String,
-    pub app_icon: String,
-    pub desktop_entry: String,
-    pub image_path: String,
-    pub thumbnail: Option<Arc<PremulImage>>,
-    pub summary: String,
-    pub body: String,
-    pub body_lines: Vec<String>,
-    pub card_h: f32,
-    pub actions: Vec<(String, String)>,
-    pub default_action: Option<String>,
-    pub urgency: u8,
-    pub expire_ms: i32,
-    pub transient: bool,
-    pub resident: bool,
-    pub progress: Option<u8>,
-    pub category: String,
-    pub time_label: String,
-    pub hovered: bool,
-    pub elapsed_ms: f32,
-    pub anim_x: f32,
-    pub anim_y: f32,
-    pub exiting: bool,
-    pub last_timer_bucket: u32,
-    pub last_tick: Instant,
-    pub created_at: Instant,
-}
-
-/// Persistent notification entry displayed inside Notification Center.
-#[derive(Debug, Clone)]
-pub struct NotificationHistoryItem {
-    pub id: u32,
-    pub app_name: String,
-    pub app_icon: String,
-    pub desktop_entry: String,
-    pub image_path: String,
-    pub thumbnail: Option<Arc<PremulImage>>,
-    pub summary: String,
-    pub body: String,
-    pub body_lines: Vec<String>,
-    pub card_h: f32,
-    pub actions: Vec<(String, String)>,
-    pub default_action: Option<String>,
-    pub urgency: u8,
-    pub resident: bool,
-    pub progress: Option<u8>,
-    pub category: String,
-    pub time_label: String,
-    pub created_at: Instant,
-}
-
-const DEFAULT_DOCK_ICON_COUNT: usize = 10; // Launcher + 8 pinned + Trash
 
 fn load_effective_silent_notif_apps(path: &std::path::Path) -> Vec<String> {
     let defaults = rage_sys::desktop_apps::scan_self_voicing_notif_identifiers();
@@ -1437,7 +303,12 @@ fn sync_notif_rule_file(
 }
 
 impl ShellState {
+    #[cfg(test)]
     pub fn new(theme: &RageTheme) -> Self {
+        Self::new_with_wake(theme, WakeSignal::default())
+    }
+
+    pub fn new_with_wake(theme: &RageTheme, wake: WakeSignal) -> Self {
         let output_size = Size::from((1280, 800));
         let layout = ShellLayout::compute(theme, output_size, DEFAULT_DOCK_ICON_COUNT);
         let apps_fingerprint = applications_fingerprint();
@@ -1450,10 +321,13 @@ impl ShellState {
         }
         let (init_vol_tx, init_vol_rx) = mpsc::channel();
         if !cfg!(test) {
+            let wake_v = wake.clone();
             std::thread::spawn(move || {
                 if let Some(aud) = get_sink_volume() {
                     let v = if aud.muted { 0.0 } else { aud.volume.clamp(0.0, 1.0) };
-                    let _ = init_vol_tx.send(v);
+                    if init_vol_tx.send(v).is_ok() {
+                        wake_v.notify();
+                    }
                 }
             });
         }
@@ -1464,29 +338,37 @@ impl ShellState {
             present: model.battery_present,
             status: model.battery_status_text.clone(),
         };
-        let power_rx = spawn_power_watcher(init_batt);
+        let power_rx = spawn_power_watcher(init_batt, wake.clone());
         let init_net = NetworkBarStatus {
             wifi_connected: model.wifi_connected,
             ethernet_connected: model.ethernet_connected,
             wifi_signal_pct: model.wifi_signal_pct,
         };
-        let net_rx = spawn_network_watcher(init_net);
+        let net_rx = spawn_network_watcher(init_net, wake.clone());
         let (wifi_scan_tx, wifi_scan_rx) = mpsc::channel();
         let (wifi_connect_tx, wifi_connect_rx) = mpsc::channel();
         let (power_profile_tx, power_profile_rx) = mpsc::channel();
         if !cfg!(test) {
             let w_tx = wifi_scan_tx.clone();
+            let wake_w = wake.clone();
             std::thread::spawn(move || {
                 let (en, nets) = scan_wifi_networks_nmcli();
-                let _ = w_tx.send((en, nets));
+                if w_tx.send((en, nets)).is_ok() {
+                    wake_w.notify();
+                }
             });
+            let wake_p = wake.clone();
             std::thread::spawn(move || {
-                if let Ok(out) = Command::new("powerprofilesctl").arg("get").output() {
-                    if out.status.success() {
-                        let p = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                        if !p.is_empty() {
-                            let _ = power_profile_tx.send(p);
-                        }
+                let profile = futures_lite::future::block_on(get_power_profile_dbus()).or_else(|| {
+                    let out = Command::new("powerprofilesctl").arg("get").output().ok()?;
+                    out.status
+                        .success()
+                        .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+                        .filter(|s| !s.is_empty())
+                });
+                if let Some(p) = profile {
+                    if power_profile_tx.send(p).is_ok() {
+                        wake_p.notify();
                     }
                 }
             });
@@ -1521,8 +403,8 @@ impl ShellState {
             polkit_prompt: None,
             pending_polkit_submit: None,
             pending_polkit_cancel: None,
-            launchpad_page: 0,
-            launchpad_folder_open: None,
+            launcher_page: 0,
+            launcher_folder_open: None,
             dock_auto_hide: theme.shell.dock_auto_hide,
             dock_magnify: theme.shell.dock_magnify,
             pinned_apps: load_pinned_apps(),
@@ -1583,6 +465,8 @@ impl ShellState {
             night_color_elem: None,
             topbar_ui_buf: None,
             dock_ui_buf: None,
+            topbar_pixels: Vec::new(),
+            dock_pixels: Vec::new(),
             popup_ui_buf: None,
             overlay_ui_buf: None,
             cursor_theme: CursorTheme::new(),
@@ -1645,8 +529,8 @@ impl ShellState {
             last_popup_hover: None,
             last_topbar_hover: None,
             last_overlay_hovered: false,
-            launchpad_item_count: 0,
-            launchpad_folder_len: 0,
+            launcher_item_count: 0,
+            launcher_folder_len: 0,
             lock_auth_rx: None,
             snap_preview: None,
             active_workspace: 0,
@@ -1694,6 +578,7 @@ impl ShellState {
             init_vol_rx,
             volume_tx,
             backlight_tx,
+            wake,
         };
         state.rebuild_dock_slots(theme, &[]);
         state
@@ -1836,15 +721,18 @@ impl ShellState {
         self.apps_scan_in_flight = true;
         let prev_fp = self.apps_fingerprint;
         let tx = self.apps_tx.clone();
+        let wake = self.wake.clone();
         std::thread::spawn(move || {
             rage_sys::scheduler::apply_background_priority_current_thread();
             let fp = applications_fingerprint();
             if force || fp != prev_fp {
                 rage_ui::invalidate_missing_icons();
                 let fresh = scan_applications();
-                let _ = tx.send((fp, fresh));
-            } else {
-                let _ = tx.send((fp, Vec::new()));
+                if tx.send((fp, fresh)).is_ok() {
+                    wake.notify();
+                }
+            } else if tx.send((fp, Vec::new())).is_ok() {
+                wake.notify();
             }
         });
     }
@@ -1867,18 +755,18 @@ impl ShellState {
                     self.topbar_dirty = true;
                 }
             }
-            let items = self.build_launchpad_items();
-            let m = LaunchpadMetrics::compute(
+            let items = self.build_launcher_items();
+            let m = LauncherGridMetrics::compute(
                 self.layout.launcher.size.w as f32,
                 self.layout.launcher.size.h as f32,
             );
             let total_pages = items.len().div_ceil(m.per_page).max(1);
-            if self.launchpad_page >= total_pages {
-                self.launchpad_page = total_pages.saturating_sub(1);
+            if self.launcher_page >= total_pages {
+                self.launcher_page = total_pages.saturating_sub(1);
             }
-            if let Some(folder_idx) = self.launchpad_folder_open {
-                if !matches!(items.get(folder_idx), Some(LaunchpadItem::Folder { .. })) {
-                    self.launchpad_folder_open = None;
+            if let Some(folder_idx) = self.launcher_folder_open {
+                if !matches!(items.get(folder_idx), Some(LauncherGridItem::Folder { .. })) {
+                    self.launcher_folder_open = None;
                 }
             }
             self.overlay_dirty = true;
@@ -1900,18 +788,18 @@ impl ShellState {
         let fresh = scan_applications();
         if fresh != self.apps {
             self.apps = fresh;
-            let items = self.build_launchpad_items();
-            let m = LaunchpadMetrics::compute(
+            let items = self.build_launcher_items();
+            let m = LauncherGridMetrics::compute(
                 self.layout.launcher.size.w as f32,
                 self.layout.launcher.size.h as f32,
             );
             let total_pages = items.len().div_ceil(m.per_page).max(1);
-            if self.launchpad_page >= total_pages {
-                self.launchpad_page = total_pages.saturating_sub(1);
+            if self.launcher_page >= total_pages {
+                self.launcher_page = total_pages.saturating_sub(1);
             }
-            if let Some(folder_idx) = self.launchpad_folder_open {
-                if !matches!(items.get(folder_idx), Some(LaunchpadItem::Folder { .. })) {
-                    self.launchpad_folder_open = None;
+            if let Some(folder_idx) = self.launcher_folder_open {
+                if !matches!(items.get(folder_idx), Some(LauncherGridItem::Folder { .. })) {
+                    self.launcher_folder_open = None;
                 }
             }
             self.overlay_dirty = true;
@@ -1965,9 +853,9 @@ impl ShellState {
             self.trigger_apps_refresh_async(true);
         } else {
             self.model.launcher_query.clear();
-            self.launchpad_page = 0;
-            self.launchpad_folder_open = None;
-            self.launchpad_folder_len = 0;
+            self.launcher_page = 0;
+            self.launcher_folder_open = None;
+            self.launcher_folder_len = 0;
         }
         if self.overlay != ActiveOverlay::ControlCenter {
             self.cc_subpanel = ControlCenterSubpanel::Main;
@@ -1987,6 +875,7 @@ impl ShellState {
     }
 
     /// Starts native interactive fullscreen region/window screenshot selection overlay.
+    #[allow(dead_code)]
     pub fn begin_screenshot_select(
         &mut self,
         mode: ScreenshotSelectMode,
@@ -2327,9 +1216,12 @@ impl ShellState {
         }
         self.wifi_scan_in_flight = true;
         let tx = self.wifi_scan_tx.clone();
+        let wake = self.wake.clone();
         std::thread::spawn(move || {
             let res = scan_wifi_networks_nmcli();
-            let _ = tx.send(res);
+            if tx.send(res).is_ok() {
+                wake.notify();
+            }
         });
     }
 
@@ -2390,13 +1282,12 @@ impl ShellState {
             .as_ref()
             .is_some_and(|m| m.tag.starts_with("dock:"));
         let mut waiting_dwell = false;
-        let want_hidden = if !self.dock_auto_hide || self.overlay != ActiveOverlay::None {
-            self.dock_leave_at = None;
-            false
-        } else if menu_open || at_bottom_edge {
-            self.dock_leave_at = None;
-            false
-        } else if self.dock_hide_offset <= 10.0 && in_dock_zone {
+        let want_hidden = if !self.dock_auto_hide
+            || self.overlay != ActiveOverlay::None
+            || menu_open
+            || at_bottom_edge
+            || (self.dock_hide_offset <= 10.0 && in_dock_zone)
+        {
             self.dock_leave_at = None;
             false
         } else if self.dock_hide_offset <= 10.0 {
@@ -2526,20 +1417,18 @@ impl ShellState {
             let dt_ms = dt_s * 1000.0;
             t.last_tick = now;
 
-            if !t.exiting {
-                if t.expire_ms > 0 && !t.hovered {
-                    t.elapsed_ms += dt_ms;
-                    let bucket = (t.elapsed_ms / 50.0).floor() as u32;
-                    if bucket != t.last_timer_bucket {
-                        t.last_timer_bucket = bucket;
-                        toasts_changed = true;
-                    }
-                    if t.elapsed_ms >= t.expire_ms as f32 {
-                        t.exiting = true;
-                        toasts_changed = true;
-                        if t.transient && t.id != 0 {
-                            expired_cmds.push(NotifShellCommand::Dismiss { id: t.id, reason: 1 });
-                        }
+            if !t.exiting && t.expire_ms > 0 && !t.hovered {
+                t.elapsed_ms += dt_ms;
+                let bucket = (t.elapsed_ms / 50.0).floor() as u32;
+                if bucket != t.last_timer_bucket {
+                    t.last_timer_bucket = bucket;
+                    toasts_changed = true;
+                }
+                if t.elapsed_ms >= t.expire_ms as f32 {
+                    t.exiting = true;
+                    toasts_changed = true;
+                    if t.transient && t.id != 0 {
+                        expired_cmds.push(NotifShellCommand::Dismiss { id: t.id, reason: 1 });
                     }
                 }
             }
@@ -3093,29 +1982,30 @@ impl ShellState {
         if !cfg!(test) {
             let scan_tx = self.wifi_scan_tx.clone();
             let conn_tx = self.wifi_connect_tx.clone();
+            let wake = self.wake.clone();
             std::thread::spawn(move || {
-                let out = Command::new("nmcli")
-                    .args(["dev", "wifi", "connect", &ssid, "password", &pass])
-                    .output();
-                let (ok, error_msg) = match out {
-                    Ok(o) if o.status.success() => (true, None),
-                    Ok(o) => {
-                        let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                        let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                        let msg = if !stderr.is_empty() { stderr } else { stdout };
-                        (false, (!msg.is_empty()).then_some(msg))
-                    }
-                    Err(e) => (false, Some(e.to_string())),
+                let (ok, error_msg) = match futures_lite::future::block_on(
+                    connect_wifi_network_dbus(&ssid, Some(&pass), false),
+                ) {
+                    Ok(()) => (true, None),
+                    Err(e) => (false, (!e.is_empty()).then_some(e)),
                 };
-                let _ = conn_tx.send(WifiConnectResult {
-                    ssid,
-                    security,
-                    ok,
-                    error_msg,
-                    was_saved_attempt: false,
-                });
+                if conn_tx
+                    .send(WifiConnectResult {
+                        ssid,
+                        security,
+                        ok,
+                        error_msg,
+                        was_saved_attempt: false,
+                    })
+                    .is_ok()
+                {
+                    wake.notify();
+                }
                 let res = scan_wifi_networks_nmcli();
-                let _ = scan_tx.send(res);
+                if scan_tx.send(res).is_ok() {
+                    wake.notify();
+                }
             });
         }
     }
@@ -3150,49 +2040,6 @@ impl ShellState {
         let oy = (self.layout.dock.loc.y as f32 - oh - 46.0)
             .max(self.layout.topbar.size.h as f32 + 16.0);
         Rect::new(ox, oy, ow, oh)
-    }
-
-    pub fn dock_is_hidden(&self) -> bool {
-        self.dock_auto_hide && self.dock_hide_offset >= (self.layout.dock.size.h as f32 + 18.0)
-    }
-
-    fn backdrop_has_extra_frosted(&self) -> bool {
-        self.overlay != ActiveOverlay::None
-            || self.open_menu.is_some()
-            || !self.toasts.is_empty()
-            || self.osd.is_some()
-            || self.screenshot_preview.is_some()
-            || self.snap_preview.is_some()
-    }
-
-    fn needs_medium_deep_tiers(&self) -> bool {
-        self.overlay != ActiveOverlay::None
-            || self.open_menu.is_some()
-            || !self.toasts.is_empty()
-            || self.osd.is_some()
-    }
-
-    fn backdrop_promotion_needed(&self) -> bool {
-        let dock_revealed = self.backdrop_dock_was_hidden && !self.dock_is_hidden();
-        let overlay_entered = !self.backdrop_overlay_active && self.backdrop_has_extra_frosted();
-        dock_revealed || overlay_entered
-    }
-
-    pub fn mark_backdrop_dirty(&mut self) {
-        self.backdrop_dirty = true;
-        self.backdrop_content_dirty = false;
-        self.backdrop_stale = false;
-    }
-
-    pub fn mark_backdrop_content_dirty(&mut self) {
-        if !self.backdrop_dirty {
-            self.backdrop_content_dirty = true;
-        }
-    }
-
-    pub fn mark_backdrop_stale(&mut self) {
-        self.backdrop_stale = true;
-        self.backdrop_tiers_valid = false;
     }
 
     /// Returns true if `rect` intersects any currently visible frosted-glass panel or active overlay.
@@ -3311,6 +2158,36 @@ impl ShellState {
                 && self.last_backdrop_update.elapsed() >= Duration::from_millis(80))
             || (self.backdrop_stale && self.backdrop_promotion_needed())
             || (self.needs_medium_deep_tiers() && !self.backdrop_tiers_valid)
+    }
+
+    /// Computes how long the event loop may sleep when idle before the next shell timer expires.
+    pub fn next_idle_timeout(&self) -> Duration {
+        let mut max_wait = Duration::from_secs(1)
+            .saturating_sub(self.last_clock_tick.elapsed())
+            .clamp(Duration::from_millis(100), Duration::from_millis(1000));
+
+        if self.hot_corner_enter.is_some() {
+            max_wait = max_wait.min(Duration::from_millis(50));
+        }
+        if self.backdrop_content_dirty || (self.backdrop_stale && self.backdrop_promotion_needed())
+        {
+            max_wait = max_wait.min(Duration::from_millis(80));
+        }
+        if self.osd.is_some()
+            || self.screenshot_preview.is_some()
+            || !self.toasts.is_empty()
+            || !self.dock_bounces.is_empty()
+            || self.power_splash.is_some()
+        {
+            max_wait = max_wait.min(Duration::from_millis(100));
+        }
+        if self.overlay == ActiveOverlay::LockScreen
+            || self.overlay == ActiveOverlay::Launcher
+            || self.wifi_password.is_some()
+        {
+            max_wait = max_wait.min(Duration::from_millis(250));
+        }
+        max_wait
     }
 
     pub fn set_keyboard_layout(&mut self, label: impl Into<String>) {
@@ -4000,266 +2877,13 @@ impl ShellState {
             .map(ShellRenderElement::Ui)
     }
 
-    fn compute_bounce_lifts(&self) -> Vec<f32> {
-        let now = Instant::now();
-        self.dock_slots
-            .iter()
-            .map(|slot| {
-                let key = dock_slot_key(slot);
-                let Some(bounce) = key.and_then(|k| self.dock_bounces.get(&k)) else {
-                    return 0.0;
-                };
-                let t = now.duration_since(bounce.started).as_secs_f32();
-                let end_t = if bounce.launching {
-                    1.92
-                } else {
-                    bounce.stop_at.unwrap_or(0.64)
-                };
-                if t >= end_t {
-                    return 0.0;
-                }
-                let hop_idx = (t / 0.64).floor() as i32;
-                let u = (t % 0.64) / 0.64;
-                let amp = match hop_idx {
-                    0 => 22.0,
-                    1 => 19.0,
-                    _ => 16.0,
-                };
-                amp * (std::f32::consts::PI * u).sin().powf(0.85)
-            })
-            .collect()
-    }
-
-    pub fn is_app_pinned(&self, app_id: &str) -> bool {
-        self.pinned_apps
-            .iter()
-            .any(|p| dock_app_matches(app_id, p))
-    }
-
-    pub fn toggle_pin_app(&mut self, app_id: &str, theme: &RageTheme) {
-        if let Some(pos) = self
-            .pinned_apps
-            .iter()
-            .position(|p| dock_app_matches(app_id, p))
-        {
-            self.pinned_apps.remove(pos);
-        } else {
-            self.pinned_apps.push(app_id.to_string());
-        }
-        save_pinned_apps(&self.pinned_apps);
-        let running = self.last_running_app_ids.clone();
-        self.rebuild_dock_slots(theme, &running);
-    }
-
-    /// Updates Dock running indicators & launch bounces only when the active app list actually changed.
-    pub fn sync_dock_running_apps(&mut self, theme: &RageTheme, running_app_ids: &[String]) -> bool {
-        let now = Instant::now();
-        let mut bounce_updated = false;
-        for (key, b) in self.dock_bounces.iter_mut() {
-            if b.launching && running_app_ids.iter().any(|r| dock_app_matches(r, key)) {
-                b.launching = false;
-                let elapsed = now.duration_since(b.started).as_secs_f32();
-                b.stop_at = Some(((elapsed / 0.64).floor() + 1.0) * 0.64);
-                bounce_updated = true;
-            }
-        }
-        if self.last_running_app_ids == running_app_ids && !self.dock_slots.is_empty() {
-            if bounce_updated {
-                self.dock_dirty = true;
-            }
-            return false;
-        }
-        self.rebuild_dock_slots(theme, running_app_ids);
-        true
-    }
-
-    pub fn rebuild_dock_slots(&mut self, theme: &RageTheme, running_app_ids: &[String]) {
-        self.last_running_app_ids = running_app_ids.to_vec();
-        let now = Instant::now();
-        for (key, b) in self.dock_bounces.iter_mut() {
-            if b.launching && running_app_ids.iter().any(|r| dock_app_matches(r, key)) {
-                b.launching = false;
-                let elapsed = now.duration_since(b.started).as_secs_f32();
-                b.stop_at = Some(((elapsed / 0.64).floor() + 1.0) * 0.64);
-            }
-        }
-
-        let icon_sz = theme.shell.dock_icon_size as f32;
-        let gap = (icon_sz * 16.0 / 54.0).round().max(8.0);
-        let divider_w = (gap * 1.5).round().max(16.0);
-
-        let pinned_ids = self.pinned_apps.clone();
-        let mut unpinned: Vec<String> = Vec::new();
-        for rid in running_app_ids {
-            let is_pinned = pinned_ids.iter().any(|pid| dock_app_matches(rid, pid));
-            if !is_pinned && !unpinned.iter().any(|u| dock_app_matches(u, rid)) {
-                unpinned.push(rid.clone());
-            }
-        }
-
-        let divider_count = if unpinned.is_empty() { 1 } else { 2 };
-        let icon_count = 1 + pinned_ids.len() + unpinned.len() + 1;
-        self.layout =
-            ShellLayout::compute_with_dividers(theme, self.output_size, icon_count, divider_count);
-
-        let total_slots = icon_count + divider_count;
-        let gaps_count = icon_count.saturating_sub(1 + divider_count) as f32;
-        let content_w =
-            icon_count as f32 * icon_sz + gaps_count * gap + divider_count as f32 * divider_w;
-        let mut x =
-            self.layout.dock.loc.x as f32 + (self.layout.dock.size.w as f32 - content_w) * 0.5;
-        let y = self.layout.dock.loc.y as f32
-            + 16.0_f32.min((self.layout.dock.size.h as f32 - icon_sz) * 0.5);
-
-        let mut slots = Vec::with_capacity(total_slots);
-        slots.push(DockSlot {
-            rect: Rect::new(x, y, icon_sz, icon_sz),
-            icon: IconKind::Launcher,
-            desktop_icon: None,
-            tooltip: "Launcher".into(),
-            running: self.overlay == ActiveOverlay::Launcher,
-            is_divider: false,
-            action: DockAction::ToggleLauncher,
-        });
-        x += icon_sz;
-        if !pinned_ids.is_empty() || !unpinned.is_empty() {
-            x += gap;
-        }
-
-        for (i, id) in pinned_ids.iter().enumerate() {
-            let running = running_app_ids.iter().any(|r| dock_app_matches(r, id));
-            let matched_app = self.apps.iter().find(|a| {
-                dock_app_matches(&a.id, id)
-                    || a.clean_exec()
-                        .split_whitespace()
-                        .next()
-                        .is_some_and(|bin| dock_app_matches(bin, id))
-            });
-            let (tooltip, icon, desktop_icon) = if let Some((name, curated_icon)) = curated_dock_meta(id) {
-                (name.to_string(), curated_icon, None)
-            } else {
-                let label = matched_app
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| {
-                        id.trim_end_matches(".desktop")
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(id)
-                            .to_string()
-                    });
-                (
-                    label,
-                    IconKind::from_app_id(id),
-                    matched_app.and_then(|a| a.icon.clone()),
-                )
-            };
-            let exec = matched_app
-                .map(|a| a.clean_exec())
-                .unwrap_or_else(|| id.clone());
-            slots.push(DockSlot {
-                rect: Rect::new(x, y, icon_sz, icon_sz),
-                icon,
-                desktop_icon,
-                tooltip,
-                running,
-                is_divider: false,
-                action: DockAction::LaunchOrFocus {
-                    app_id: id.clone(),
-                    exec,
-                },
-            });
-            x += icon_sz;
-            if i + 1 < pinned_ids.len() {
-                x += gap;
-            }
-        }
-
-        if !unpinned.is_empty() {
-            if !pinned_ids.is_empty() {
-                slots.push(DockSlot {
-                    rect: Rect::new(x, y, divider_w, icon_sz),
-                    icon: IconKind::Trash,
-                    desktop_icon: None,
-                    tooltip: String::new(),
-                    running: false,
-                    is_divider: true,
-                    action: DockAction::Divider,
-                });
-                x += divider_w;
-            }
-            for (j, rid) in unpinned.iter().enumerate() {
-                let matched_app = self.apps.iter().find(|a| {
-                    dock_app_matches(&a.id, rid)
-                        || a.clean_exec()
-                            .split_whitespace()
-                            .next()
-                            .is_some_and(|bin| dock_app_matches(bin, rid))
-                });
-                let label = matched_app
-                    .map(|a| a.name.clone())
-                    .unwrap_or_else(|| {
-                        rid.trim_end_matches(".desktop")
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(rid)
-                            .to_string()
-                    });
-                let desktop_icon = matched_app.and_then(|a| a.icon.clone());
-                let exec = matched_app
-                    .map(|a| a.clean_exec())
-                    .unwrap_or_else(|| rid.clone());
-                let icon = IconKind::from_app_id(rid);
-                slots.push(DockSlot {
-                    rect: Rect::new(x, y, icon_sz, icon_sz),
-                    icon,
-                    desktop_icon,
-                    tooltip: label,
-                    running: true,
-                    is_divider: false,
-                    action: DockAction::LaunchOrFocus {
-                        app_id: rid.clone(),
-                        exec,
-                    },
-                });
-                x += icon_sz;
-                if j + 1 < unpinned.len() {
-                    x += gap;
-                }
-            }
-        }
-
-        slots.push(DockSlot {
-            rect: Rect::new(x, y, divider_w, icon_sz),
-            icon: IconKind::Trash,
-            desktop_icon: None,
-            tooltip: String::new(),
-            running: false,
-            is_divider: true,
-            action: DockAction::Divider,
-        });
-        x += divider_w;
-
-        slots.push(DockSlot {
-            rect: Rect::new(x, y, icon_sz, icon_sz),
-            icon: IconKind::Trash,
-            desktop_icon: None,
-            tooltip: "Trash".into(),
-            running: false,
-            is_divider: false,
-            action: DockAction::OpenTrash,
-        });
-
-        self.dock_slots = slots;
-        self.dock_dirty = true;
-    }
-
-    fn build_launchpad_items(&self) -> Vec<LaunchpadItem> {
+    fn build_launcher_items(&self) -> Vec<LauncherGridItem> {
         let filtered = search_applications(&self.apps, &self.model.launcher_query);
         if !self.model.launcher_query.trim().is_empty() {
             return filtered
                 .into_iter()
                 .cloned()
-                .map(LaunchpadItem::App)
+                .map(LauncherGridItem::App)
                 .collect();
         }
         let mut main_apps = Vec::new();
@@ -4274,95 +2898,18 @@ impl ShellState {
             if is_utility {
                 utility_apps.push(app.clone());
             } else {
-                main_apps.push(LaunchpadItem::App(app.clone()));
+                main_apps.push(LauncherGridItem::App(app.clone()));
             }
         }
         if utility_apps.len() >= 2 {
-            main_apps.push(LaunchpadItem::Folder {
+            main_apps.push(LauncherGridItem::Folder {
                 title: "System Tools".into(),
                 entries: utility_apps,
             });
         } else {
-            main_apps.extend(utility_apps.into_iter().map(LaunchpadItem::App));
+            main_apps.extend(utility_apps.into_iter().map(LauncherGridItem::App));
         }
         main_apps
-    }
-
-    fn ensure_wallpaper_loaded(&mut self, theme: &RageTheme) {
-        let is_dark = matches!(theme.mode, ThemeMode::Dark);
-        let fill_idx = theme.prefs.wallpaper_fill.min(3);
-        let scale_pct = theme.prefs.display_scale_pct.clamp(100, 200);
-        let floating = matches!(theme.shell.dock_style, DockStyle::Floating);
-        let reduce_transparency = theme.prefs.reduce_transparency;
-        let key = (
-            theme.wallpaper_path.clone(),
-            self.output_size,
-            is_dark,
-            fill_idx,
-            scale_pct,
-            reduce_transparency,
-            floating,
-        );
-        if self.wallpaper_loaded_key == key {
-            return;
-        }
-        self.wallpaper_loaded_key = key;
-        self.wallpaper_buf = None;
-        self.topbar_scrim_buf = None;
-        self.mark_backdrop_dirty();
-        self.topbar_dirty = true;
-        self.dock_dirty = true;
-        self.ui_dirty = true;
-
-        let scale = scale_pct as f64 / 100.0;
-        let phys_w = ((self.output_size.w.max(1) as f64) * scale).round().max(1.0) as i32;
-        let phys_h = ((self.output_size.h.max(1) as f64) * scale).round().max(1.0) as i32;
-        let letterbox_bg = if is_dark {
-            Color::from_rgb_hex(0x0D0E12)
-        } else {
-            Color::from_rgb_hex(0x14151A)
-        };
-        let fill = WallpaperFill::from_index(fill_idx);
-
-        if let Some(path) = resolve_asset_path("wallpapers", &theme.wallpaper_path) {
-            if let Some(img) = load_wallpaper_file(&path, phys_w, phys_h, fill, letterbox_bg) {
-                let strip_h_phys =
-                    ((theme.shell.topbar_height as f64) * scale).round().max(1.0) as i32;
-                let dock_h_phys =
-                    ((theme.shell.dock_height as f64) * scale).round().max(1.0) as i32;
-                if reduce_transparency {
-                    self.model.top_light_fg = is_dark;
-                    self.model.top_gradient = false;
-                } else {
-                    let (light_fg, gradient) = analyze_wallpaper_top_strip(&img, strip_h_phys);
-                    self.model.top_light_fg = light_fg;
-                    self.model.top_gradient = gradient;
-                    if gradient {
-                        self.topbar_scrim_buf =
-                            Some(render_topbar_scrim(self.output_size.w, light_fg));
-                    }
-                }
-                self.model.dock_light_fg = analyze_wallpaper_dock_strip(
-                    &img,
-                    dock_h_phys,
-                    is_dark,
-                    floating,
-                    reduce_transparency,
-                );
-                self.wallpaper_buf = Some(MemoryRenderBuffer::from_slice(
-                    &img.data,
-                    Fourcc::Argb8888,
-                    (img.width, img.height),
-                    1,
-                    Transform::Normal,
-                    None,
-                ));
-                return;
-            }
-        }
-        self.model.top_light_fg = is_dark;
-        self.model.top_gradient = false;
-        self.model.dock_light_fg = is_dark;
     }
 
     pub fn sync_theme_and_size(&mut self, theme: &RageTheme, output_size: Size<i32, Logical>) {
@@ -4518,76 +3065,6 @@ impl ShellState {
         self.blur_commit.increment();
     }
 
-    /// Runs the offscreen Kawase Blur pipeline ONLY when visible frosted backdrops changed:
-    /// structural changes update at ~60Hz, overlapping surface-content commits throttle to ~12Hz,
-    /// and non-overlapping window commits are skipped cleanly until an overlay or panel covers them.
-    pub fn prepare_backdrop(
-        &mut self,
-        renderer: &mut GlesRenderer,
-        output_phys: Size<i32, Physical>,
-        output_scale: f64,
-        space_elems: &[SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>],
-    ) {
-        let need_medium_deep = self.needs_medium_deep_tiers();
-        let overlay_entered = !self.backdrop_overlay_active && self.backdrop_has_extra_frosted();
-        let dock_revealed = self.backdrop_dock_was_hidden && !self.dock_is_hidden();
-        let promoted = self.backdrop_stale && (overlay_entered || dock_revealed);
-        if promoted {
-            self.backdrop_dirty = true;
-        }
-        let missing_tiers = need_medium_deep && !self.backdrop_tiers_valid;
-        let elapsed = self.last_backdrop_update.elapsed();
-        let structural_due = self.backdrop_dirty
-            && (self.blur_tex.is_none()
-                || promoted
-                || missing_tiers
-                || elapsed >= Duration::from_millis(16));
-        let content_due = self.backdrop_content_dirty
-            && (self.blur_tex.is_none() || elapsed >= Duration::from_millis(80));
-        if self.blur_tex.is_some() && !missing_tiers && !structural_due && !content_due {
-            self.backdrop_overlay_active = self.backdrop_has_extra_frosted();
-            self.backdrop_dock_was_hidden = self.dock_is_hidden();
-            return;
-        }
-        let wp = self.wallpaper_element(renderer);
-        if let (Some(shaders), Some(wp_el)) = (&self.shaders, &wp) {
-            self.blur_tex = self.blur_pipeline.update_backdrop(
-                renderer,
-                shaders,
-                output_phys,
-                output_scale,
-                wp_el,
-                space_elems,
-                need_medium_deep,
-            );
-            self.backdrop_tiers_valid = need_medium_deep;
-            self.blur_commit.increment();
-            self.backdrop_dirty = false;
-            self.backdrop_content_dirty = false;
-            self.backdrop_stale = false;
-            self.backdrop_overlay_active = self.backdrop_has_extra_frosted();
-            self.backdrop_dock_was_hidden = self.dock_is_hidden();
-            self.last_backdrop_update = Instant::now();
-        }
-    }
-
-    pub fn wallpaper_element(&self, renderer: &mut GlesRenderer) -> Option<ShellRenderElement> {
-        if let Some(buf) = &self.wallpaper_buf {
-            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                Point::from((0.0, 0.0)),
-                buf,
-                None,
-                None,
-                Some(self.output_size),
-                Kind::Unspecified,
-            ) {
-                return Some(ShellRenderElement::Ui(elem));
-            }
-        }
-        self.wallpaper_elem.clone().map(ShellRenderElement::Glass)
-    }
-
     /// Returns a fullscreen warm amber Night Color veil element when enabled in preferences.
     pub fn night_color_element(&self) -> Option<ShellRenderElement> {
         if !self.model.night_color {
@@ -4715,19 +3192,22 @@ impl ShellState {
         self.auth_model.error_message = None;
         self.auth_model.hint_text = Some("Verifying...".into());
         self.overlay_dirty = true;
+        let wake = self.wake.clone();
         std::thread::spawn(move || {
             let ok = verify_user_password(&username, &password);
-            let _ = tx.send(ok);
+            if tx.send(ok).is_ok() {
+                wake.notify();
+            }
         });
     }
 
     fn launcher_hover_target(&self, px: f32, py: f32) -> Option<usize> {
         let w = self.layout.launcher.size.w as f32;
         let h = self.layout.launcher.size.h as f32;
-        let m = LaunchpadMetrics::compute(w, h);
-        if self.launchpad_folder_open.is_some() {
-            let len = self.launchpad_folder_len.max(1);
-            let fcols = m.cols.min(4).max(2);
+        let m = LauncherGridMetrics::compute(w, h);
+        if self.launcher_folder_open.is_some() {
+            let fcols = m.cols.clamp(2, 4);
+            let len = self.launcher_folder_len.max(1);
             let frows = len.div_ceil(fcols).max(1);
             let fw = (fcols as f32 * 112.0 + 48.0).min(w - 48.0);
             let fh = (frows as f32 * 104.0 + 92.0).min(h - 120.0);
@@ -4761,19 +3241,21 @@ impl ShellState {
         if lx >= 0.0 && ly >= 0.0 {
             let c = (lx / step_x).floor() as usize;
             let r = (ly / step_y).floor() as usize;
-            if c < m.cols && r < m.rows {
-                if (lx - c as f32 * step_x) <= m.cell_w && (ly - r as f32 * step_y) <= m.cell_h {
-                    let slot = r * m.cols + c;
-                    if self.launchpad_item_count == 0
-                        || self.launchpad_page * m.per_page + slot < self.launchpad_item_count
-                    {
-                        return Some(slot);
-                    }
+            if c < m.cols
+                && r < m.rows
+                && (lx - c as f32 * step_x) <= m.cell_w
+                && (ly - r as f32 * step_y) <= m.cell_h
+            {
+                let slot = r * m.cols + c;
+                if self.launcher_item_count == 0
+                    || self.launcher_page * m.per_page + slot < self.launcher_item_count
+                {
+                    return Some(slot);
                 }
             }
         }
-        if self.launchpad_item_count > m.per_page && (py - m.dots_y).abs() <= 14.0 {
-            let total_pages = self.launchpad_item_count.div_ceil(m.per_page).max(1);
+        if self.launcher_item_count > m.per_page && (py - m.dots_y).abs() <= 14.0 {
+            let total_pages = self.launcher_item_count.div_ceil(m.per_page).max(1);
             let total_dots_w = total_pages as f32 * m.dot_size
                 + (total_pages - 1) as f32 * (m.dot_step - m.dot_size);
             let dx0 = (w - total_dots_w) * 0.5;
@@ -5369,18 +3851,18 @@ impl ShellState {
             }
             return true;
         }
-        if self.overlay == ActiveOverlay::Launcher && self.launchpad_folder_open.is_none() {
-            let items = self.build_launchpad_items();
-            let m = LaunchpadMetrics::compute(
+        if self.overlay == ActiveOverlay::Launcher && self.launcher_folder_open.is_none() {
+            let items = self.build_launcher_items();
+            let m = LauncherGridMetrics::compute(
                 self.layout.launcher.size.w as f32,
                 self.layout.launcher.size.h as f32,
             );
             let total_pages = items.len().div_ceil(m.per_page).max(1);
-            if delta_y > 0.0 && self.launchpad_page + 1 < total_pages {
-                self.launchpad_page += 1;
+            if delta_y > 0.0 && self.launcher_page + 1 < total_pages {
+                self.launcher_page += 1;
                 self.ui_dirty = true;
-            } else if delta_y < 0.0 && self.launchpad_page > 0 {
-                self.launchpad_page -= 1;
+            } else if delta_y < 0.0 && self.launcher_page > 0 {
+                self.launcher_page -= 1;
                 self.ui_dirty = true;
             }
             return true;
@@ -6872,23 +5354,23 @@ impl ShellState {
             return res;
         }
 
-        // 4. Adaptive Launchpad clicks (apps, System Tools folder, pagination dots)
+        // 4. Adaptive App Launcher clicks (apps, System Tools folder, pagination dots)
         if self.overlay == ActiveOverlay::Launcher {
-            let items = self.build_launchpad_items();
+            let items = self.build_launcher_items();
             let w = self.layout.launcher.size.w as f32;
             let h = self.layout.launcher.size.h as f32;
-            let m = LaunchpadMetrics::compute(w, h);
+            let m = LauncherGridMetrics::compute(w, h);
 
-            if let Some(folder_idx) = self.launchpad_folder_open {
-                if let Some(LaunchpadItem::Folder { entries, .. }) = items.get(folder_idx) {
-                    let fcols = m.cols.min(4).max(2);
+            if let Some(folder_idx) = self.launcher_folder_open {
+                if let Some(LauncherGridItem::Folder { entries, .. }) = items.get(folder_idx) {
+                    let fcols = m.cols.clamp(2, 4);
                     let frows = entries.len().div_ceil(fcols).max(1);
                     let fw = (fcols as f32 * 112.0 + 48.0).min(w - 48.0);
                     let fh = (frows as f32 * 104.0 + 92.0).min(h - 120.0);
                     let fx = (w - fw) * 0.5;
                     let fy = (h - fh) * 0.5;
                     if !Rect::new(fx, fy, fw, fh).contains(px, py) {
-                        self.launchpad_folder_open = None;
+                        self.launcher_folder_open = None;
                         self.ui_dirty = true;
                         return ShellClickResult {
                             consumed: true,
@@ -6907,7 +5389,7 @@ impl ShellState {
                         if cell.contains(px, py) {
                             let exec = app.clean_exec();
                             self.overlay = ActiveOverlay::None;
-                            self.launchpad_folder_open = None;
+                            self.launcher_folder_open = None;
                             self.model.launcher_query.clear();
                             self.ui_dirty = true;
                             return ShellClickResult {
@@ -6918,7 +5400,7 @@ impl ShellState {
                         }
                     }
                 } else {
-                    self.launchpad_folder_open = None;
+                    self.launcher_folder_open = None;
                 }
                 self.ui_dirty = true;
                 return ShellClickResult {
@@ -6928,7 +5410,7 @@ impl ShellState {
             }
 
             let total_pages = items.len().div_ceil(m.per_page).max(1);
-            let cur_page = self.launchpad_page.min(total_pages - 1);
+            let cur_page = self.launcher_page.min(total_pages - 1);
             if total_pages > 1 {
                 let total_dots_w = total_pages as f32 * m.dot_size
                     + (total_pages - 1) as f32 * (m.dot_step - m.dot_size);
@@ -6941,7 +5423,7 @@ impl ShellState {
                         24.0,
                     );
                     if dot_hit.contains(px, py) {
-                        self.launchpad_page = p;
+                        self.launcher_page = p;
                         self.ui_dirty = true;
                         return ShellClickResult {
                             consumed: true,
@@ -6963,7 +5445,7 @@ impl ShellState {
                 );
                 if tile.contains(px, py) {
                     match item {
-                        LaunchpadItem::App(app) => {
+                        LauncherGridItem::App(app) => {
                             let exec = app.clean_exec();
                             self.overlay = ActiveOverlay::None;
                             self.model.launcher_query.clear();
@@ -6974,8 +5456,8 @@ impl ShellState {
                                 ..Default::default()
                             };
                         }
-                        LaunchpadItem::Folder { .. } => {
-                            self.launchpad_folder_open = Some(start + i);
+                        LauncherGridItem::Folder { .. } => {
+                            self.launcher_folder_open = Some(start + i);
                             self.ui_dirty = true;
                             return ShellClickResult {
                                 consumed: true,
@@ -6993,7 +5475,7 @@ impl ShellState {
                     && px >= m.search_rect.x + m.search_rect.w - 34.0
                 {
                     self.model.launcher_query.clear();
-                    self.launchpad_page = 0;
+                    self.launcher_page = 0;
                 }
                 self.ui_dirty = true;
                 self.overlay_dirty = true;
@@ -7147,13 +5629,16 @@ impl ShellState {
                 self.model.wifi_enabled = !self.model.wifi_enabled;
                 let en = self.model.wifi_enabled;
                 let tx = self.wifi_scan_tx.clone();
+                let wake = self.wake.clone();
                 if !cfg!(test) {
                     std::thread::spawn(move || {
                         let _ = futures_lite::future::block_on(set_wifi_enabled_dbus(en));
                         if en {
                             std::thread::sleep(Duration::from_millis(600));
                             let res = scan_wifi_networks_nmcli();
-                            let _ = tx.send(res);
+                            if tx.send(res).is_ok() {
+                                wake.notify();
+                            }
                         }
                     });
                 }
@@ -7191,35 +5676,30 @@ impl ShellState {
                 if !cfg!(test) {
                     let scan_tx = self.wifi_scan_tx.clone();
                     let conn_tx = self.wifi_connect_tx.clone();
+                    let wake = self.wake.clone();
                     std::thread::spawn(move || {
-                        let out = if was_saved_attempt {
-                            Command::new("nmcli")
-                                .args(["connection", "up", &ssid])
-                                .output()
-                        } else {
-                            Command::new("nmcli")
-                                .args(["dev", "wifi", "connect", &ssid])
-                                .output()
+                        let (ok, error_msg) = match futures_lite::future::block_on(
+                            connect_wifi_network_dbus(&ssid, None, was_saved_attempt),
+                        ) {
+                            Ok(()) => (true, None),
+                            Err(e) => (false, (!e.is_empty()).then_some(e)),
                         };
-                        let (ok, error_msg) = match out {
-                            Ok(o) if o.status.success() => (true, None),
-                            Ok(o) => {
-                                let stderr = String::from_utf8_lossy(&o.stderr).trim().to_string();
-                                let stdout = String::from_utf8_lossy(&o.stdout).trim().to_string();
-                                let msg = if !stderr.is_empty() { stderr } else { stdout };
-                                (false, (!msg.is_empty()).then_some(msg))
-                            }
-                            Err(e) => (false, Some(e.to_string())),
-                        };
-                        let _ = conn_tx.send(WifiConnectResult {
-                            ssid,
-                            security,
-                            ok,
-                            error_msg,
-                            was_saved_attempt,
-                        });
+                        if conn_tx
+                            .send(WifiConnectResult {
+                                ssid,
+                                security,
+                                ok,
+                                error_msg,
+                                was_saved_attempt,
+                            })
+                            .is_ok()
+                        {
+                            wake.notify();
+                        }
                         let res = scan_wifi_networks_nmcli();
-                        let _ = scan_tx.send(res);
+                        if scan_tx.send(res).is_ok() {
+                            wake.notify();
+                        }
                     });
                 }
                 self.topbar_dirty = true;
@@ -7231,11 +5711,7 @@ impl ShellState {
             PopupAction::SetPowerProfile(profile) => {
                 self.model.power_profile = profile.clone();
                 if !cfg!(test) {
-                    std::thread::spawn(move || {
-                        let _ = Command::new("powerprofilesctl")
-                            .args(["set", &profile])
-                            .status();
-                    });
+                    dispatch_power_profile(profile);
                 }
                 self.topbar_dirty = true;
                 self.popup_dirty = true;
@@ -7405,34 +5881,34 @@ impl ShellState {
             }
             ActiveOverlay::Launcher => {
                 if sym == keysyms::KEY_Escape.into() {
-                    if self.launchpad_folder_open.is_some() {
-                        self.launchpad_folder_open = None;
+                    if self.launcher_folder_open.is_some() {
+                        self.launcher_folder_open = None;
                     } else {
                         self.overlay = ActiveOverlay::None;
                         self.model.launcher_query.clear();
                     }
-                } else if sym == keysyms::KEY_Left.into() && self.launchpad_page > 0 {
-                    self.launchpad_page -= 1;
+                } else if sym == keysyms::KEY_Left.into() && self.launcher_page > 0 {
+                    self.launcher_page -= 1;
                 } else if sym == keysyms::KEY_Right.into() {
-                    let items = self.build_launchpad_items();
-                    let m = LaunchpadMetrics::compute(
+                    let items = self.build_launcher_items();
+                    let m = LauncherGridMetrics::compute(
                         self.layout.launcher.size.w as f32,
                         self.layout.launcher.size.h as f32,
                     );
                     let total_pages = items.len().div_ceil(m.per_page).max(1);
-                    if self.launchpad_page + 1 < total_pages {
-                        self.launchpad_page += 1;
+                    if self.launcher_page + 1 < total_pages {
+                        self.launcher_page += 1;
                     }
                 } else if sym == keysyms::KEY_BackSpace.into() {
                     self.model.launcher_query.pop();
-                    self.launchpad_folder_open = None;
-                    self.launchpad_page = 0;
+                    self.launcher_folder_open = None;
+                    self.launcher_page = 0;
                     self.ui.reset_caret_blink();
                     self.last_launcher_caret_visible = true;
                 } else if let Some(c) = ch.filter(|c| !c.is_control()) {
                     self.model.launcher_query.push(c);
-                    self.launchpad_folder_open = None;
-                    self.launchpad_page = 0;
+                    self.launcher_folder_open = None;
+                    self.launcher_page = 0;
                     self.ui.reset_caret_blink();
                     self.last_launcher_caret_visible = true;
                 }
@@ -7696,7 +6172,7 @@ impl ShellState {
             self.ui_dirty = false;
         }
         if self.topbar_dirty {
-            let (tb_buf, tb_reg) = render_topbar_buffer(
+            let (tb_buf, tb_reg) = render_topbar_buffer_into(
                 &self.layout,
                 theme,
                 &mut self.fonts,
@@ -7706,6 +6182,7 @@ impl ShellState {
                 self.user_avatar.as_ref(),
                 self.ui.pointer_x,
                 self.ui.pointer_y,
+                &mut self.topbar_pixels,
             );
             self.topbar_ui_buf = Some(tb_buf);
             self.topbar_regions = Some(tb_reg);
@@ -7720,7 +6197,7 @@ impl ShellState {
                 None
             };
             let bounce_lifts = self.compute_bounce_lifts();
-            self.dock_ui_buf = Some(render_dock_buffer(
+            self.dock_ui_buf = Some(render_dock_buffer_into(
                 &self.layout,
                 theme,
                 &mut self.fonts,
@@ -7732,6 +6209,7 @@ impl ShellState {
                 &bounce_lifts,
                 self.dock_hide_offset,
                 self.model.dock_light_fg,
+                &mut self.dock_pixels,
             ));
             self.dock_dirty = false;
         }
@@ -7853,13 +6331,13 @@ impl ShellState {
                     render_power_splash_buffer(out_w, out_h, ps, Instant::now(), &mut self.fonts)
                 }),
                 _ => {
-                    let launchpad_items = if self.overlay == ActiveOverlay::Launcher {
-                        let items = self.build_launchpad_items();
-                        self.launchpad_item_count = items.len();
-                        self.launchpad_folder_len = self
-                            .launchpad_folder_open
+                    let launcher_items = if self.overlay == ActiveOverlay::Launcher {
+                        let items = self.build_launcher_items();
+                        self.launcher_item_count = items.len();
+                        self.launcher_folder_len = self
+                            .launcher_folder_open
                             .and_then(|fi| match items.get(fi) {
-                                Some(LaunchpadItem::Folder { entries, .. }) => Some(entries.len()),
+                                Some(LauncherGridItem::Folder { entries, .. }) => Some(entries.len()),
                                 _ => None,
                             })
                             .unwrap_or(0);
@@ -7874,9 +6352,9 @@ impl ShellState {
                         &mut self.fonts,
                         &self.model,
                         self.cc_subpanel,
-                        &launchpad_items,
-                        self.launchpad_page,
-                        self.launchpad_folder_open,
+                        &launcher_items,
+                        self.launcher_page,
+                        self.launcher_folder_open,
                         &mut self.auth_model,
                         self.polkit_prompt.as_ref(),
                         self.screenshot_select.as_ref(),
@@ -8489,7 +6967,7 @@ impl ShellState {
             }
         }
 
-        // Overlay (Control Center or Launchpad + Folder Glass) UI + Frosted Backdrop + Drop Shadow
+        // Overlay (Control Center or App Launcher + Folder Glass) UI + Frosted Backdrop + Drop Shadow
         if self.overlay != ActiveOverlay::ScreenshotSelect {
             if let Some((rect, buf)) = &self.overlay_ui_buf {
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
@@ -8797,13 +7275,13 @@ impl ShellState {
                 }
             }
             ActiveOverlay::Launcher => {
-                if let Some(folder_idx) = self.launchpad_folder_open {
-                    let items = self.build_launchpad_items();
-                    if let Some(LaunchpadItem::Folder { entries, .. }) = items.get(folder_idx) {
+                if let Some(folder_idx) = self.launcher_folder_open {
+                    let items = self.build_launcher_items();
+                    if let Some(LauncherGridItem::Folder { entries, .. }) = items.get(folder_idx) {
                         let lw = self.layout.launcher.size.w as f32;
                         let lh = self.layout.launcher.size.h as f32;
-                        let m = LaunchpadMetrics::compute(lw, lh);
-                        let fcols = m.cols.min(4).max(2);
+                        let m = LauncherGridMetrics::compute(lw, lh);
+                        let fcols = m.cols.clamp(2, 4);
                         let frows = entries.len().div_ceil(fcols).max(1);
                         let fw = ((fcols as f32 * 112.0 + 48.0).min(lw - 48.0)).round() as i32;
                         let fh = ((frows as f32 * 104.0 + 92.0).min(lh - 120.0)).round() as i32;
@@ -8857,252 +7335,6 @@ impl ShellState {
 
         out
     }
-
-    fn dock_slot_at(&self, theme: &RageTheme, px: f32, py: f32) -> Option<(usize, &DockSlot)> {
-        if self.dock_hide_offset >= 18.0 {
-            return None;
-        }
-        let bounce_lifts = self.compute_bounce_lifts();
-        let mag_layout = compute_dock_mag_layout(
-            &self.layout,
-            theme,
-            &self.dock_slots,
-            self.dock_mag_ramp,
-            self.dock_mag_focus_x,
-            &bounce_lifts,
-            self.dock_hide_offset,
-        );
-        self.dock_slots.iter().enumerate().find(|(idx, s)| {
-            if s.is_divider {
-                return false;
-            }
-            let (cx, top_y, size) = mag_layout.slots[*idx];
-            Rect::new(cx - size * 0.5, top_y, size, size + 16.0).contains(px, py)
-        })
-    }
-}
-
-fn default_pinned_apps() -> Vec<String> {
-    [
-        "rage-files",
-        "rage-store",
-        "rage-terminal",
-        "rage-settings",
-        "rage-editor",
-        "rage-preview",
-        "rage-calc",
-        "rage-monitor",
-        "rage-screenshot",
-    ]
-    .into_iter()
-    .map(String::from)
-    .collect()
-}
-
-fn curated_dock_meta(id: &str) -> Option<(&'static str, IconKind)> {
-    match id {
-        "rage-files" => Some(("Files", IconKind::Files)),
-        "rage-store" => Some(("App Store", IconKind::Store)),
-        "rage-terminal" => Some(("Terminal", IconKind::Terminal)),
-        "rage-settings" => Some(("Settings", IconKind::Settings)),
-        "rage-editor" => Some(("Text Editor", IconKind::Editor)),
-        "rage-preview" => Some(("Preview", IconKind::Preview)),
-        "rage-calc" => Some(("Calculator", IconKind::Calculator)),
-        "rage-monitor" => Some(("System Monitor", IconKind::Monitor)),
-        "rage-screenshot" => Some(("Screenshot", IconKind::Screenshot)),
-        _ => None,
-    }
-}
-
-fn dock_app_matches(a: &str, b: &str) -> bool {
-    crate::handlers::app_ids_match(a, b)
-}
-
-pub fn dock_config_path() -> Option<PathBuf> {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("rageos").join("dock.conf"))
-}
-
-pub fn parse_pinned_apps(raw: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for line in raw.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if !out.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
-}
-
-pub fn serialize_pinned_apps(apps: &[String]) -> String {
-    let mut out = String::from("# RageOS Dock pinned apps\n");
-    for id in apps {
-        let trimmed = id.trim();
-        if !trimmed.is_empty() {
-            out.push_str(trimmed);
-            out.push('\n');
-        }
-    }
-    out
-}
-
-fn load_pinned_apps() -> Vec<String> {
-    if cfg!(test) {
-        return default_pinned_apps();
-    }
-    let Some(path) = dock_config_path() else {
-        return default_pinned_apps();
-    };
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return default_pinned_apps();
-    };
-    parse_pinned_apps(&raw)
-}
-
-fn save_pinned_apps(apps: &[String]) {
-    if cfg!(test) {
-        return;
-    }
-    let Some(path) = dock_config_path() else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(path, serialize_pinned_apps(apps));
-}
-
-fn dock_slot_key(slot: &DockSlot) -> Option<String> {
-    match &slot.action {
-        DockAction::ToggleLauncher => Some("launcher".into()),
-        DockAction::LaunchOrFocus { app_id, .. } => Some(app_id.clone()),
-        DockAction::OpenTrash => Some("trash".into()),
-        DockAction::Divider => None,
-    }
-}
-
-fn analyze_wallpaper_top_strip(img: &PremulImage, strip_h: i32) -> (bool, bool) {
-    let w = img.width.max(1);
-    let h = strip_h.clamp(1, img.height.max(1));
-    let left_end = (w as f64 * 0.40).round() as i32;
-    let right_start = (w as f64 * 0.60).round() as i32;
-
-    let mut all_sum = 0.0_f64;
-    let mut all_cnt = 0_u64;
-    let mut left_sum = 0.0_f64;
-    let mut left_cnt = 0_u64;
-    let mut right_sum = 0.0_f64;
-    let mut right_cnt = 0_u64;
-    let mut detail_sum = 0.0_f64;
-    let mut detail_cnt = 0_u64;
-
-    let luma_at = |x: i32, y: i32| -> f64 {
-        let idx = ((y * img.width + x) * 4) as usize;
-        let Some(px) = img.data.get(idx..idx + 4) else {
-            return 0.0;
-        };
-        0.2126 * px[2] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[0] as f64
-    };
-
-    for y in (0..h).step_by(2) {
-        for x in (0..w).step_by(4) {
-            let l = luma_at(x, y);
-            all_sum += l;
-            all_cnt += 1;
-            if x < left_end {
-                left_sum += l;
-                left_cnt += 1;
-            } else if x >= right_start {
-                right_sum += l;
-                right_cnt += 1;
-            }
-            if x + 4 < w && y + 2 < h {
-                let d = (l - luma_at(x + 4, y)).abs() + (l - luma_at(x, y + 2)).abs();
-                detail_sum += d * 0.5;
-                detail_cnt += 1;
-            }
-        }
-    }
-
-    let all_lum = if all_cnt > 0 { all_sum / all_cnt as f64 } else { 0.0 };
-    let left_lum = if left_cnt > 0 { left_sum / left_cnt as f64 } else { all_lum };
-    let right_lum = if right_cnt > 0 { right_sum / right_cnt as f64 } else { all_lum };
-    let zone_cnt = left_cnt + right_cnt;
-    let zones_lum = if zone_cnt > 0 {
-        (left_sum + right_sum) / zone_cnt as f64
-    } else {
-        all_lum
-    };
-    let min_zone_lum = left_lum.min(right_lum);
-    let contrast_span = (left_lum - right_lum).abs();
-    let avg_detail = if detail_cnt > 0 {
-        detail_sum / detail_cnt as f64
-    } else {
-        0.0
-    };
-    let light_fg = zones_lum < 155.0
-        || min_zone_lum < 115.0
-        || avg_detail > 12.0
-        || (contrast_span > 70.0 && zones_lum < 185.0);
-    (light_fg, true)
-}
-
-fn analyze_wallpaper_dock_strip(
-    img: &PremulImage,
-    dock_h_phys: i32,
-    is_dark: bool,
-    floating: bool,
-    reduce_transparency: bool,
-) -> bool {
-    if reduce_transparency || !floating {
-        return is_dark;
-    }
-    if is_dark {
-        return true;
-    }
-    let w = img.width.max(1);
-    let h = img.height.max(1);
-    let x0 = (w / 4).clamp(0, w - 1);
-    let x1 = ((3 * w) / 4).max(x0 + 1).min(w);
-    let y0 = (h - dock_h_phys - 16).clamp(0, h - 1);
-
-    let mut lum_sum = 0.0_f64;
-    let mut lum_cnt = 0_u64;
-    for y in (y0..h).step_by(2) {
-        for x in (x0..x1).step_by(4) {
-            let idx = ((y * w + x) * 4) as usize;
-            if let Some(px) = img.data.get(idx..idx + 4) {
-                let l = 0.2126 * px[2] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[0] as f64;
-                lum_sum += l;
-                lum_cnt += 1;
-            }
-        }
-    }
-    let avg_lum = if lum_cnt > 0 { lum_sum / lum_cnt as f64 } else { 255.0 };
-    let effective_lum = avg_lum * 0.90 + 255.0 * 0.10;
-    effective_lum < 155.0
-}
-
-fn resolve_user_avatar_path() -> Option<String> {
-    if let Ok(home) = std::env::var("HOME") {
-        for name in [".face", ".face.icon"] {
-            let p = std::path::PathBuf::from(&home).join(name);
-            if p.exists() {
-                return Some(p.to_string_lossy().into_owned());
-            }
-        }
-    }
-    resolve_asset_path("avatars", "1.jpg").map(|p| p.to_string_lossy().into_owned())
-}
-
-fn load_user_avatar_image() -> Option<PremulImage> {
-    let path = resolve_user_avatar_path()?;
-    load_image_file(std::path::Path::new(&path), 64, 64, true)
 }
 
 fn expand_rect(rect: Rectangle<i32, Logical>, pad: i32, offset_y: i32) -> Rectangle<i32, Logical> {
@@ -9122,1775 +7354,11 @@ fn region_handle_cursor(handle: RegionHandle) -> CursorShape {
     }
 }
 
-pub fn spawn_app_command(exec: &str, wayland_socket: &str) {
-    let mut parts = exec.split_whitespace();
-    let Some(cmd) = parts.next() else {
-        return;
-    };
-    let args: Vec<String> = parts.map(str::to_string).collect();
-    spawn_app_with_args(cmd, &args, wayland_socket);
-}
-
-/// Spawns a desktop application passing explicit argument vector (preserving spaces in file paths).
-pub fn spawn_app_with_args(cmd: &str, args: &[String], wayland_socket: &str) {
-    let mut command = Command::new(cmd);
-    command.args(args).env("WAYLAND_DISPLAY", wayland_socket);
-    rage_sys::scheduler::configure_child_normal_priority(&mut command);
-    match command.spawn() {
-        Ok(mut child) => {
-            std::thread::spawn(move || {
-                let _ = child.wait();
-            });
-        }
-        Err(err) => {
-            tracing::warn!(%cmd, ?args, ?err, "Failed to launch application from shell");
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn computes_topbar_and_dynamic_floating_dock_geometry() {
-        let mut theme = RageTheme::default();
-        let layout = ShellLayout::compute(&theme, Size::from((1280, 800)), 6);
-        assert_eq!(layout.topbar.size.h, theme.shell.topbar_height);
-        assert_eq!(layout.dock.size.h, theme.shell.dock_height);
-        // 6 icons (54px) + 4 gaps (16px) + divider (24px) + 2*padding (32px) = 444px
-        assert_eq!(layout.dock.size.w, 444);
-        assert_eq!(layout.dock.loc.x, (1280 - 444) / 2);
-        assert_eq!(layout.dock_radius, theme.geometry.dock_radius);
-
-        theme.shell.dock_style = DockStyle::FullPanel;
-        let full = ShellLayout::compute(&theme, Size::from((1280, 800)), 6);
-        assert_eq!(full.dock.size.w, 1280);
-        assert_eq!(full.dock.loc.x, 0);
-        assert_eq!(full.dock_radius, 0.0);
-    }
-
-    #[test]
-    fn toggles_control_center_and_dark_mode_on_clicks() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-
-        // Click Control Center icon in TopBar -> opens Control Center
-        let top_reg = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
-        let top_click = shell.handle_pointer_press(
-            top_reg.cc_icon.x + top_reg.cc_icon.w * 0.5,
-            14.0,
-            false,
-            &mut theme,
-        );
-        assert!(top_click.consumed);
-        assert_eq!(shell.overlay, ActiveOverlay::ControlCenter);
-
-        // Click Dark Mode tile inside Control Center 2x3 grid
-        let reg = ControlCenterRegions::compute(&shell.layout);
-        let tile_x = shell.layout.control_center.loc.x as f32 + reg.dark_mode.x + 20.0;
-        let tile_y = shell.layout.control_center.loc.y as f32 + reg.dark_mode.y + 20.0;
-        let cc_click = shell.handle_pointer_press(tile_x, tile_y, false, &mut theme);
-        assert!(cc_click.consumed);
-        assert!(cc_click.theme_changed);
-        assert_eq!(theme.mode, ThemeMode::Dark);
-    }
-
-    #[test]
-    fn dock_magnification_raises_cosine_bell_around_cursor() {
-        let theme = RageTheme::default();
-        let shell = ShellState::new(&theme);
-        let first_x = shell.dock_slots[0].rect.x + 27.0 - shell.layout.dock.loc.x as f32;
-        let mags = dock_slot_magnification(
-            &shell.dock_slots,
-            shell.layout.dock.loc.x as f32,
-            54.0,
-            16.0,
-            1.0,
-            first_x,
-        );
-        assert!(mags[0].1 > 1.20);
-        assert!(mags[0].1 > mags[1].1);
-        assert!(mags[1].1 > mags[2].1);
-    }
-
-    #[test]
-    fn dock_divider_stays_centered_between_neighbors_during_magnification() {
-        let theme = RageTheme::default();
-        let shell = ShellState::new(&theme);
-        let div_idx = shell
-            .dock_slots
-            .iter()
-            .position(|s| s.is_divider)
-            .expect("dock should contain a divider");
-        assert!(div_idx > 1 && div_idx + 1 < shell.dock_slots.len());
-
-        let dock_x = shell.layout.dock.loc.x as f32;
-        let test_cases = [
-            (0usize, 0.0f32),
-            (0usize, 1.0f32),
-            (div_idx - 2, 1.0f32),
-            (div_idx - 1, 1.0f32),
-            (div_idx + 1, 1.0f32),
-        ];
-
-        for (focus_idx, ramp) in test_cases {
-            let slot = &shell.dock_slots[focus_idx];
-            let focus_x = (slot.rect.x - dock_x) + slot.rect.w * 0.5;
-            let layout = compute_dock_mag_layout(
-                &shell.layout,
-                &theme,
-                &shell.dock_slots,
-                ramp,
-                focus_x,
-                &[],
-                0.0,
-            );
-            let (prev_cx, _, prev_sz) = layout.slots[div_idx - 1];
-            let (div_cx, _, _) = layout.slots[div_idx];
-            let (next_cx, _, next_sz) = layout.slots[div_idx + 1];
-
-            let left_gap = div_cx - (prev_cx + prev_sz * 0.5);
-            let right_gap = (next_cx - next_sz * 0.5) - div_cx;
-            assert!(
-                left_gap > 4.0 && right_gap > 4.0,
-                "divider collapsed toward neighbor (focus={focus_idx}, ramp={ramp}): left_gap={left_gap}, right_gap={right_gap}"
-            );
-            assert!(
-                (left_gap - right_gap).abs() < 0.01,
-                "divider off-center (focus={focus_idx}, ramp={ramp}): left_gap={left_gap}, right_gap={right_gap}"
-            );
-        }
-    }
-
-    #[test]
-    fn dock_magnify_disabled_keeps_target_zero_on_hover() {
-        let mut theme = RageTheme::default();
-        theme.shell.dock_magnify = false;
-        let mut shell = ShellState::new(&theme);
-        assert!(!shell.dock_magnify);
-        let slot = &shell.dock_slots[1];
-        shell.handle_pointer_motion(
-            slot.rect.x + slot.rect.w * 0.5,
-            slot.rect.y + slot.rect.h * 0.5,
-            &theme,
-            false,
-        );
-        assert_eq!(shell.dock_mag_target, 0.0);
-    }
-
-    #[test]
-    fn dock_pinned_apps_roundtrip_and_dual_divider_for_unpinned_running() {
-        let sample = ["rage-files".to_string(), "org.example.App".to_string()];
-        let encoded = serialize_pinned_apps(&sample);
-        assert_eq!(parse_pinned_apps(&encoded), sample);
-
-        let theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        assert_eq!(shell.dock_slots.iter().filter(|s| s.is_divider).count(), 1);
-
-        shell.rebuild_dock_slots(&theme, &["firefox".to_string()]);
-        assert_eq!(shell.dock_slots.iter().filter(|s| s.is_divider).count(), 2);
-
-        shell.toggle_pin_app("firefox", &theme);
-        assert!(shell.is_app_pinned("firefox"));
-        assert_eq!(shell.dock_slots.iter().filter(|s| s.is_divider).count(), 1);
-    }
-
-    #[test]
-    fn dock_autohide_respects_grace_dwell_and_edge_reveal() {
-        let mut theme = RageTheme::default();
-        theme.shell.dock_auto_hide = true;
-        let mut shell = ShellState::new(&theme);
-        shell.dock_last_tick = Instant::now() - Duration::from_millis(16);
-        shell.handle_pointer_motion(400.0, 120.0, &theme, false);
-        assert!(shell.dock_leave_at.is_some());
-
-        // Within 260ms grace dwell, Dock does not immediately slide away
-        shell.tick_animations();
-        assert_eq!(shell.dock_hide_offset, 0.0);
-
-        // After dwell expires, Dock begins hiding smoothly
-        shell.dock_leave_at = Some(Instant::now() - Duration::from_millis(300));
-        shell.dock_last_tick = Instant::now() - Duration::from_millis(20);
-        shell.tick_animations();
-        assert!(shell.dock_hide_offset > 0.0);
-
-        // Moving pointer to bottom 2px edge reveals Dock cleanly
-        shell.dock_hide_offset = 80.0;
-        shell.handle_pointer_motion(400.0, (shell.output_size.h - 1) as f32, &theme, false);
-        shell.dock_last_tick = Instant::now() - Duration::from_millis(20);
-        shell.tick_animations();
-        assert!(shell.dock_hide_offset < 80.0);
-    }
-
-    #[test]
-    fn dock_launch_bounce_only_triggers_for_unrunning_apps_and_stops_on_map() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        let slot = shell.dock_slots[1].clone();
-        let cx = slot.rect.x + slot.rect.w * 0.5;
-        let cy = slot.rect.y + slot.rect.h * 0.5;
-
-        let click = shell.handle_pointer_press(cx, cy, false, &mut theme);
-        assert_eq!(click.dock_click_app_id.as_deref(), Some("rage-files"));
-        assert!(shell.dock_bounces.get("rage-files").is_some_and(|b| b.launching));
-
-        // When window maps, rebuild stops launch flag cleanly to finish current hop
-        shell.rebuild_dock_slots(&theme, &["rage-files".to_string()]);
-        assert!(shell.dock_bounces.get("rage-files").is_some_and(|b| !b.launching));
-
-        // Clicking an already-running app does not re-trigger launch bounce
-        shell.dock_bounces.clear();
-        let click2 = shell.handle_pointer_press(cx, cy, false, &mut theme);
-        assert_eq!(click2.dock_click_app_id.as_deref(), Some("rage-files"));
-        assert!(!shell.dock_bounces.contains_key("rage-files"));
-    }
-
-    #[test]
-    fn polkit_prompt_handles_password_typing_submit_and_escape_cancel() {
-        let theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.open_polkit_prompt(
-            "ck-1".into(),
-            "anc".into(),
-            "org.freedesktop.policykit.exec".into(),
-            "Authentication is needed to run a privileged command".into(),
-        );
-        assert_eq!(shell.overlay, ActiveOverlay::PolkitAuth);
-
-        assert!(shell.handle_overlay_key(keysyms::KEY_a.into(), Some('s')));
-        assert!(shell.handle_overlay_key(keysyms::KEY_b.into(), Some('e')));
-        assert!(shell.handle_overlay_key(keysyms::KEY_c.into(), Some('c')));
-        assert!(shell.handle_overlay_key(keysyms::KEY_Return.into(), None));
-        assert_eq!(
-            shell.take_polkit_submit(),
-            Some(("ck-1".into(), "sec".into()))
-        );
-
-        // Wrong password clears entry and exposes retry error without closing dialog
-        assert!(!shell.complete_polkit_auth("ck-1", false));
-        assert_eq!(shell.overlay, ActiveOverlay::PolkitAuth);
-        let p = shell.polkit_prompt.as_ref().unwrap();
-        assert!(p.password.is_empty());
-        assert!(p.error.is_some());
-
-        // Escape cancels prompt cleanly
-        assert!(shell.handle_overlay_key(keysyms::KEY_Escape.into(), None));
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-        assert_eq!(shell.take_polkit_cancel(), Some("ck-1".into()));
-    }
-
-    #[test]
-    fn topbar_respects_visibility_flags_and_12h_clock() {
-        let mut theme = RageTheme::default();
-        theme.prefs.show_battery = false;
-        theme.prefs.show_wifi = false;
-        theme.prefs.show_search = false;
-        theme.prefs.clock_24h = false;
-
-        let shell = ShellState::new(&theme);
-        assert!(!shell.model.show_battery);
-        assert!(!shell.model.show_wifi);
-        assert!(!shell.model.show_search);
-        assert!(!shell.model.clock_24h);
-        assert!(
-            shell.model.clock_text.ends_with(" AM") || shell.model.clock_text.ends_with(" PM"),
-            "expected 12h clock suffix, got {}",
-            shell.model.clock_text
-        );
-
-        let mut fonts = FontCache::new();
-        let reg = crate::shell_ui::TopBarRegions::compute(&shell.layout, &mut fonts, &shell.model);
-        assert_eq!(reg.batt_icon.w, 0.0);
-        assert_eq!(reg.wifi_icon.w, 0.0);
-        assert_eq!(reg.search_icon.w, 0.0);
-        assert!(reg.cc_icon.w > 0.0);
-    }
-
-    #[test]
-    fn notification_history_dnd_and_center_actions() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-
-        // Under DND, notification still enters history for Notification Center without popping a toast
-        shell.model.dnd_enabled = true;
-        shell.push_notification(
-            11,
-            "rage-files".into(),
-            "Copy Complete".into(),
-            "3 files copied".into(),
-            vec!["open".into(), "Open".into()],
-        );
-        assert!(shell.toasts.is_empty());
-        assert_eq!(shell.notif_history.len(), 1);
-        assert_eq!(shell.model.notif_unread_count, 1);
-
-        // Normal notification shows a toast with clickable action button
-        shell.model.dnd_enabled = false;
-        shell.push_notification(
-            12,
-            "rage-updater".into(),
-            "Updates Ready".into(),
-            "4 packages available".into(),
-            vec!["view".into(), "View".into()],
-        );
-        assert_eq!(shell.toasts.len(), 1);
-        assert_eq!(shell.notif_history.len(), 2);
-
-        let r = shell.toast_rect(0);
-        let t0 = &shell.toasts[0];
-        let toast_reg = ToastHitRegions::compute(
-            r,
-            t0.body_lines.len(),
-            t0.actions.len(),
-            t0.progress.is_some(),
-            t0.thumbnail.is_some(),
-            t0.expire_ms > 0,
-        );
-        let ab = toast_reg.action_btns.first().copied().expect("toast action hitbox");
-        let click = shell.handle_pointer_press(ab.x + 8.0, ab.y + 8.0, false, &mut theme);
-        assert!(click.consumed);
-        assert!(!shell.toasts.iter().any(|t| !t.exiting));
-        assert_eq!(
-            shell.take_notif_actions(),
-            vec![NotifShellCommand::InvokeAction {
-                id: 12,
-                action_key: "view".into()
-            }]
-        );
-
-        // Open Notification Center via TopBar Clock and clear remaining history
-        let mut fonts = FontCache::new();
-        let tb = TopBarRegions::compute(&shell.layout, &mut fonts, &shell.model);
-        shell.handle_pointer_press(tb.clock_btn.x + 6.0, tb.clock_btn.y + 8.0, false, &mut theme);
-        assert_eq!(shell.overlay, ActiveOverlay::NotificationCenter);
-
-        let nc = NotificationCenterRegions::compute(
-            &shell.layout,
-            shell.model.dnd_enabled,
-            &shell.notif_history,
-            &shell.nc_expanded_groups,
-            shell.nc_scroll_y,
-        );
-        let cx = shell.layout.notification_center.loc.x as f32 + nc.clear_btn.x + 6.0;
-        let cy = shell.layout.notification_center.loc.y as f32 + nc.clear_btn.y + 6.0;
-        shell.handle_pointer_press(cx, cy, false, &mut theme);
-        assert!(shell.notif_history.is_empty());
-        assert_eq!(
-            shell.take_notif_actions(),
-            vec![NotifShellCommand::Dismiss { id: 11, reason: 2 }]
-        );
-    }
-
-    #[test]
-    fn critical_urgency_bypasses_dnd_and_persists() {
-        let theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.model.dnd_enabled = true;
-        shell.push_notification_record(NotificationRecord {
-            id: 21,
-            app_name: "System".into(),
-            summary: "Critical Battery".into(),
-            body: "3% remaining".into(),
-            urgency: 2,
-            expire_timeout: 5000,
-            ..NotificationRecord::default()
-        });
-        assert_eq!(shell.toasts.len(), 1);
-        assert_eq!(shell.toasts[0].expire_ms, 0);
-
-        // Simulated aging beyond normal 5s should NOT expire a critical banner.
-        shell.toasts[0].last_tick = Instant::now() - Duration::from_secs(10);
-        shell.tick_animations();
-        assert_eq!(shell.toasts.len(), 1);
-        assert!(!shell.toasts[0].exiting);
-    }
-
-    #[test]
-    fn hover_pauses_expiry_and_transient_emits_expired_dismiss() {
-        let theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.push_notification_record(NotificationRecord {
-            id: 31,
-            app_name: "Volume".into(),
-            summary: "Transient".into(),
-            body: "Muted".into(),
-            transient: true,
-            expire_timeout: 2000,
-            ..NotificationRecord::default()
-        });
-        assert!(shell.notif_history.is_empty());
-        assert_eq!(shell.toasts.len(), 1);
-
-        // Hover over toast -> pointer motion sets hovered and tick does not advance elapsed_ms.
-        let r = shell.toast_rect(0);
-        shell.handle_pointer_motion(r.x + 20.0, r.y + 20.0, &theme, false);
-        assert!(shell.toasts[0].hovered);
-        shell.toasts[0].last_tick = Instant::now() - Duration::from_secs(4);
-        shell.tick_animations();
-        assert_eq!(shell.toasts.len(), 1);
-        assert!(!shell.toasts[0].exiting);
-
-        // Leave toast -> elapsed_ms accumulates past expire_ms -> begins exit animation & queues Dismiss(reason=1).
-        shell.handle_pointer_motion(10.0, 10.0, &theme, false);
-        assert!(!shell.toasts[0].hovered);
-        shell.toasts[0].elapsed_ms = 2100.0;
-        shell.toasts[0].last_tick = Instant::now() - Duration::from_millis(50);
-        shell.tick_animations();
-        assert!(shell.toasts[0].exiting);
-        assert_eq!(
-            shell.take_notif_actions(),
-            vec![NotifShellCommand::Dismiss { id: 31, reason: 1 }]
-        );
-        // Advancing slide-out animation removes the expired toast cleanly.
-        for _ in 0..40 {
-            if shell.toasts.is_empty() {
-                break;
-            }
-            shell.toasts[0].last_tick = Instant::now() - Duration::from_millis(32);
-            shell.tick_animations();
-        }
-        assert!(shell.toasts.is_empty());
-    }
-
-    #[test]
-    fn multi_action_default_resident_and_focus_fallback() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.push_notification_record(NotificationRecord {
-            id: 41,
-            app_name: "rage-files".into(),
-            desktop_entry: "org.rageos.Files.desktop".into(),
-            summary: "Archive".into(),
-            body: "Done".into(),
-            resident: true,
-            actions: vec![
-                "default".into(),
-                "".into(),
-                "open".into(),
-                "Open".into(),
-                "reveal".into(),
-                "Show".into(),
-                "copy".into(),
-                "Copy".into(),
-                "ignored".into(),
-                "Extra".into(),
-            ],
-            ..NotificationRecord::default()
-        });
-        assert_eq!(shell.toasts[0].actions.len(), 3);
-        assert_eq!(shell.toasts[0].default_action.as_deref(), Some("default"));
-
-        let r = shell.toast_rect(0);
-        let t0 = &shell.toasts[0];
-        let reg = ToastHitRegions::compute(
-            r,
-            t0.body_lines.len(),
-            t0.actions.len(),
-            t0.progress.is_some(),
-            t0.thumbnail.is_some(),
-            t0.expire_ms > 0,
-        );
-        // Click 2nd pill ("reveal") -> resident keeps toast & history intact.
-        let click2 = shell.handle_pointer_press(
-            reg.action_btns[1].x + 6.0,
-            reg.action_btns[1].y + 6.0,
-            false,
-            &mut theme,
-        );
-        assert!(click2.consumed);
-        assert!(!shell.toasts[0].exiting);
-        assert_eq!(
-            shell.take_notif_actions(),
-            vec![NotifShellCommand::InvokeAction {
-                id: 41,
-                action_key: "reveal".into()
-            }]
-        );
-
-        // Click card body -> fires default action while resident still holds banner.
-        let click_body = shell.handle_pointer_press(r.x + 24.0, r.y + 24.0, false, &mut theme);
-        assert!(click_body.consumed);
-        assert!(!shell.toasts[0].exiting);
-        assert_eq!(
-            shell.take_notif_actions(),
-            vec![NotifShellCommand::InvokeAction {
-                id: 41,
-                action_key: "default".into()
-            }]
-        );
-
-        // Click close button -> starts exit animation and sends Dismiss(reason=2).
-        let click_close = shell.handle_pointer_press(
-            reg.close_btn.x + 4.0,
-            reg.close_btn.y + 4.0,
-            false,
-            &mut theme,
-        );
-        assert!(click_close.consumed);
-        assert!(shell.toasts[0].exiting);
-        assert_eq!(
-            shell.take_notif_actions(),
-            vec![NotifShellCommand::Dismiss { id: 41, reason: 2 }]
-        );
-
-        // Notification without default action focuses desktop_entry app on body click.
-        shell.push_notification_record(NotificationRecord {
-            id: 42,
-            app_name: "Files".into(),
-            desktop_entry: "org.rageos.Files.desktop".into(),
-            summary: "Copy".into(),
-            body: "Finished".into(),
-            ..NotificationRecord::default()
-        });
-        let r2 = shell.toast_rect(shell.toasts.len() - 1);
-        let click_focus = shell.handle_pointer_press(r2.x + 20.0, r2.y + 20.0, false, &mut theme);
-        assert_eq!(click_focus.focus_app_id.as_deref(), Some("org.rageos.Files"));
-    }
-
-    #[test]
-    fn wrap_notification_body_wraps_and_elides_cleanly() {
-        let mut fonts = FontCache::new();
-        let text = "Extracted twelve archive entries cleanly into Documents folder\nReady to inspect next batch of files";
-        let lines = crate::shell_ui::wrap_notification_body(&mut fonts, text, 190.0, 12.0, 2);
-        assert_eq!(lines.len(), 2);
-        assert!(!lines[0].is_empty());
-        assert!(lines[1].ends_with("..."));
-    }
-
-    #[test]
-    fn notification_card_height_grows_for_multiline_progress_and_actions() {
-        let mut fonts = FontCache::new();
-        let (_, compact_h) = compute_notification_body_and_height(
-            &mut fonts,
-            TOAST_WIDTH,
-            "Short msg",
-            0,
-            false,
-            false,
-            2,
-            true,
-        );
-        let (wrapped, rich_h) = compute_notification_body_and_height(
-            &mut fonts,
-            TOAST_WIDTH,
-            "Long transfer message that definitely wraps across two visible lines in toast",
-            2,
-            true,
-            true,
-            2,
-            true,
-        );
-        assert_eq!(wrapped.len(), 2);
-        assert!(rich_h > compact_h + 30.0, "compact={compact_h}, rich={rich_h}");
-    }
-
-    #[test]
-    fn toast_animations_slide_in_reflow_and_slide_out_on_rmb_dismiss() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.push_notification_record(NotificationRecord {
-            id: 101,
-            app_name: "Files".into(),
-            summary: "First".into(),
-            body: "Done".into(),
-            ..NotificationRecord::default()
-        });
-        shell.push_notification_record(NotificationRecord {
-            id: 102,
-            app_name: "Files".into(),
-            summary: "Second".into(),
-            body: "Downloading update package\nSecond line of text".into(),
-            actions: vec!["open".into(), "Open".into()],
-            ..NotificationRecord::default()
-        });
-        assert!(shell.toasts[0].anim_x > 100.0);
-        // Settle slide-in animation.
-        for _ in 0..40 {
-            for t in &mut shell.toasts {
-                t.last_tick = Instant::now() - Duration::from_millis(24);
-            }
-            if !shell.tick_animations() {
-                break;
-            }
-        }
-        assert!(shell.toasts.iter().all(|t| t.anim_x.abs() < 1.0));
-        let second_y_before = shell.toasts[1].anim_y;
-        assert!(second_y_before > shell.toasts[0].anim_y + 60.0);
-
-        // Right-click first toast triggers smooth slide-out and emits Dismiss(reason=2).
-        let r0 = shell.toast_rect(0);
-        let rmb = shell.handle_pointer_press(r0.x + 20.0, r0.y + 20.0, true, &mut theme);
-        assert!(rmb.consumed);
-        assert!(shell.toasts[0].exiting);
-        assert_eq!(
-            shell.take_notif_actions(),
-            vec![NotifShellCommand::Dismiss { id: 101, reason: 2 }]
-        );
-
-        // Advancing ticks removes exited card and smoothly reflows second card upward to y0.
-        for _ in 0..50 {
-            for t in &mut shell.toasts {
-                t.last_tick = Instant::now() - Duration::from_millis(24);
-            }
-            shell.tick_animations();
-        }
-        assert_eq!(shell.toasts.len(), 1);
-        assert_eq!(shell.toasts[0].id, 102);
-        assert!(shell.toasts[0].anim_y < second_y_before - 40.0);
-    }
-
-    #[test]
-    fn notification_center_grouping_expand_collapse_and_scrolling() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        for (id, app, sum) in [
-            (201, "Files", "Copy 1"),
-            (202, "Files", "Copy 2"),
-            (203, "Files", "Copy 3"),
-            (204, "Store", "Update 1"),
-            (205, "Store", "Update 2"),
-            (206, "System", "Low Disk"),
-            (207, "Monitor", "High CPU"),
-            (208, "Terminal", "Build Finished"),
-        ] {
-            shell.push_notification_record(NotificationRecord {
-                id,
-                app_name: app.into(),
-                summary: sum.into(),
-                body: "Details line for scrollable Notification Center testing".into(),
-                ..NotificationRecord::default()
-            });
-        }
-        shell.overlay = ActiveOverlay::NotificationCenter;
-        let reg0 = NotificationCenterRegions::compute(
-            &shell.layout,
-            shell.model.dnd_enabled,
-            &shell.notif_history,
-            &shell.nc_expanded_groups,
-            shell.nc_scroll_y,
-        );
-        // 5 distinct apps -> 2 collapsed stacks + 3 single cards
-        assert_eq!(reg0.entries.len(), 5);
-        assert!(matches!(
-            reg0.entries.iter().find(|e| matches!(e, NcRegionEntry::CollapsedStack { app_key, .. } if app_key == "files")),
-            Some(NcRegionEntry::CollapsedStack { indices, .. }) if indices.len() == 3
-        ));
-
-        // Clicking collapsed Files stack expands it into GroupHeader + 3 Single items
-        let nc_rect = shell.layout.notification_center_rect_for(
-            shell.model.dnd_enabled,
-            &shell.notif_history,
-            &shell.nc_expanded_groups,
-        );
-        let files_card = reg0
-            .entries
-            .iter()
-            .find_map(|e| match e {
-                NcRegionEntry::CollapsedStack { app_key, card, .. } if app_key == "files" => Some(*card),
-                _ => None,
-            })
-            .unwrap();
-        let expand_click = shell.handle_pointer_press(
-            nc_rect.loc.x as f32 + files_card.x + 24.0,
-            nc_rect.loc.y as f32 + files_card.y + 24.0,
-            false,
-            &mut theme,
-        );
-        assert!(expand_click.consumed);
-        assert!(shell.nc_expanded_groups.contains("files"));
-
-        // Expanded list exceeds NC viewport height and scrolls cleanly on wheel events
-        assert!(shell.handle_pointer_axis(16.0));
-        assert!(shell.nc_scroll_y > 0.0);
-
-        // Scroll back to top and click Clear on Files GroupHeader to dismiss all 3 Files items
-        shell.nc_scroll_y = 0.0;
-        let reg1 = NotificationCenterRegions::compute(
-            &shell.layout,
-            shell.model.dnd_enabled,
-            &shell.notif_history,
-            &shell.nc_expanded_groups,
-            shell.nc_scroll_y,
-        );
-        let clear_files_btn = reg1
-            .entries
-            .iter()
-            .find_map(|e| match e {
-                NcRegionEntry::GroupHeader { app_key, clear_btn, .. } if app_key == "files" => {
-                    Some(*clear_btn)
-                }
-                _ => None,
-            })
-            .unwrap();
-        let nc_rect1 = shell.layout.notification_center_rect_for(
-            shell.model.dnd_enabled,
-            &shell.notif_history,
-            &shell.nc_expanded_groups,
-        );
-        shell.handle_pointer_press(
-            nc_rect1.loc.x as f32 + clear_files_btn.x + 8.0,
-            nc_rect1.loc.y as f32 + clear_files_btn.y + 8.0,
-            false,
-            &mut theme,
-        );
-        assert_eq!(shell.notif_history.len(), 5);
-        assert_eq!(shell.take_notif_actions().len(), 3);
-    }
-
-    #[test]
-    fn notification_center_dnd_toggle_and_lockscreen_privacy_and_muted_app() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.overlay = ActiveOverlay::NotificationCenter;
-        let nc_rect = shell.layout.notification_center_rect_for(
-            shell.model.dnd_enabled,
-            &shell.notif_history,
-            &shell.nc_expanded_groups,
-        );
-        let reg = NotificationCenterRegions::compute(
-            &shell.layout,
-            shell.model.dnd_enabled,
-            &shell.notif_history,
-            &shell.nc_expanded_groups,
-            shell.nc_scroll_y,
-        );
-        let dnd_click = shell.handle_pointer_press(
-            nc_rect.loc.x as f32 + reg.dnd_btn.x + 8.0,
-            nc_rect.loc.y as f32 + reg.dnd_btn.y + 8.0,
-            false,
-            &mut theme,
-        );
-        assert_eq!(dnd_click.dnd_changed, Some(true));
-        assert!(shell.model.dnd_enabled);
-        shell.model.dnd_enabled = false;
-        shell.overlay = ActiveOverlay::None;
-
-        // Per-app mute silences normal banners while preserving Critical & history
-        shell.muted_notif_apps = vec!["store".into()];
-        shell.push_notification_record(NotificationRecord {
-            id: 301,
-            app_name: "Software Store".into(),
-            desktop_entry: "org.rageos.Store".into(),
-            summary: "Promo".into(),
-            body: "Muted banner".into(),
-            ..NotificationRecord::default()
-        });
-        assert!(shell.toasts.is_empty());
-        assert_eq!(shell.notif_history.len(), 1);
-
-        shell.push_notification_record(NotificationRecord {
-            id: 302,
-            app_name: "Software Store".into(),
-            desktop_entry: "org.rageos.Store".into(),
-            summary: "Security Patch".into(),
-            body: "Important fix".into(),
-            urgency: 2,
-            ..NotificationRecord::default()
-        });
-        assert_eq!(shell.toasts.len(), 1);
-        shell.toasts.clear();
-
-        // LockScreen mode 1 (Private) redacts toast content while keeping full history intact
-        shell.muted_notif_apps.clear();
-        shell.overlay = ActiveOverlay::LockScreen;
-        shell.model.notif_lockscreen = true;
-        shell.model.notif_lockscreen_mode = 1;
-        shell.push_notification_record(NotificationRecord {
-            id: 303,
-            app_name: "Mail".into(),
-            summary: "Private Message".into(),
-            body: "Secret code 4910".into(),
-            actions: vec!["reply".into(), "Reply".into()],
-            progress: 50,
-            ..NotificationRecord::default()
-        });
-        assert_eq!(shell.toasts.len(), 1);
-        assert_eq!(shell.toasts[0].summary, "Notification");
-        assert_eq!(shell.toasts[0].body, "Unlock to view notification");
-        assert!(shell.toasts[0].actions.is_empty());
-        assert!(shell.toasts[0].progress.is_none());
-        assert_eq!(shell.notif_history[0].summary, "Private Message");
-    }
-
-    #[test]
-    fn notification_sound_honors_suppress_hint_low_urgency_and_app_rules() {
-        let theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.model.notif_sound = true;
-        shell.model.dnd_enabled = false;
-
-        // Regular normal notification plays system chime
-        assert!(shell.should_play_notification_sound("org.rageos.Files", "Files", 1, false, true));
-        // Updated existing toast does not double-chime
-        assert!(!shell.should_play_notification_sound("org.rageos.Files", "Files", 1, false, false));
-        // App passing FreeDesktop suppress-sound hint silences server chime
-        assert!(!shell.should_play_notification_sound("org.example.Chat", "Chat", 1, true, true));
-        // Low-urgency notifications remain silent
-        assert!(!shell.should_play_notification_sound("org.rageos.Files", "Files", 0, false, true));
-        // App listed in silent_notif_apps suppresses server chime even without hint
-        shell.silent_notif_apps = vec!["web-browser".into(), "chatclient".into()];
-        assert!(!shell.should_play_notification_sound("web-browser", "Web Browser", 1, false, true));
-        assert!(!shell.should_play_notification_sound("", "Chat Client", 1, false, true));
-    }
-
-    #[test]
-    fn screenshot_region_drag_commits_crop_and_uses_crosshair_cursor() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.begin_screenshot_select(
-            ScreenshotSelectMode::Region,
-            "region-test.png".into(),
-            false,
-        );
-        assert_eq!(shell.overlay, ActiveOverlay::ScreenshotSelect);
-
-        assert!(shell.handle_pointer_motion(120.0, 180.0, &theme, false));
-        assert_eq!(
-            shell.effective_cursor_shape(&theme, &CursorImageStatus::default_named(), false),
-            Some(CursorShape::Crosshair)
-        );
-
-        let press = shell.handle_pointer_press_masked(120.0, 180.0, false, &mut theme, false);
-        assert!(press.consumed);
-        assert!(shell.handle_pointer_motion(420.0, 380.0, &theme, false));
-        shell.handle_pointer_release(&mut theme);
-
-        // Release locks an adjustable selection box with 8 handles instead of immediately closing.
-        assert_eq!(shell.overlay, ActiveOverlay::ScreenshotSelect);
-        let locked = shell
-            .screenshot_select
-            .as_ref()
-            .and_then(|s| s.locked_rect)
-            .expect("release should lock adjustable region");
-        assert_eq!(locked, Rect::new(120.0, 180.0, 300.0, 200.0));
-
-        // Hover bottom-right handle -> ResizeNWSE cursor, drag +50x+30, nudge right +2px.
-        assert!(shell.handle_pointer_motion(420.0, 380.0, &theme, false));
-        assert_eq!(
-            shell.effective_cursor_shape(&theme, &CursorImageStatus::default_named(), false),
-            Some(CursorShape::ResizeNWSE)
-        );
-        shell.handle_pointer_press_masked(420.0, 380.0, false, &mut theme, false);
-        shell.handle_pointer_motion(470.0, 410.0, &theme, false);
-        shell.handle_pointer_release(&mut theme);
-        assert!(shell.handle_overlay_key(keysyms::KEY_Right.into(), None));
-
-        // Enter commits final adjusted crop.
-        assert!(shell.handle_overlay_key(keysyms::KEY_Return.into(), None));
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-        let done = shell
-            .take_completed_screenshot()
-            .expect("Enter should commit adjusted region");
-        assert_eq!(done.path, "region-test.png");
-        assert!(!done.include_pointer);
-        assert_eq!(done.crop, Some(Rect::new(122.0, 180.0, 350.0, 230.0)));
-    }
-
-    #[test]
-    fn screenshot_select_hud_buttons_and_preview_card_actions_work() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.begin_screenshot_select(
-            ScreenshotSelectMode::Region,
-            "hud-test.png".into(),
-            false,
-        );
-        let wf = shell.output_size.w as f32;
-        let hf = shell.output_size.h as f32;
-        let tb = ScreenshotToolbarRegions::compute(wf, hf);
-
-        // Toggle save target button (FileAndClipboard -> ClipboardOnly) & pointer toggle.
-        let p1 = shell.handle_pointer_press_masked(
-            tb.target_btn.x + 6.0,
-            tb.target_btn.y + 6.0,
-            false,
-            &mut theme,
-            false,
-        );
-        assert!(p1.consumed);
-        let p2 = shell.handle_pointer_press_masked(
-            tb.pointer_btn.x + 6.0,
-            tb.pointer_btn.y + 6.0,
-            false,
-            &mut theme,
-            false,
-        );
-        assert!(p2.consumed);
-        let sel = shell.screenshot_select.as_ref().unwrap();
-        assert_eq!(sel.save_target, ScreenshotSaveTarget::ClipboardOnly);
-        assert!(sel.include_pointer);
-
-        // Fullscreen button commits immediately when delay == 0.
-        shell.handle_pointer_press_masked(
-            tb.fullscreen_btn.x + 6.0,
-            tb.fullscreen_btn.y + 6.0,
-            false,
-            &mut theme,
-            false,
-        );
-        let done = shell.take_completed_screenshot().expect("fullscreen capture");
-        assert_eq!(done.crop, None);
-        assert_eq!(done.save_target, ScreenshotSaveTarget::ClipboardOnly);
-        assert!(done.include_pointer);
-
-        // Open Quick Screenshot Preview Card and click Edit -> launches `--edit <path>`.
-        let shot_path = std::env::temp_dir().join("rage_shot_preview_test.png");
-        shell.show_screenshot_preview(shot_path.clone(), true);
-        let card = shell.screenshot_preview_rect();
-        let reg = ScreenshotPreviewRegions::compute(card);
-        let click = shell.handle_pointer_press_masked(
-            reg.edit_btn.x + 6.0,
-            reg.edit_btn.y + 6.0,
-            false,
-            &mut theme,
-            false,
-        );
-        assert!(click.consumed);
-        assert_eq!(
-            click.launch_args,
-            Some((
-                "rage-screenshot".into(),
-                vec!["--edit".into(), shot_path.to_string_lossy().into_owned()],
-            ))
-        );
-    }
-
-    #[test]
-    fn screenshot_select_escape_and_right_click_cancel_cleanly() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.begin_screenshot_select(
-            ScreenshotSelectMode::Region,
-            "/tmp/cancel.png".into(),
-            true,
-        );
-        assert!(shell.handle_overlay_key(keysyms::KEY_Escape.into(), None));
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-        assert!(shell.take_screenshot_cancelled());
-        assert!(shell.take_completed_screenshot().is_none());
-
-        shell.begin_screenshot_select(
-            ScreenshotSelectMode::Window,
-            "/tmp/cancel2.png".into(),
-            true,
-        );
-        let rc = shell.handle_pointer_press_masked(300.0, 300.0, true, &mut theme, false);
-        assert!(rc.consumed);
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-        assert!(shell.take_screenshot_cancelled());
-    }
-
-    #[test]
-    fn sync_dock_running_apps_skips_rebuild_when_unchanged() {
-        let theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        let running = vec!["org.rageos.Terminal".to_string()];
-        assert!(shell.sync_dock_running_apps(&theme, &running));
-        shell.ui_dirty = false;
-        shell.dock_dirty = false;
-        shell.topbar_dirty = false;
-
-        // Calling again with identical running app IDs must not rebuild or dirty any buffer
-        assert!(!shell.sync_dock_running_apps(&theme, &running));
-        assert!(!shell.ui_dirty);
-        assert!(!shell.dock_dirty);
-        assert!(!shell.topbar_dirty);
-
-        // Changing focused app name updates only TopBar, not ui_dirty
-        assert!(shell.set_focused_app_info("Terminal", Some("org.rageos.Terminal")));
-        assert!(shell.topbar_dirty);
-        assert!(!shell.ui_dirty);
-    }
-
-    #[test]
-    fn resolves_application_name_from_app_id_and_desktop_entry_instead_of_tab_title() {
-        let chrome_entry = DesktopEntry {
-            id: "google-chrome".into(),
-            name: "Google Chrome".into(),
-            comment: "Web Browser".into(),
-            exec: "/usr/bin/google-chrome-stable %U".into(),
-            icon: Some("google-chrome".into()),
-            startup_wm_class: Some("Google-chrome".into()),
-            categories: vec!["Network".into(), "WebBrowser".into()],
-            terminal: false,
-            desktop_path: PathBuf::from("/usr/share/applications/google-chrome.desktop"),
-        };
-        let apps = vec![chrome_entry];
-        let long_tab = "Задачи #5444841: ОТП GSM установка - WORK.BINOTEL.COM - Google Chrome";
-
-        assert_eq!(
-            resolve_focused_app_name(long_tab, Some("google-chrome"), &apps),
-            "Google Chrome"
-        );
-        assert_eq!(
-            resolve_focused_app_name(long_tab, Some("Google-chrome"), &apps),
-            "Google Chrome"
-        );
-        assert_eq!(
-            resolve_focused_app_name(long_tab, Some("google-chrome"), &[]),
-            "Google Chrome"
-        );
-        assert_eq!(
-            resolve_focused_app_name("Some Page - Mozilla Firefox", None, &apps),
-            "Mozilla Firefox"
-        );
-        assert_eq!(
-            resolve_focused_app_name("Discover", Some("org.rageos.Store"), &apps),
-            "App Store"
-        );
-    }
-
-    #[test]
-    fn topbar_battery_and_wifi_clicks_open_dedicated_popups_instead_of_control_center() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.model.show_battery = true;
-        shell.model.show_wifi = true;
-        let top_reg = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
-
-        let batt_click = shell.handle_pointer_press(
-            top_reg.batt_icon.x + top_reg.batt_icon.w * 0.5,
-            14.0,
-            false,
-            &mut theme,
-        );
-        assert!(batt_click.consumed);
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-        assert_eq!(shell.open_menu.as_ref().map(|m| m.tag.as_str()), Some("battery"));
-
-        let batt_close = shell.handle_pointer_press(
-            top_reg.batt_icon.x + top_reg.batt_icon.w * 0.5,
-            14.0,
-            false,
-            &mut theme,
-        );
-        assert!(batt_close.consumed);
-        assert!(shell.open_menu.is_none());
-
-        let wifi_click = shell.handle_pointer_press(
-            top_reg.wifi_icon.x + top_reg.wifi_icon.w * 0.5,
-            14.0,
-            false,
-            &mut theme,
-        );
-        assert!(wifi_click.consumed);
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-        assert_eq!(shell.open_menu.as_ref().map(|m| m.tag.as_str()), Some("wifi"));
-    }
-
-    #[test]
-    fn launcher_and_lock_pointer_motion_only_dirties_overlay_when_target_changes() {
-        let theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.overlay = ActiveOverlay::Launcher;
-        shell.apps = vec![
-            DesktopEntry {
-                id: "org.rageos.Files".into(),
-                name: "Files".into(),
-                comment: String::new(),
-                exec: "rage-files".into(),
-                icon: None,
-                startup_wm_class: None,
-                categories: vec![],
-                terminal: false,
-                desktop_path: PathBuf::from("/usr/share/applications/org.rageos.Files.desktop"),
-            },
-            DesktopEntry {
-                id: "org.rageos.Terminal".into(),
-                name: "Terminal".into(),
-                comment: String::new(),
-                exec: "rage-terminal".into(),
-                icon: None,
-                startup_wm_class: None,
-                categories: vec![],
-                terminal: false,
-                desktop_path: PathBuf::from("/usr/share/applications/org.rageos.Terminal.desktop"),
-            },
-        ];
-        shell.launchpad_item_count = 2;
-        shell.ui_dirty = false;
-        shell.overlay_dirty = false;
-        shell.dock_dirty = false;
-        shell.topbar_dirty = false;
-
-        let m = LaunchpadMetrics::compute(
-            shell.layout.launcher.size.w as f32,
-            shell.layout.launcher.size.h as f32,
-        );
-        let c0x = m.start_x + 20.0;
-        let c0y = m.start_y + 20.0;
-
-        // First move onto cell 0 marks overlay_dirty, never dock_dirty
-        shell.handle_pointer_motion(c0x, c0y, &theme, false);
-        assert!(shell.overlay_dirty);
-        assert!(!shell.dock_dirty);
-        shell.overlay_dirty = false;
-
-        // Moving inside the same cell must NOT trigger redraws
-        shell.handle_pointer_motion(c0x + 8.0, c0y + 8.0, &theme, false);
-        assert!(!shell.overlay_dirty);
-        assert!(!shell.dock_dirty);
-
-        // Moving to cell 1 marks overlay_dirty once
-        shell.handle_pointer_motion(m.start_x + m.cell_w + m.gap + 20.0, c0y, &theme, false);
-        assert!(shell.overlay_dirty);
-        shell.overlay_dirty = false;
-
-        // LockScreen empty-space motion never dirties topbar/dock/overlay
-        shell.overlay = ActiveOverlay::LockScreen;
-        shell.handle_pointer_motion(200.0, 300.0, &theme, false);
-        assert!(!shell.overlay_dirty);
-        assert!(!shell.topbar_dirty);
-        assert!(!shell.dock_dirty);
-
-        // Moving onto LockScreen layout pill dirties overlay once
-        let lp = rage_ui::AuthHitRegions::layout_pill_rect(shell.output_size.w as f32);
-        shell.handle_pointer_motion(lp.x + 8.0, lp.y + 8.0, &theme, false);
-        assert!(shell.overlay_dirty);
-        shell.overlay_dirty = false;
-        shell.handle_pointer_motion(lp.x + 12.0, lp.y + 10.0, &theme, false);
-        assert!(!shell.overlay_dirty);
-    }
-
-    #[test]
-    fn clipboard_history_overview_hover_and_snap_preview_behave_cleanly() {
-        let theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-
-        // Clipboard deduplication and cap at 20
-        for i in 0..24 {
-            shell.push_clipboard_entry(format!("item {i}"));
-        }
-        assert_eq!(shell.clipboard_entries.len(), 20);
-        assert_eq!(shell.clipboard_entries[0].text, "item 23");
-        shell.push_clipboard_entry("item 10".into());
-        assert_eq!(shell.clipboard_entries.len(), 20);
-        assert_eq!(shell.clipboard_entries[0].text, "item 10");
-
-        // Drag-to-snap preview toggles backdrop_dirty only on change
-        shell.backdrop_dirty = false;
-        let preview = Some((
-            crate::handlers::WindowSnap::Left,
-            Rect::new(8.0, 36.0, 628.0, 756.0),
-        ));
-        shell.set_snap_preview(preview);
-        assert!(shell.backdrop_dirty);
-        shell.backdrop_dirty = false;
-        shell.set_snap_preview(preview);
-        assert!(!shell.backdrop_dirty);
-        shell.set_snap_preview(None);
-        assert!(shell.backdrop_dirty);
-
-        // Overview & WindowSwitcher hover dirtying only on transition
-        shell.open_overview(
-            0,
-            [1, 0, 0, 0],
-            vec![OverviewCard {
-                window_key: 42,
-                title: "Notes".into(),
-                app_name: "Editor".into(),
-                app_id: Some("org.rageos.Editor".into()),
-                icon: None,
-                minimized: false,
-            }],
-        );
-        shell.overlay_dirty = false;
-        shell.handle_pointer_motion(10.0, 400.0, &theme, false);
-        assert!(!shell.overlay_dirty);
-        let ov = OverviewLayout::compute(
-            shell.output_size.w as f32,
-            shell.output_size.h as f32,
-            4,
-            1,
-        );
-        let p1 = ov.workspace_pills[1];
-        shell.handle_pointer_motion(p1.x + 10.0, p1.y + 10.0, &theme, false);
-        assert!(shell.overlay_dirty);
-        shell.overlay_dirty = false;
-        shell.handle_pointer_motion(p1.x + 14.0, p1.y + 12.0, &theme, false);
-        assert!(!shell.overlay_dirty);
-    }
-
-    #[test]
-    fn non_overlapping_work_area_commits_skip_eager_backdrop_invalidation() {
-        let theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.ui_dirty = false;
-        shell.topbar_dirty = false;
-        shell.dock_dirty = false;
-        shell.popup_dirty = false;
-        shell.overlay_dirty = false;
-        shell.toasts_dirty = false;
-        shell.osd_dirty = false;
-        shell.backdrop_dirty = false;
-        shell.backdrop_content_dirty = false;
-        shell.backdrop_stale = false;
-        shell.backdrop_overlay_active = false;
-
-        // Window strictly inside center work_area does not touch TopBar or Dock
-        let work_rect = Rectangle::new((60, shell.layout.topbar.size.h + 10).into(), (600, 400).into());
-        assert!(!shell.rect_overlaps_frosted_panels(work_rect, false));
-        shell.mark_backdrop_stale();
-        assert!(!shell.backdrop_dirty);
-        assert!(!shell.needs_redraw());
-
-        // Window overlapping Dock IS detected, unless fullscreen panels are hidden
-        let dock_rect = shell.layout.dock;
-        assert!(shell.rect_overlaps_frosted_panels(dock_rect, false));
-        assert!(!shell.rect_overlaps_frosted_panels(dock_rect, true));
-
-        // Opening an overlay promotes stale backdrop cleanly
-        shell.overlay = ActiveOverlay::ControlCenter;
-        assert!(shell.backdrop_promotion_needed());
-        assert!(shell.needs_redraw());
-    }
-
-    #[test]
-    fn medium_deep_tiers_invalidate_on_stale_and_trigger_redraw_on_popup() {
-        let theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.ui_dirty = false;
-        shell.topbar_dirty = false;
-        shell.dock_dirty = false;
-        shell.popup_dirty = false;
-        shell.overlay_dirty = false;
-        shell.toasts_dirty = false;
-        shell.osd_dirty = false;
-        shell.backdrop_dirty = false;
-        shell.backdrop_content_dirty = false;
-        shell.backdrop_stale = false;
-        shell.backdrop_overlay_active = false;
-        shell.backdrop_tiers_valid = true;
-
-        // Mark backdrop stale when no popup/overlay is visible: tiers invalidate without eager redraw
-        shell.mark_backdrop_stale();
-        assert!(!shell.backdrop_tiers_valid);
-        assert!(!shell.needs_redraw());
-
-        // Even if backdrop_stale was cleared by a Clear/Crisp-only update, missing medium/deep tiers
-        // still trigger redraw when a popup toast or overlay opens.
-        shell.backdrop_stale = false;
-        shell.toasts.push(ActiveToast {
-            id: 1,
-            app_name: "Test".into(),
-            app_icon: String::new(),
-            desktop_entry: String::new(),
-            image_path: String::new(),
-            thumbnail: None,
-            summary: "Title".into(),
-            body: "Body".into(),
-            body_lines: vec!["Body".into()],
-            card_h: 76.0,
-            actions: Vec::new(),
-            default_action: None,
-            urgency: 1,
-            expire_ms: 5000,
-            transient: false,
-            resident: false,
-            progress: None,
-            category: String::new(),
-            time_label: "now".into(),
-            hovered: false,
-            elapsed_ms: 0.0,
-            anim_x: 0.0,
-            anim_y: 42.0,
-            exiting: false,
-            last_timer_bucket: 0,
-            last_tick: Instant::now(),
-            created_at: Instant::now(),
-        });
-        assert!(shell.needs_medium_deep_tiers());
-        assert!(shell.needs_redraw());
-
-        shell.toasts.clear();
-        shell.overlay = ActiveOverlay::ControlCenter;
-        assert!(shell.needs_medium_deep_tiers());
-        assert!(shell.needs_redraw());
-    }
-
-    #[test]
-    fn right_topbar_battery_pct_ethernet_dnd_and_overflow_behave_cleanly() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-
-        let reg_compact = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
-        assert!(!shell.model.show_battery_pct);
-        assert_eq!(reg_compact.dnd_icon.w, 0.0);
-
-        // Enabling DND exposes Focus icon; toggling Battery % widens pill hitbox without moving left menus
-        shell.model.dnd_enabled = true;
-        shell.model.show_battery_pct = true;
-        shell.model.battery_pct = 42;
-        let reg_pct = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
-        assert!(reg_pct.batt_icon.w > reg_compact.batt_icon.w + 15.0);
-        assert!(reg_pct.dnd_icon.w > 0.0);
-        assert_eq!(reg_pct.menus, reg_compact.menus);
-        assert_eq!(reg_pct.app_btn, reg_compact.app_btn);
-        assert_eq!(reg_pct.user_btn, reg_compact.user_btn);
-
-        // Wired Ethernet keeps network slot visible even when Wi-Fi indicator toggle is disabled
-        shell.model.show_wifi = false;
-        shell.model.ethernet_connected = true;
-        let reg_eth = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
-        assert!(reg_eth.wifi_icon.w > 0.0);
-
-        // Overflow chevron collapses tray items beyond 4 and expands cleanly on click
-        let tray: Vec<TrayItem> = (0..6)
-            .map(|i| TrayItem {
-                service: format!("org.test.Tray{i}"),
-                bus_name: format!(":1.{i}"),
-                object_path: "/StatusNotifierItem".into(),
-                id: format!("app-{i}"),
-                title: format!("App {i}"),
-                icon_pixmap: None,
-                menu_path: None,
-                item_is_menu: false,
-            })
-            .collect();
-        shell.set_tray_items(tray);
-        let reg_ov = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
-        assert_eq!(reg_ov.tray_items.len(), 4);
-        assert_eq!(reg_ov.hidden_tray_indices, vec![4, 5]);
-        assert!(reg_ov.overflow_btn.w > 0.0);
-
-        let click_ov = shell.handle_pointer_press(
-            reg_ov.overflow_btn.x + reg_ov.overflow_btn.w * 0.5,
-            reg_ov.overflow_btn.y + 8.0,
-            false,
-            &mut theme,
-        );
-        assert!(click_ov.consumed);
-        assert!(shell.model.tray_overflow_expanded);
-
-        // ToggleBatteryPct popup action syncs model and theme preference
-        let pct_res = shell.execute_popup_action(PopupAction::ToggleBatteryPct, &mut theme);
-        assert!(pct_res.consumed);
-        assert_eq!(pct_res.show_battery_pct_changed, Some(false));
-        assert!(!shell.model.show_battery_pct);
-        assert!(!theme.prefs.show_battery_pct);
-
-        // Exercise TopBar rasterizer and verify monochrome AC-full cutout bolt vs low-battery red
-        shell.model.show_battery_pct = true;
-        shell.model.top_light_fg = true;
-        shell.model.battery_pct = 100;
-        shell.model.battery_charging = false;
-        shell.model.battery_ac_online = true;
-        shell.model.power_profile = "balanced".into();
-        let (ac_px, reg_ac) = crate::shell_ui::rasterize_topbar_pixels(
-            &shell.layout,
-            &theme,
-            &mut shell.fonts,
-            &shell.model,
-            ActiveOverlay::None,
-            None,
-            None,
-            0.0,
-            0.0,
-        );
-        let top_w = shell.layout.topbar.size.w;
-        let rx0 = (reg_ac.batt_icon.x.floor() as i32).max(0);
-        let rx1 = ((reg_ac.batt_icon.x + reg_ac.batt_icon.w).ceil() as i32).min(top_w);
-        let mut has_green_cast = false;
-        for py in 0..shell.layout.topbar.size.h {
-            for px in rx0..rx1 {
-                let i = ((py * top_w + px) * 4) as usize;
-                let (b, g, r, a) = (ac_px[i], ac_px[i + 1], ac_px[i + 2], ac_px[i + 3]);
-                if a > 20 && g > r.saturating_add(20) && g > b.saturating_add(20) {
-                    has_green_cast = true;
-                }
-            }
-        }
-        assert!(!has_green_cast, "AC/full battery capsule must remain monochrome without green tint");
-
-        shell.model.battery_ac_online = false;
-        shell.model.battery_pct = 15;
-        let (low_px, reg_low) = crate::shell_ui::rasterize_topbar_pixels(
-            &shell.layout,
-            &theme,
-            &mut shell.fonts,
-            &shell.model,
-            ActiveOverlay::None,
-            None,
-            None,
-            0.0,
-            0.0,
-        );
-        let lx0 = (reg_low.batt_icon.x.floor() as i32).max(0);
-        let lx1 = ((reg_low.batt_icon.x + reg_low.batt_icon.w).ceil() as i32).min(top_w);
-        let mut has_red = false;
-        for py in 0..shell.layout.topbar.size.h {
-            for px in lx0..lx1 {
-                let i = ((py * top_w + px) * 4) as usize;
-                let (b, g, r, a) = (low_px[i], low_px[i + 1], low_px[i + 2], low_px[i + 3]);
-                if a > 80 && r > g.saturating_add(80) && r > b.saturating_add(80) {
-                    has_red = true;
-                }
-            }
-        }
-        assert!(has_red, "discharging <=20% battery should highlight in red");
-    }
-
-    #[test]
-    fn wireless_signal_tiers_and_proc_parser_behave_accurately() {
-        let sample = "Inter-| sta-|   Quality        |   Discarded packets\n face | tus | link  level  noise |  nwid\n wlan0: 0000   56.  -54.  -256        0\n";
-        let pct = rage_sys::system_info::parse_proc_net_wireless(sample);
-        assert_eq!(pct, 80);
-        assert_eq!(IconKind::wifi_for_signal(true, true, 80), IconKind::Wifi);
-        assert_eq!(IconKind::wifi_for_signal(true, true, 50), IconKind::WifiGood);
-        assert_eq!(IconKind::wifi_for_signal(true, true, 20), IconKind::WifiWeak);
-        assert_eq!(IconKind::wifi_for_signal(false, false, 0), IconKind::WifiOffline);
-    }
-
-    #[test]
-    fn popup_menu_disabled_items_and_reduce_transparency_sync_cleanly() {
-        let mut theme = RageTheme::default();
-        theme.prefs.reduce_transparency = true;
-        let mut shell = ShellState::new(&theme);
-        assert!(shell.model.reduce_transparency);
-
-        let items = vec![
-            PopupMenuItem::header("Actions"),
-            PopupMenuItem::item("Open", PopupAction::ToggleLauncher).with_icon(IconKind::Launcher),
-            PopupMenuItem::disabled("Unavailable").with_icon(IconKind::Clear),
-            PopupMenuItem::separator(),
-            PopupMenuItem::destructive("Delete", PopupAction::EmptyTrash),
-        ];
-        let menu = PopupMenu::new("ctx_test", 100.0, 100.0, 200.0, shell.output_size, items);
-        // Header (row 0) and disabled item (row 2) must not dispatch click targets
-        assert_eq!(menu.item_index_at(140.0, 106.0 + 10.0), None);
-        assert_eq!(menu.item_index_at(140.0, 106.0 + 26.0 + 10.0), Some(1));
-        assert_eq!(menu.item_index_at(140.0, 106.0 + 26.0 + 34.0 + 10.0), None);
-        let _buf = render_popup_menu_buffer(&menu, &shell.ui, &theme, &mut shell.fonts, 140.0, 106.0 + 36.0);
-    }
-
-    #[test]
-    fn topbar_keyboard_indicator_keycap_and_popup_menu() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        let reg_compact = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
-        assert!(!shell.model.show_input_name);
-        assert!(reg_compact.kbd_btn.w >= 28.0);
-
-        // Left-click opens dedicated "kbd" popup menu instead of cycling directly
-        let open = shell.handle_pointer_press(
-            reg_compact.kbd_btn.x + reg_compact.kbd_btn.w * 0.5,
-            reg_compact.kbd_btn.y + 8.0,
-            false,
-            &mut theme,
-        );
-        assert!(open.consumed);
-        assert!(!open.switch_keyboard_layout);
-        assert_eq!(shell.open_menu.as_ref().map(|m| m.tag.as_str()), Some("kbd"));
-
-        // Selecting layout index emits explicit layout change
-        let pick_ru = shell.execute_popup_action(PopupAction::SetKeyboardLayout(1), &mut theme);
-        assert!(pick_ru.consumed);
-        assert_eq!(pick_ru.set_keyboard_layout_index, Some(1));
-
-        // Toggling Show Input Source Name widens indicator hitbox and syncs theme pref
-        let toggle_name = shell.execute_popup_action(PopupAction::ToggleShowInputName, &mut theme);
-        assert!(toggle_name.consumed);
-        assert_eq!(toggle_name.show_input_name_changed, Some(true));
-        assert!(shell.model.show_input_name);
-        assert!(theme.prefs.show_input_name);
-        let reg_named = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
-        assert!(reg_named.kbd_btn.w > reg_compact.kbd_btn.w + 14.0);
-
-        // Right-click on kbd_btn cycles layout immediately
-        let rclick = shell.handle_pointer_press(
-            reg_named.kbd_btn.x + 8.0,
-            reg_named.kbd_btn.y + 8.0,
-            true,
-            &mut theme,
-        );
-        assert!(rclick.consumed);
-        assert!(rclick.switch_keyboard_layout);
-
-        let _px = crate::shell_ui::rasterize_topbar_pixels(
-            &shell.layout,
-            &theme,
-            &mut shell.fonts,
-            &shell.model,
-            ActiveOverlay::None,
-            shell.open_menu.as_ref(),
-            None,
-            reg_named.kbd_btn.x + 10.0,
-            reg_named.kbd_btn.y + 8.0,
-        );
-    }
-
-    #[test]
-    fn topbar_right_cluster_order_and_live_toggle_popovers() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.model.show_battery = true;
-        shell.model.show_wifi = true;
-        shell.model.show_search = true;
-
-        let reg = TopBarRegions::compute(&shell.layout, &mut shell.fonts, &shell.model);
-        assert!(reg.batt_icon.x < reg.wifi_icon.x);
-        assert!(reg.wifi_icon.x < reg.kbd_btn.x);
-        assert!(reg.kbd_btn.x < reg.search_icon.x);
-        assert!(reg.search_icon.x < reg.cc_icon.x);
-        assert!(reg.cc_icon.x < reg.clock_btn.x);
-
-        // Open Wi-Fi popover and click its native toggle row without closing the popover
-        let open_wifi = shell.handle_pointer_press(
-            reg.wifi_icon.x + reg.wifi_icon.w * 0.5,
-            14.0,
-            false,
-            &mut theme,
-        );
-        assert!(open_wifi.consumed);
-        let menu = shell.open_menu.as_ref().expect("wifi menu");
-        assert_eq!(menu.items[0].toggle_state, Some(true));
-        let toggle_res = shell.handle_pointer_press(
-            menu.rect.x + menu.rect.w - 20.0,
-            menu.rect.y + 18.0,
-            false,
-            &mut theme,
-        );
-        assert!(toggle_res.consumed);
-        assert!(shell.ui.active_switch.is_some(), "pressing switch pill should start drag/lift");
-        assert!(shell.model.wifi_enabled, "wifi should remain until pointer release");
-        shell.handle_pointer_release(&mut theme);
-        assert!(!shell.model.wifi_enabled);
-        let updated_menu = shell.open_menu.as_ref().expect("toggle keeps wifi popover open");
-        assert_eq!(updated_menu.items[0].toggle_state, Some(false));
-
-        // Open Battery popover and click its Show Percentage toggle row
-        let open_batt = shell.handle_pointer_press(
-            reg.batt_icon.x + reg.batt_icon.w * 0.5,
-            14.0,
-            false,
-            &mut theme,
-        );
-        assert!(open_batt.consumed);
-        let batt_menu = shell.open_menu.as_ref().expect("battery menu");
-        let pct_idx = batt_menu
-            .items
-            .iter()
-            .position(|i| i.action == PopupAction::ToggleBatteryPct)
-            .expect("battery percentage toggle row");
-        assert_eq!(batt_menu.items[pct_idx].toggle_state, Some(false));
-        let y_off: f32 = 6.0 + batt_menu.items[..pct_idx].iter().map(popup_item_height).sum::<f32>() + 16.0;
-        let click_pct = shell.handle_pointer_press(
-            batt_menu.rect.x + 40.0,
-            batt_menu.rect.y + y_off,
-            false,
-            &mut theme,
-        );
-        assert!(click_pct.consumed);
-        assert!(shell.model.show_battery_pct);
-        assert_eq!(
-            shell.open_menu.as_ref().unwrap().items[pct_idx].toggle_state,
-            Some(true)
-        );
-    }
-
-    #[test]
-    fn power_and_logout_menu_items_require_confirmation_dialog() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-
-        // Restart popup action opens ConfirmDialog instead of immediate reboot
-        let res = shell.execute_popup_action(PopupAction::Restart, &mut theme);
-        assert!(res.consumed);
-        assert!(res.power_action.is_none());
-        assert_eq!(shell.overlay, ActiveOverlay::ConfirmDialog);
-        assert_eq!(
-            shell.confirm_dialog.as_ref().map(|d| d.kind),
-            Some(ConfirmDialogKind::Restart)
-        );
-
-        // Cancel button aborts without emitting PowerAction
-        let cl = ConfirmDialogLayout::compute(1280.0, 800.0);
-        let cancel = shell.handle_pointer_press(
-            cl.cancel_btn.x + 10.0,
-            cl.cancel_btn.y + 10.0,
-            false,
-            &mut theme,
-        );
-        assert!(cancel.consumed);
-        assert!(cancel.power_action.is_none());
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-
-        // Shut Down opens destructive ConfirmDialog and clicking confirm returns PowerOff
-        let res_off = shell.execute_popup_action(PopupAction::PowerOff, &mut theme);
-        assert!(res_off.power_action.is_none());
-        assert_eq!(shell.overlay, ActiveOverlay::ConfirmDialog);
-        assert!(shell.confirm_dialog.as_ref().unwrap().is_destructive());
-        let confirm = shell.handle_pointer_press(
-            cl.confirm_btn.x + 10.0,
-            cl.confirm_btn.y + 10.0,
-            false,
-            &mut theme,
-        );
-        assert_eq!(confirm.power_action, Some(PowerAction::PowerOff));
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-
-        // Log Out confirms via Return key and Escape dismisses
-        let res_lo = shell.execute_popup_action(PopupAction::Logout, &mut theme);
-        assert!(!res_lo.logout);
-        assert_eq!(shell.overlay, ActiveOverlay::ConfirmDialog);
-        assert!(shell.handle_overlay_key(keysyms::KEY_Return.into(), Some('\r')));
-        assert!(shell.take_confirmed_logout());
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-
-        shell.open_confirm_dialog(ConfirmDialogKind::Restart);
-        assert!(shell.handle_overlay_key(keysyms::KEY_Escape.into(), None));
-        assert!(shell.take_confirmed_power_action().is_none());
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-    }
-
-    #[test]
-    fn wifi_connect_opens_password_modal_for_unsaved_secured_network() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.model.wifi_networks = vec![
-            WifiNetworkEntry {
-                active: false,
-                ssid: "Home_5G".into(),
-                signal: 88,
-                security: "WPA2".into(),
-                saved: false,
-            },
-            WifiNetworkEntry {
-                active: false,
-                ssid: "Cafe_Free".into(),
-                signal: 72,
-                security: "--".into(),
-                saved: false,
-            },
-        ];
-
-        // Open network does not open password modal
-        shell.execute_popup_action(PopupAction::ConnectWifi("Cafe_Free".into()), &mut theme);
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-
-        // Unsaved WPA2 network opens WifiPassword modal
-        shell.execute_popup_action(PopupAction::ConnectWifi("Home_5G".into()), &mut theme);
-        assert_eq!(shell.overlay, ActiveOverlay::WifiPassword);
-        assert_eq!(
-            shell.wifi_password.as_ref().map(|w| w.ssid.as_str()),
-            Some("Home_5G")
-        );
-
-        // Toggle show_password by label, and verify switch press-hold lifts without immediate flip until release
-        let wl = WifiModalLayout::compute(1280.0, 800.0);
-        shell.handle_pointer_press(wl.toggle_row.x + 12.0, wl.toggle_row.y + 8.0, false, &mut theme);
-        assert!(shell.wifi_password.as_ref().unwrap().show_password);
-        shell.handle_pointer_press(
-            wl.toggle_switch.x + wl.toggle_switch.w * 0.5,
-            wl.toggle_switch.y + wl.toggle_switch.h * 0.5,
-            false,
-            &mut theme,
-        );
-        assert!(shell.ui.active_switch.is_some());
-        assert!(shell.wifi_password.as_ref().unwrap().show_password);
-        shell.handle_pointer_release(&mut theme);
-        assert!(!shell.wifi_password.as_ref().unwrap().show_password);
-        shell.handle_pointer_press(wl.toggle_row.x + 12.0, wl.toggle_row.y + 8.0, false, &mut theme);
-        assert!(shell.wifi_password.as_ref().unwrap().show_password);
-        shell.handle_overlay_key(keysyms::KEY_a.into(), Some('s'));
-        shell.handle_overlay_key(keysyms::KEY_b.into(), Some('e'));
-        shell.handle_overlay_key(keysyms::KEY_c.into(), Some('c'));
-        shell.handle_overlay_key(keysyms::KEY_Return.into(), Some('\r'));
-        assert_eq!(shell.wifi_password.as_ref().unwrap().password, "sec");
-        assert!(shell.wifi_password.as_ref().unwrap().connecting);
-
-        // Close via Close button when not connecting
-        shell.wifi_password.as_mut().unwrap().connecting = false;
-        shell.handle_pointer_press(wl.close_btn.x + 12.0, wl.close_btn.y + 12.0, false, &mut theme);
-        assert_eq!(shell.overlay, ActiveOverlay::None);
-        assert!(shell.wifi_password.is_none());
-    }
-
-    #[test]
-    fn parse_nmcli_wifi_list_handles_colons_security_and_saved_profiles() {
-        let raw = "yes:90:WPA2:Home\\:Net\nno:65:WPA2 WPA3:Office_5G\nno:40:--:Cafe_Free\n";
-        let mut saved = std::collections::HashSet::new();
-        saved.insert("Home:Net".to_string());
-        let nets = parse_nmcli_wifi_list(raw, &saved);
-        assert_eq!(nets.len(), 3);
-        assert_eq!(nets[0].ssid, "Home:Net");
-        assert!(nets[0].active);
-        assert!(nets[0].saved);
-        assert!(nets[0].is_secured());
-        assert_eq!(nets[1].ssid, "Office_5G");
-        assert!(!nets[1].saved);
-        assert!(nets[1].is_secured());
-        assert_eq!(nets[2].ssid, "Cafe_Free");
-        assert!(!nets[2].is_secured());
-    }
-
-    #[test]
-    fn power_splash_suppresses_input_and_renders_fullscreen() {
-        let mut theme = RageTheme::default();
-        let mut shell = ShellState::new(&theme);
-        shell.show_power_splash("Shutting down...");
-        assert_eq!(shell.overlay, ActiveOverlay::PowerSplash);
-        assert!(shell.handle_overlay_key(keysyms::KEY_Escape.into(), None));
-        assert_eq!(shell.overlay, ActiveOverlay::PowerSplash);
-        let click = shell.handle_pointer_press(100.0, 100.0, false, &mut theme);
-        assert!(click.consumed);
-        assert_eq!(shell.overlay, ActiveOverlay::PowerSplash);
-
-        if let Ok(path) = std::env::var("RAGE_DUMP_POWERSPLASH_PNG") {
-            let ps = shell.power_splash.as_ref().unwrap();
-            let mut pixels =
-                render_power_splash_pixels(1280, 800, ps, Instant::now(), &mut shell.fonts);
-            for px in pixels.chunks_exact_mut(4) {
-                px.swap(0, 2);
-            }
-            let _ = rage_ui::save_rgba_png(std::path::Path::new(&path), 1280, 800, &pixels, false);
-        }
-    }
-
-    #[test]
-    fn analyzes_topbar_and_dock_contrast_from_wallpaper_regions() {
-        let mk_img = |w: i32, h: i32, fill_fn: &dyn Fn(i32, i32) -> [u8; 3]| -> PremulImage {
-            let mut data = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h {
-                for x in 0..w {
-                    let rgb = fill_fn(x, y);
-                    data.extend_from_slice(&[rgb[2], rgb[1], rgb[0], 255]);
-                }
-            }
-            PremulImage { width: w, height: h, data }
-        };
-
-        // 1. Dark smooth top & dark bottom -> white fg for both topbar & floating light dock
-        let dark_smooth = mk_img(100, 100, &|_, _| [20, 40, 70]);
-        assert_eq!(analyze_wallpaper_top_strip(&dark_smooth, 32), (true, true));
-        assert!(analyze_wallpaper_dock_strip(&dark_smooth, 68, false, true, false));
-        assert!(!analyze_wallpaper_dock_strip(&dark_smooth, 68, false, false, false));
-        assert!(!analyze_wallpaper_dock_strip(&dark_smooth, 68, false, true, true));
-
-        // 2. Bright center + dark corners in top strip -> left/right corner sampling picks white fg
-        let split_top = mk_img(100, 100, &|x, _| {
-            if (38..62).contains(&x) {
-                [255, 220, 120]
-            } else {
-                [25, 45, 75]
-            }
-        });
-        assert_eq!(analyze_wallpaper_top_strip(&split_top, 32), (true, true));
-
-        // 3. Uniformly bright smooth wallpaper -> dark ink for both topbar & dock
-        let bright_smooth = mk_img(100, 100, &|_, _| [240, 244, 248]);
-        assert_eq!(analyze_wallpaper_top_strip(&bright_smooth, 32), (false, true));
-        assert!(!analyze_wallpaper_dock_strip(&bright_smooth, 68, false, true, false));
-    }
-}
-
 /// Parses FreeDesktop `[key, label, ...]` action pairs, extracting an optional `"default"` key and up to 3 buttons.
 fn parse_notification_actions(raw: &[String]) -> (Option<String>, Vec<(String, String)>) {
     let mut default_action = None;
     let mut buttons = Vec::new();
-    for pair in raw.chunks_exact(2) {
+    for pair in raw.as_chunks::<2>().0 {
         let key = pair[0].trim();
         let label = pair[1].trim();
         if key.is_empty() {
@@ -11036,3 +7504,5 @@ fn apply_theme_prefs_to_model(model: &mut ShellModel, theme: &RageTheme) {
         model.clock_text = current_clock_label_fmt(model.clock_24h);
     }
 }
+
+

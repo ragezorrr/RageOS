@@ -2,17 +2,19 @@
 
 use std::{path::PathBuf, sync::mpsc};
 
-use rage_proto::{
-    dbus::{SHELL_PATH, SHELL_SERVICE, THEME_PATH, THEME_SERVICE},
-    ThemeSnapshot,
-};
+mod probes;
+use probes::*;
+use rage_proto::ThemeSnapshot;
 use rage_sys::{
-    dbus_clients::{
-        send_desktop_notification, system_bus, BluezAdapterProxy, DesktopNotification,
-        NetworkManagerProxy, UPowerDeviceProxy,
+    audio::{
+        set_sink_mute_coalesced, set_sink_volume_coalesced, set_source_mute_coalesced,
+        set_source_volume_coalesced,
     },
-    desktop_apps::{
-        is_self_voicing_desktop_entry, scan_applications, scan_self_voicing_notif_identifiers,
+    dbus_clients::{
+        call_shell_display_mode, connect_wifi_network_dbus, dispatch_bluetooth_discoverable,
+        dispatch_bluetooth_powered, dispatch_power_profile, dispatch_wifi_enabled, push_theme_bool,
+        push_theme_str, push_theme_u16, push_theme_u8, send_desktop_notification,
+        set_bluetooth_connected_dbus, show_shell_wifi_password_modal, DesktopNotification,
     },
     system_info::{
         current_username, list_backlights, list_local_users, read_battery_status,
@@ -25,11 +27,9 @@ use rage_sys::{
     },
 };
 use rage_theme::{
-    custom_wallpapers_dir, import_custom_wallpaper, is_notif_app_muted,
-    is_supported_wallpaper_path, list_custom_wallpapers, load_effective_silent_notif_apps_from,
-    load_muted_notif_apps, normalize_notif_app_key, notif_sound_rules_path,
-    save_muted_notif_apps, save_silent_notif_apps, AccentPreset, Color, DockStyle, RageTheme,
-    ThemeMode, WindowButtonsSide,
+    import_custom_wallpaper, is_notif_app_muted, is_supported_wallpaper_path,
+    load_muted_notif_apps, save_muted_notif_apps, save_silent_notif_apps, AccentPreset, Color,
+    DockStyle, RageTheme, ThemeMode, WindowButtonsSide,
 };
 use rage_ui::{
     apply_theme_snapshot, draw_glyph_icon, load_image_file, resolve_asset_path, run_app,
@@ -188,71 +188,6 @@ const SECTIONS: [SectionSpec; 15] = [
     },
 ];
 
-const WALLPAPER_FILES: [&str; 12] = [
-    "default.jpg",
-    "wallpaper-1.jpg",
-    "wallpaper-2.jpg",
-    "wallpaper-3.jpg",
-    "wallpaper-4.jpg",
-    "wallpaper-5.jpg",
-    "wallpaper-6.jpg",
-    "wallpaper-7.jpg",
-    "wallpaper-8.jpg",
-    "wallpaper-9.jpg",
-    "wallpaper-10.jpg",
-    "wallpaper-11.jpg",
-];
-
-fn build_wallpaper_entries(active_path: &str) -> Vec<String> {
-    let mut entries: Vec<String> = list_custom_wallpapers()
-        .into_iter()
-        .map(|p| p.to_string_lossy().into_owned())
-        .collect();
-    let active = std::path::Path::new(active_path);
-    if active.is_absolute()
-        && active.is_file()
-        && is_supported_wallpaper_path(active)
-        && !entries.iter().any(|e| e == active_path)
-    {
-        entries.insert(0, active_path.to_string());
-    }
-    for builtin in WALLPAPER_FILES {
-        entries.push((*builtin).to_string());
-    }
-    entries
-}
-
-fn removable_custom_wallpaper_path(wp: &str) -> Option<PathBuf> {
-    let custom_dir = custom_wallpapers_dir()?;
-    let canon_dir = std::fs::canonicalize(custom_dir).ok()?;
-    let canon_wp = std::fs::canonicalize(wp).ok()?;
-    if canon_wp.is_file() && canon_wp.parent().is_some_and(|p| p == canon_dir) {
-        Some(canon_wp)
-    } else {
-        None
-    }
-}
-
-enum BgUpdate {
-    SystemProbe(bool, bool, f64),
-    Volume(f32, bool),
-    Avatar(Option<PremulImage>),
-    WallpaperThumbs(Vec<String>, Vec<Option<PremulImage>>),
-    Wifi(Vec<(bool, String, String, String)>),
-    Bluetooth(Vec<(String, String, bool)>),
-    Net(Vec<(String, String, String)>),
-    Audio(Vec<(String, String)>),
-    Updates {
-        items: Result<Vec<PendingPackageUpdate>, String>,
-        from_manual_check: bool,
-    },
-    InstallResult {
-        res: Result<String, String>,
-        reboot_recommended: bool,
-        remaining: Result<Vec<PendingPackageUpdate>, String>,
-    },
-}
-
 struct SettingsApp {
     theme: RageTheme,
     tab: usize,
@@ -369,60 +304,6 @@ fn resolve_section_tab_by_arg(name: &str) -> Option<usize> {
         return None;
     }
     SECTIONS.iter().position(|sec| norm(sec.title) == target)
-}
-
-fn toggle_notif_rule_key(list: &mut Vec<String>, app_id: &str, name: &str, enable: bool) {
-    let key = normalize_notif_app_key(app_id);
-    let name_key = normalize_notif_app_key(name);
-    list.retain(|k| k != &key && k != &name_key && !is_notif_app_muted(std::slice::from_ref(k), app_id, name));
-    if enable && !key.is_empty() {
-        list.push(key);
-    }
-}
-
-fn load_settings_silent_apps() -> Vec<String> {
-    let defaults = scan_self_voicing_notif_identifiers();
-    notif_sound_rules_path()
-        .map(|p| load_effective_silent_notif_apps_from(&p, &defaults))
-        .unwrap_or_else(|| {
-            defaults
-                .into_iter()
-                .map(|s| normalize_notif_app_key(&s))
-                .filter(|k| !k.is_empty())
-                .collect()
-        })
-}
-
-fn build_notif_app_rows(discover_desktop: bool) -> Vec<(String, String)> {
-    let mut rows = vec![
-        ("rage-files".to_string(), "Files".to_string()),
-        ("rage-store".to_string(), "Software Store".to_string()),
-        ("rage-terminal".to_string(), "Terminal".to_string()),
-        ("rage-preview".to_string(), "Preview".to_string()),
-        ("rage-screenshot".to_string(), "Screenshot".to_string()),
-        ("rage-disks".to_string(), "Disks".to_string()),
-        ("rage-clock".to_string(), "Clock".to_string()),
-        ("rage-calendar".to_string(), "Calendar".to_string()),
-    ];
-    if discover_desktop {
-        let mut scanned = scan_applications();
-        scanned.sort_by_key(|a| !is_self_voicing_desktop_entry(a));
-        for app in scanned {
-            let key = normalize_notif_app_key(&app.id);
-            if key.is_empty()
-                || rows
-                    .iter()
-                    .any(|(k, name)| normalize_notif_app_key(k) == key || normalize_notif_app_key(name) == key)
-            {
-                continue;
-            }
-            rows.push((app.id, app.name));
-            if rows.len() >= 20 {
-                break;
-            }
-        }
-    }
-    rows
 }
 
 impl Default for SettingsApp {
@@ -578,237 +459,6 @@ impl Default for SettingsApp {
     }
 }
 
-fn scan_audio_sinks() -> Vec<(String, String)> {
-    let Ok(out) = std::process::Command::new("pactl")
-        .args(["list", "short", "sinks"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    let mut sinks = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let cols: Vec<&str> = line.split('\t').collect();
-        if cols.len() >= 2 {
-            let id = cols[1].trim().to_string();
-            let friendly = id
-                .trim_start_matches("alsa_output.")
-                .trim_start_matches("bluez_output.")
-                .replace(['_', '.'], " ");
-            sinks.push((id, friendly));
-            if sinks.len() >= 3 {
-                break;
-            }
-        }
-    }
-    sinks
-}
-
-fn scan_wifi_networks() -> Vec<(bool, String, String, String)> {
-    let Ok(out) = std::process::Command::new("nmcli")
-        .args(["-t", "-f", "ACTIVE,SSID,SIGNAL,SECURITY", "dev", "wifi", "list"])
-        .output()
-    else {
-        return Vec::new();
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut seen = Vec::new();
-    let mut rows = Vec::new();
-    for line in text.lines() {
-        let mut parts = line.splitn(4, ':');
-        let active = parts.next().unwrap_or("") == "yes";
-        let ssid = parts.next().unwrap_or("").trim().to_string();
-        let signal = parts.next().unwrap_or("").trim().to_string();
-        let sec = parts.next().unwrap_or("Open").trim().to_string();
-        if ssid.is_empty() || seen.contains(&ssid) {
-            continue;
-        }
-        seen.push(ssid.clone());
-        rows.push((active, ssid, signal, if sec.is_empty() { "Open".into() } else { sec }));
-        if rows.len() >= 6 {
-            break;
-        }
-    }
-    rows
-}
-
-fn scan_bt_devices() -> Vec<(String, String, bool)> {
-    let connected_raw = std::process::Command::new("bluetoothctl")
-        .args(["devices", "Connected"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-    let Ok(out) = std::process::Command::new("bluetoothctl")
-        .arg("devices")
-        .output()
-    else {
-        return Vec::new();
-    };
-    let mut rows = Vec::new();
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
-        let Some(rest) = line.strip_prefix("Device ") else {
-            continue;
-        };
-        let mut parts = rest.splitn(2, ' ');
-        let mac = parts.next().unwrap_or("").trim().to_string();
-        let name = parts.next().unwrap_or("Bluetooth Device").trim().to_string();
-        if mac.is_empty() {
-            continue;
-        }
-        let connected = connected_raw.contains(&mac);
-        rows.push((mac, name, connected));
-        if rows.len() >= 6 {
-            break;
-        }
-    }
-    rows
-}
-
-fn scan_net_interfaces() -> Vec<(String, String, String)> {
-    let ip_raw = std::process::Command::new("ip")
-        .args(["-4", "-o", "addr", "show"])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_string())
-        .unwrap_or_default();
-    let mut ipv4_map: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    for line in ip_raw.lines() {
-        let cols: Vec<&str> = line.split_whitespace().collect();
-        if cols.len() >= 4 {
-            ipv4_map.insert(cols[1].to_string(), cols[3].to_string());
-        }
-    }
-    let Ok(entries) = std::fs::read_dir("/sys/class/net") else {
-        return Vec::new();
-    };
-    let mut rows = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        if name == "lo" {
-            continue;
-        }
-        let state = std::fs::read_to_string(entry.path().join("operstate"))
-            .unwrap_or_else(|_| "unknown".into())
-            .trim()
-            .to_uppercase();
-        let ip = ipv4_map
-            .get(&name)
-            .cloned()
-            .unwrap_or_else(|| "No IPv4".into());
-        rows.push((name, state, ip));
-    }
-    rows.sort_by(|a, b| a.0.cmp(&b.0));
-    rows.truncate(5);
-    rows
-}
-
-fn load_user_avatar() -> Option<PremulImage> {
-    let mut candidate = None;
-    if let Ok(home) = std::env::var("HOME") {
-        for name in [".face", ".face.icon"] {
-            let p = PathBuf::from(&home).join(name);
-            if p.exists() {
-                candidate = Some(p);
-                break;
-            }
-        }
-    }
-    if candidate.is_none() {
-        candidate = resolve_asset_path("avatars", "1.jpg");
-    }
-    candidate.and_then(|p| load_image_file(&p, 96, 96, true))
-}
-
-fn probe_system_states() -> (bool, bool, f64) {
-    futures_lite::future::block_on(async {
-        let Ok(conn) = system_bus().await else {
-            return (true, true, 100.0);
-        };
-        let wifi = match NetworkManagerProxy::new(&conn).await {
-            Ok(p) => p.wireless_enabled().await.unwrap_or(true),
-            Err(_) => true,
-        };
-        let bt = match BluezAdapterProxy::new(&conn).await {
-            Ok(p) => p.powered().await.unwrap_or(true),
-            Err(_) => true,
-        };
-        let pct = match UPowerDeviceProxy::new(&conn).await {
-            Ok(p) => p.percentage().await.unwrap_or(100.0),
-            Err(_) => 100.0,
-        };
-        (wifi, bt, pct)
-    })
-}
-
-fn push_theme_bool(method: &str, flag: bool) {
-    push_theme_val(method, flag);
-}
-
-fn push_theme_u8(method: &str, value: u8) {
-    push_theme_val(method, value);
-}
-
-fn push_theme_u16(method: &str, value: u16) {
-    push_theme_val(method, value);
-}
-
-fn push_theme_str(method: &str, value: &str) {
-    push_theme_val(method, value.to_string());
-}
-
-fn push_theme_val<T>(method: &str, val: T)
-where
-    T: zbus::zvariant::Type + serde::Serialize + Send + 'static,
-{
-    let method = method.to_string();
-    std::thread::spawn(move || {
-        let _ = futures_lite::future::block_on(async {
-            let conn = zbus::Connection::session().await?;
-            conn.call_method(
-                Some(THEME_SERVICE),
-                THEME_PATH,
-                Some("org.rageos.Theme"),
-                method.as_str(),
-                &(val,),
-            )
-            .await?;
-            Ok::<(), zbus::Error>(())
-        });
-    });
-}
-
-fn push_shell_display_mode(w: i32, h: i32) {
-    std::thread::spawn(move || {
-        let _ = futures_lite::future::block_on(async {
-            let conn = zbus::Connection::session().await?;
-            conn.call_method(
-                Some(SHELL_SERVICE),
-                SHELL_PATH,
-                Some("org.rageos.Shell"),
-                "SetDisplayMode",
-                &(w, h),
-            )
-            .await?;
-            Ok::<(), zbus::Error>(())
-        });
-    });
-}
-
-fn push_shell_wifi_password_modal(ssid: String, security: String) {
-    std::thread::spawn(move || {
-        let _ = futures_lite::future::block_on(async {
-            let conn = zbus::Connection::session().await?;
-            conn.call_method(
-                Some(SHELL_SERVICE),
-                SHELL_PATH,
-                Some("org.rageos.Shell"),
-                "ShowWifiPasswordModal",
-                &(ssid, security),
-            )
-            .await?;
-            Ok::<(), zbus::Error>(())
-        });
-    });
-}
-
 impl SettingsApp {
     fn navigate_to(&mut self, next_tab: usize) {
         if next_tab >= SECTIONS.len() {
@@ -879,6 +529,7 @@ impl SettingsApp {
         self.sidebar_scroll = saved_scroll.clamp(0.0, self.max_sidebar_scroll);
     }
 
+    #[allow(clippy::type_complexity)]
     fn filtered_sidebar_rows(&self) -> (Vec<(&'static str, f32)>, Vec<(usize, f32)>) {
         let q = self.sidebar_search.trim().to_ascii_lowercase();
         let mut y = 82.0 - self.sidebar_scroll;
@@ -3208,21 +2859,7 @@ impl RageApp for SettingsApp {
                 self.dock_icon_size = 36.0 + v.clamp(0.0, 1.0) * 36.0;
                 let sz = self.dock_icon_size.round() as u16;
                 self.theme.shell.dock_icon_size = sz as i32;
-                let method = "SetDockIconSize";
-                std::thread::spawn(move || {
-                    let _ = futures_lite::future::block_on(async {
-                        let conn = zbus::Connection::session().await?;
-                        conn.call_method(
-                            Some(THEME_SERVICE),
-                            THEME_PATH,
-                            Some("org.rageos.Theme"),
-                            method,
-                            &(sz,),
-                        )
-                        .await?;
-                        Ok::<(), zbus::Error>(())
-                    });
-                });
+                push_theme_u16("SetDockIconSize", sz);
             }
             ("brightness", ActionValue::Float(v)) => {
                 self.brightness = v;
@@ -3252,7 +2889,7 @@ impl RageApp for SettingsApp {
                     2 => (1280, 800),
                     _ => (1920, 1080),
                 };
-                push_shell_display_mode(w, h);
+                call_shell_display_mode(w, h);
             }
             ("wp_fill", ActionValue::Bool(open)) => self.wp_fill_open = open,
             ("wp_fill", ActionValue::Index(i)) => {
@@ -3264,27 +2901,19 @@ impl RageApp for SettingsApp {
             }
             ("volume", ActionValue::Float(v)) => {
                 self.volume = v;
-                std::thread::spawn(move || {
-                    let _ = rage_sys::audio::set_sink_volume(v);
-                });
+                set_sink_volume_coalesced(v);
             }
             ("mute", ActionValue::Bool(m)) => {
                 self.muted = m;
-                std::thread::spawn(move || {
-                    let _ = rage_sys::audio::set_sink_mute(m);
-                });
+                set_sink_mute_coalesced(m);
             }
             ("mic_vol", ActionValue::Float(v)) => {
                 self.mic_level = v;
-                std::thread::spawn(move || {
-                    let _ = rage_sys::audio::set_source_volume(v);
-                });
+                set_source_volume_coalesced(v);
             }
             ("mic_mute", ActionValue::Bool(v)) => {
                 self.mic_muted = v;
-                std::thread::spawn(move || {
-                    let _ = rage_sys::audio::set_source_mute(v);
-                });
+                set_source_mute_coalesced(v);
             }
             ("alert_snd", ActionValue::Index(i)) => self.alert_idx = i,
             ("proxy_mode", ActionValue::Index(i)) => self.proxy_mode = i,
@@ -3295,11 +2924,7 @@ impl RageApp for SettingsApp {
                     2 => "performance",
                     _ => "balanced",
                 };
-                std::thread::spawn(move || {
-                    let _ = std::process::Command::new("powerprofilesctl")
-                        .args(["set", prof])
-                        .status();
-                });
+                dispatch_power_profile(prof.to_string());
             }
             ("wifi_scan", ActionValue::Trigger) => {
                 self.bg_pending += 1;
@@ -3316,12 +2941,12 @@ impl RageApp for SettingsApp {
                             let secured =
                                 !s.is_empty() && s != "--" && !s.eq_ignore_ascii_case("open");
                             if secured {
-                                push_shell_wifi_password_modal(ssid, sec);
+                                show_shell_wifi_password_modal(ssid, sec);
                             } else {
                                 std::thread::spawn(move || {
-                                    let _ = std::process::Command::new("nmcli")
-                                        .args(["dev", "wifi", "connect", &ssid])
-                                        .status();
+                                    let _ = futures_lite::future::block_on(
+                                        connect_wifi_network_dbus(&ssid, None, false),
+                                    );
                                 });
                             }
                         }
@@ -3348,11 +2973,11 @@ impl RageApp for SettingsApp {
             (id, ActionValue::Trigger) if id.starts_with("bt_dev_") => {
                 if let Ok(idx) = id[7..].parse::<usize>() {
                     if let Some((mac, _, connected)) = self.bt_devices.get(idx).cloned() {
-                        let cmd = if connected { "disconnect" } else { "connect" };
                         std::thread::spawn(move || {
-                            let _ = std::process::Command::new("bluetoothctl")
-                                .args([cmd, &mac])
-                                .status();
+                            let _ = futures_lite::future::block_on(set_bluetooth_connected_dbus(
+                                &mac,
+                                !connected,
+                            ));
                         });
                         if let Some(row) = self.bt_devices.get_mut(idx) {
                             row.2 = !connected;
@@ -3394,36 +3019,15 @@ impl RageApp for SettingsApp {
             ("lid_sleep", ActionValue::Bool(v)) => self.lid_sleep = v,
             ("wifi", ActionValue::Bool(enabled)) => {
                 self.wifi_on = enabled;
-                std::thread::spawn(move || {
-                    let _ = futures_lite::future::block_on(async {
-                        let conn = system_bus().await?;
-                        NetworkManagerProxy::new(&conn)
-                            .await?
-                            .set_wireless_enabled(enabled)
-                            .await
-                    });
-                });
+                dispatch_wifi_enabled(enabled);
             }
             ("bluetooth", ActionValue::Bool(enabled)) => {
                 self.bt_on = enabled;
-                std::thread::spawn(move || {
-                    let _ = futures_lite::future::block_on(async {
-                        let conn = system_bus().await?;
-                        BluezAdapterProxy::new(&conn)
-                            .await?
-                            .set_powered(enabled)
-                            .await
-                    });
-                });
+                dispatch_bluetooth_powered(enabled);
             }
             ("bt_disc", ActionValue::Bool(v)) => {
                 self.bt_discoverable = v;
-                let arg = if v { "on" } else { "off" };
-                std::thread::spawn(move || {
-                    let _ = std::process::Command::new("bluetoothctl")
-                        .args(["discoverable", arg])
-                        .status();
-                });
+                dispatch_bluetooth_discoverable(v);
             }
             ("nat_scroll", ActionValue::Bool(v)) => {
                 self.natural_scroll = v;

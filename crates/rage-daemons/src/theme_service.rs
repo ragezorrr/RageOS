@@ -12,6 +12,7 @@ use zbus::{interface, object_server::SignalEmitter};
 
 pub struct ThemeService {
     theme: Arc<Mutex<RageTheme>>,
+    session_conn: Arc<Mutex<Option<zbus::Connection>>>,
 }
 
 impl ThemeService {
@@ -21,7 +22,16 @@ impl ThemeService {
         }
         Self {
             theme: Arc::new(Mutex::new(initial)),
+            session_conn: Arc::new(Mutex::new(None)),
         }
+    }
+
+    pub fn shared_theme(&self) -> Arc<Mutex<RageTheme>> {
+        Arc::clone(&self.theme)
+    }
+
+    pub fn conn_slot(&self) -> Arc<Mutex<Option<zbus::Connection>>> {
+        Arc::clone(&self.session_conn)
     }
 
     async fn update_and_emit(
@@ -29,13 +39,17 @@ impl ThemeService {
         ctxt: &SignalEmitter<'_>,
         f: impl FnOnce(&mut RageTheme),
     ) -> zbus::fdo::Result<()> {
-        let snap = {
+        let (snap, updated_theme) = {
             let mut guard = self.theme.lock().expect("theme mutex");
             f(&mut guard);
             let _ = save_theme(&guard);
-            ThemeSnapshot::from(&*guard)
+            (ThemeSnapshot::from(&*guard), guard.clone())
         };
         Self::theme_changed(ctxt, snap).await?;
+        let conn = self.session_conn.lock().ok().and_then(|g| g.clone());
+        if let Some(conn) = conn {
+            crate::portal::emit_theme_settings_changed(&conn, &updated_theme).await;
+        }
         Ok(())
     }
 }
@@ -411,9 +425,11 @@ mod tests {
 
     #[test]
     fn roundtrips_theme_config_file() {
-        let mut theme = RageTheme::default();
-        theme.mode = ThemeMode::Dark;
-        theme.accent = AccentPreset::Purple;
+        let mut theme = RageTheme {
+            mode: ThemeMode::Dark,
+            accent: AccentPreset::Purple,
+            ..RageTheme::default()
+        };
         theme.shell.dock_style = DockStyle::FullPanel;
         theme.shell.buttons_side = WindowButtonsSide::Right;
         theme.prefs.show_battery = false;

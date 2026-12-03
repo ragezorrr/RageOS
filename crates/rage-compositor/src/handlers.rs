@@ -788,6 +788,7 @@ impl SelectionHandler for RageState {
                         let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
                         if request_data_device_client_selection(&seat, mime, write_fd).is_ok() {
                             let tx = self.clipboard_tx.clone();
+                            let wake = self.wake.clone();
                             std::thread::spawn(move || {
                                 use std::io::Read;
                                 let mut file = std::fs::File::from(read_fd);
@@ -803,8 +804,8 @@ impl SelectionHandler for RageState {
                                     }
                                 }
                                 if let Ok(text) = String::from_utf8(buf) {
-                                    if !text.trim().is_empty() {
-                                        let _ = tx.send(text);
+                                    if !text.trim().is_empty() && tx.send(text).is_ok() {
+                                        wake.notify();
                                     }
                                 }
                             });
@@ -2634,8 +2635,10 @@ mod tests {
 
     #[test]
     fn classifies_wm_switcher_workspace_overview_and_clipboard_shortcuts() {
-        let mut mods = ModifiersState::default();
-        mods.alt = true;
+        let mut mods = ModifiersState {
+            alt: true,
+            ..ModifiersState::default()
+        };
         assert_eq!(
             classify_shortcut(&mods, keysyms::KEY_Tab.into(), &[]),
             Some(CompositorShortcut::CycleWindow)
@@ -2701,10 +2704,10 @@ mod tests {
         fn push_bind(buf: &mut Vec<u8>, registry: u32, name: u32, iface: &str, ver: u32, new_id: u32) {
             let bytes = iface.as_bytes();
             let str_len = (bytes.len() + 1) as u32;
-            let pad_words = ((str_len as usize) + 3) / 4;
+            let pad_words = (str_len as usize).div_ceil(4);
             let size = ((2 + 4 + pad_words) * 4) as u32;
             buf.extend_from_slice(&registry.to_ne_bytes());
-            buf.extend_from_slice(&((size << 16) | 0).to_ne_bytes());
+            buf.extend_from_slice(&(size << 16).to_ne_bytes());
             buf.extend_from_slice(&name.to_ne_bytes());
             buf.extend_from_slice(&str_len.to_ne_bytes());
             let mut sbuf = vec![0u8; pad_words * 4];
@@ -2847,10 +2850,10 @@ mod tests {
         fn push_bind(buf: &mut Vec<u8>, registry: u32, name: u32, iface: &str, ver: u32, new_id: u32) {
             let bytes = iface.as_bytes();
             let str_len = (bytes.len() + 1) as u32;
-            let pad_words = ((str_len as usize) + 3) / 4;
+            let pad_words = (str_len as usize).div_ceil(4);
             let size = ((2 + 4 + pad_words) * 4) as u32;
             buf.extend_from_slice(&registry.to_ne_bytes());
-            buf.extend_from_slice(&((size << 16) | 0).to_ne_bytes());
+            buf.extend_from_slice(&(size << 16).to_ne_bytes());
             buf.extend_from_slice(&name.to_ne_bytes());
             buf.extend_from_slice(&str_len.to_ne_bytes());
             let mut sbuf = vec![0u8; pad_words * 4];
@@ -3027,11 +3030,13 @@ mod tests {
             out_sz.h - 4
         );
 
-        let mut pos = PositionerState::default();
-        pos.rect_size = Size::from((220, 260));
-        pos.anchor_rect = Rectangle::new((180, 560).into(), (1, 1).into());
-        pos.anchor_edges = Anchor::TopLeft;
-        pos.gravity = Gravity::BottomRight;
+        let mut pos = PositionerState {
+            rect_size: Size::from((220, 260)),
+            anchor_rect: Rectangle::new((180, 560).into(), (1, 1).into()),
+            anchor_edges: Anchor::TopLeft,
+            gravity: Gravity::BottomRight,
+            ..PositionerState::default()
+        };
         pos.constraint_adjustment =
             ConstraintAdjustment::FlipY | ConstraintAdjustment::SlideY;
 

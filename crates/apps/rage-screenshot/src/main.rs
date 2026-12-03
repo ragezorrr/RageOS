@@ -1211,11 +1211,12 @@ impl RageApp for ScreenshotApp {
             }
             return false;
         }
-        if (raw == 0xff0d || raw == 0xff8d) && focused_input != Some("text_input") {
-            if self.tool == Tool::Crop {
-                self.commit_pending_crop();
-                return true;
-            }
+        if (raw == 0xff0d || raw == 0xff8d)
+            && focused_input != Some("text_input")
+            && self.tool == Tool::Crop
+        {
+            self.commit_pending_crop();
+            return true;
         }
         if ctrl {
             match raw {
@@ -1404,7 +1405,7 @@ fn load_recent_screenshots(dir: &Path, limit: usize) -> Vec<RecentShot> {
             Some((mtime, path))
         })
         .collect();
-    files.sort_by(|a, b| b.0.cmp(&a.0));
+    files.sort_by_key(|f| std::cmp::Reverse(f.0));
     files
         .into_iter()
         .take(limit)

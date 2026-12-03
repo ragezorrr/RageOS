@@ -1,7 +1,7 @@
 //! Wayland client event loop and CSD window host for `rage-ui` applications.
 
 use std::{
-    sync::mpsc,
+    sync::{mpsc, Condvar, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -12,9 +12,15 @@ use rage_proto::{
 use rage_theme::{AccentPreset, DockStyle, RageTheme, ThemeMode, WindowButtonsSide};
 use smithay_client_toolkit::{
     compositor::{CompositorHandler, CompositorState, Surface},
-    delegate_compositor, delegate_keyboard, delegate_output, delegate_pointer,
-    delegate_registry, delegate_seat, delegate_shm, delegate_xdg_popup, delegate_xdg_shell,
-    delegate_xdg_window,
+    data_device_manager::{
+        data_device::{DataDevice, DataDeviceData, DataDeviceHandler},
+        data_offer::{DataOfferHandler, DragOffer},
+        data_source::{CopyPasteSource, DataSourceHandler},
+        DataDeviceManagerState, WritePipe,
+    },
+    delegate_compositor, delegate_data_device, delegate_keyboard, delegate_output,
+    delegate_pointer, delegate_registry, delegate_seat, delegate_shm, delegate_xdg_popup,
+    delegate_xdg_shell, delegate_xdg_window,
     output::{OutputHandler, OutputState},
     reexports::{
         calloop::{EventLoop, LoopHandle},
@@ -46,8 +52,11 @@ use smithay_client_toolkit::{
 };
 use wayland_client::{
     globals::registry_queue_init,
-    protocol::{wl_keyboard, wl_output, wl_pointer, wl_seat, wl_shm, wl_surface},
-    Connection, QueueHandle,
+    protocol::{
+        wl_data_device, wl_data_device_manager::DndAction, wl_data_source, wl_keyboard, wl_output,
+        wl_pointer, wl_seat, wl_shm, wl_surface,
+    },
+    Connection, Proxy, QueueHandle,
 };
 
 use crate::{
@@ -283,9 +292,86 @@ fn spawn_theme_listener() -> mpsc::Receiver<ThemeSnapshot> {
     rx
 }
 
-static FALLBACK_CLIPBOARD: std::sync::OnceLock<std::sync::Mutex<String>> = std::sync::OnceLock::new();
-static FALLBACK_URI_CLIPBOARD: std::sync::OnceLock<std::sync::Mutex<String>> =
-    std::sync::OnceLock::new();
+static FALLBACK_CLIPBOARD: OnceLock<Mutex<String>> = OnceLock::new();
+static FALLBACK_URI_CLIPBOARD: OnceLock<Mutex<String>> = OnceLock::new();
+static NATIVE_CLIPBOARD: OnceLock<(Mutex<NativeClipboardState>, Condvar)> = OnceLock::new();
+
+#[derive(Default)]
+struct NativeClipboardState {
+    active_host: bool,
+    owned_payloads: Vec<(String, Vec<u8>)>,
+    owned_active: bool,
+    pending_publish: bool,
+    cached_text: Option<String>,
+    cached_uris: Option<String>,
+    fetching_text: bool,
+    fetching_uris: bool,
+}
+
+impl NativeClipboardState {
+    fn set_owned_payloads(&mut self, payloads: Vec<(String, Vec<u8>)>) {
+        self.owned_payloads = payloads;
+        self.owned_active = true;
+        self.pending_publish = true;
+        self.fetching_text = false;
+        self.fetching_uris = false;
+        self.cached_text = self.owned_text();
+        self.cached_uris = self.owned_uris();
+    }
+
+    fn lookup_owned_payload(&self, mime: &str) -> Option<&[u8]> {
+        self.owned_payloads
+            .iter()
+            .find(|(m, _)| m == mime)
+            .map(|(_, bytes)| bytes.as_slice())
+    }
+
+    fn owned_text(&self) -> Option<String> {
+        for mime in ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"] {
+            if let Some(bytes) = self.lookup_owned_payload(mime) {
+                if let Ok(text) = std::str::from_utf8(bytes) {
+                    if !text.is_empty() {
+                        return Some(text.to_string());
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn owned_uris(&self) -> Option<String> {
+        self.lookup_owned_payload("text/uri-list")
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+    }
+}
+
+fn native_clipboard() -> &'static (Mutex<NativeClipboardState>, Condvar) {
+    NATIVE_CLIPBOARD.get_or_init(|| (Mutex::new(NativeClipboardState::default()), Condvar::new()))
+}
+
+fn set_native_clipboard_host_active(active: bool) {
+    let (lock, cvar) = native_clipboard();
+    if let Ok(mut guard) = lock.lock() {
+        guard.active_host = active;
+        if !active {
+            guard.owned_active = false;
+            guard.pending_publish = false;
+            guard.fetching_text = false;
+            guard.fetching_uris = false;
+            cvar.notify_all();
+        }
+    }
+}
+
+struct ClipboardHostGuard;
+
+impl Drop for ClipboardHostGuard {
+    fn drop(&mut self) {
+        set_native_clipboard_host_active(false);
+    }
+}
 
 fn spawn_wl_copy(args: &'static [&'static str], payload: Vec<u8>) {
     std::thread::spawn(move || {
@@ -339,22 +425,45 @@ fn run_wl_paste(args: &[&str]) -> Option<String> {
     }
 }
 
-/// Copies UTF-8 text to the Wayland clipboard (`wl-copy`), keeping an in-process fallback.
+/// Copies UTF-8 text to the Wayland clipboard (`wl_data_device` when running in `AppHost`,
+/// otherwise `wl-copy`), keeping an in-process fallback.
 pub fn clipboard_set(text: &str) {
     if let Ok(mut guard) = FALLBACK_CLIPBOARD
-        .get_or_init(|| std::sync::Mutex::new(String::new()))
+        .get_or_init(|| Mutex::new(String::new()))
         .lock()
     {
         *guard = text.to_string();
     }
-    spawn_wl_copy(&[], text.as_bytes().to_vec());
+    let bytes = text.as_bytes().to_vec();
+    let (lock, cvar) = native_clipboard();
+    if let Ok(mut guard) = lock.lock() {
+        if guard.active_host {
+            guard.set_owned_payloads(vec![
+                ("text/plain;charset=utf-8".into(), bytes.clone()),
+                ("text/plain".into(), bytes.clone()),
+                ("UTF8_STRING".into(), bytes),
+            ]);
+            cvar.notify_all();
+            return;
+        }
+    }
+    spawn_wl_copy(&[], bytes);
 }
 
-/// Copies raw PNG bytes to the Wayland clipboard (`wl-copy --type image/png`).
+/// Copies raw PNG bytes to the Wayland clipboard (`image/png`).
 pub fn clipboard_set_png_bytes(png_bytes: Vec<u8>) {
-    if !png_bytes.is_empty() {
-        spawn_wl_copy(&["--type", "image/png"], png_bytes);
+    if png_bytes.is_empty() {
+        return;
     }
+    let (lock, cvar) = native_clipboard();
+    if let Ok(mut guard) = lock.lock() {
+        if guard.active_host {
+            guard.set_owned_payloads(vec![("image/png".into(), png_bytes)]);
+            cvar.notify_all();
+            return;
+        }
+    }
+    spawn_wl_copy(&["--type", "image/png"], png_bytes);
 }
 
 /// Reads a PNG file and copies it to the Wayland clipboard (`image/png`).
@@ -364,9 +473,30 @@ pub fn clipboard_set_png_file(path: &std::path::Path) {
     }
 }
 
-/// Reads UTF-8 text from the Wayland clipboard (`wl-paste --no-newline`) with a non-hanging timeout,
-/// falling back to the in-process buffer if `wl-paste` is unavailable or stalls.
+/// Reads UTF-8 text from the Wayland clipboard (`wl_data_device` in `AppHost`, otherwise `wl-paste`)
+/// with a non-hanging timeout, falling back to the in-process buffer if unavailable.
 pub fn clipboard_get() -> Option<String> {
+    let (lock, cvar) = native_clipboard();
+    if let Ok(guard) = lock.lock() {
+        if guard.active_host {
+            if guard.owned_active {
+                return guard.owned_text();
+            }
+            let guard = if guard.fetching_text {
+                cvar.wait_timeout_while(guard, Duration::from_millis(150), |s| s.fetching_text)
+                    .map(|(g, _)| g)
+                    .ok()
+            } else {
+                Some(guard)
+            };
+            if let Some(g) = guard {
+                if let Some(txt) = g.cached_text.as_ref().filter(|s| !s.is_empty()) {
+                    return Some(txt.clone());
+                }
+            }
+            return None;
+        }
+    }
     if let Some(buf) = run_wl_paste(&["--no-newline"]) {
         return Some(buf);
     }
@@ -447,18 +577,55 @@ pub fn decode_file_uri_list(raw: &str) -> Vec<std::path::PathBuf> {
 pub fn clipboard_set_file_uris(paths: &[std::path::PathBuf]) {
     let encoded = encode_file_uri_list(paths);
     if let Ok(mut guard) = FALLBACK_URI_CLIPBOARD
-        .get_or_init(|| std::sync::Mutex::new(String::new()))
+        .get_or_init(|| Mutex::new(String::new()))
         .lock()
     {
         *guard = encoded.clone();
     }
-    if !encoded.is_empty() {
-        spawn_wl_copy(&["--type", "text/uri-list"], encoded.into_bytes());
+    if encoded.is_empty() {
+        return;
     }
+    let (lock, cvar) = native_clipboard();
+    if let Ok(mut guard) = lock.lock() {
+        if guard.active_host {
+            guard.set_owned_payloads(vec![("text/uri-list".into(), encoded.into_bytes())]);
+            cvar.notify_all();
+            return;
+        }
+    }
+    spawn_wl_copy(&["--type", "text/uri-list"], encoded.into_bytes());
 }
 
-/// Reads a `text/uri-list` payload from the Wayland clipboard (non-hanging timeout + fallback).
+/// Reads a `text/uri-list` payload from the Wayland clipboard (`wl_data_device` in `AppHost`,
+/// otherwise `wl-paste`).
 pub fn clipboard_get_file_uris() -> Option<Vec<std::path::PathBuf>> {
+    let (lock, cvar) = native_clipboard();
+    if let Ok(guard) = lock.lock() {
+        if guard.active_host {
+            if guard.owned_active {
+                return guard
+                    .owned_uris()
+                    .map(|raw| decode_file_uri_list(&raw))
+                    .filter(|v| !v.is_empty());
+            }
+            let guard = if guard.fetching_uris {
+                cvar.wait_timeout_while(guard, Duration::from_millis(150), |s| s.fetching_uris)
+                    .map(|(g, _)| g)
+                    .ok()
+            } else {
+                Some(guard)
+            };
+            if let Some(g) = guard {
+                if let Some(raw) = g.cached_uris.as_deref() {
+                    let parsed = decode_file_uri_list(raw);
+                    if !parsed.is_empty() {
+                        return Some(parsed);
+                    }
+                }
+            }
+            return None;
+        }
+    }
     if let Some(raw) = run_wl_paste(&["--type", "text/uri-list"]) {
         let parsed = decode_file_uri_list(&raw);
         if !parsed.is_empty() {
@@ -550,19 +717,11 @@ pub fn spawn_save_file_picker(
 
 /// Applies a desktop wallpaper (built-in asset name or absolute image path) via `org.rageos.Theme.SetWallpaper`.
 pub fn set_desktop_wallpaper(path: &str) {
-    let wp = path.trim().to_string();
+    let wp = path.trim();
     if wp.is_empty() {
         return;
     }
-    std::thread::spawn(move || {
-        let _ = futures_lite::future::block_on(async move {
-            let conn = zbus::Connection::session().await?;
-            let proxy =
-                zbus::Proxy::new(&conn, THEME_SERVICE, THEME_PATH, "org.rageos.Theme").await?;
-            let _: () = proxy.call("SetWallpaper", &(wp,)).await?;
-            Ok::<(), zbus::Error>(())
-        });
-    });
+    rage_sys::dbus_clients::push_theme_str("SetWallpaper", wp);
 }
 
 /// Maps Cyrillic keysyms to their QWERTY Latin equivalents when `Ctrl` is held so shortcuts
@@ -653,9 +812,13 @@ struct AppHost<A: RageApp> {
     first_configure: bool,
     dirty: bool,
     seat: Option<wl_seat::WlSeat>,
+    data_device_manager: Option<DataDeviceManagerState>,
+    data_device: Option<DataDevice>,
+    copy_source: Option<CopyPasteSource>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     last_press_serial: Option<u32>,
+    last_input_serial: u32,
     fonts: FontCache,
     ui: UiInteraction,
     cached_widgets: Vec<Widget>,
@@ -688,6 +851,7 @@ pub fn run_app<A: RageApp + 'static>(
     let compositor = CompositorState::bind(&globals, &qh)?;
     let xdg_shell = XdgShell::bind(&globals, &qh)?;
     let shm = Shm::bind(&globals, &qh)?;
+    let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
 
     let surface = compositor.create_surface(&qh);
     let window = xdg_shell.create_window(surface, WindowDecorations::None, &qh);
@@ -729,9 +893,13 @@ pub fn run_app<A: RageApp + 'static>(
         first_configure: true,
         dirty: true,
         seat: None,
+        data_device_manager,
+        data_device: None,
+        copy_source: None,
         keyboard: None,
         pointer: None,
         last_press_serial: None,
+        last_input_serial: 0,
         fonts: FontCache::new(),
         ui: UiInteraction::default(),
         cached_widgets: Vec::new(),
@@ -747,6 +915,7 @@ pub fn run_app<A: RageApp + 'static>(
         keyboard_layout: 0,
     };
 
+    let _clipboard_guard = ClipboardHostGuard;
     let mut prev_animating = false;
     loop {
         let caret_active = host.ui.active_window
@@ -762,6 +931,7 @@ pub fn run_app<A: RageApp + 'static>(
             Duration::from_millis(100)
         };
         event_loop.dispatch(timeout, &mut host)?;
+        host.flush_pending_clipboard(&qh, &conn);
         while let Ok(snap) = host.theme_rx.try_recv() {
             host.synced_theme = Some(snap.clone());
             host.app.on_theme_sync(snap);
@@ -770,6 +940,7 @@ pub fn run_app<A: RageApp + 'static>(
         if host.app.poll_background() {
             host.dirty = true;
         }
+        host.flush_pending_clipboard(&qh, &conn);
         host.ui.now = Instant::now();
         let caret_now_active = host.ui.active_window
             && (host.ui.focused_input_id.is_some() || host.app.has_active_text_caret());
@@ -807,6 +978,31 @@ pub fn run_app<A: RageApp + 'static>(
 }
 
 impl<A: RageApp + 'static> AppHost<A> {
+    fn flush_pending_clipboard(&mut self, qh: &QueueHandle<Self>, conn: &Connection) {
+        let mimes: Option<Vec<String>> = {
+            let (lock, _) = native_clipboard();
+            let Ok(mut guard) = lock.lock() else {
+                return;
+            };
+            if !guard.pending_publish {
+                None
+            } else {
+                guard.pending_publish = false;
+                Some(guard.owned_payloads.iter().map(|(m, _)| m.clone()).collect())
+            }
+        };
+        let Some(mimes) = mimes else {
+            return;
+        };
+        let (Some(mgr), Some(dev)) = (&self.data_device_manager, &self.data_device) else {
+            return;
+        };
+        let src = mgr.create_copy_paste_source(qh, mimes);
+        src.set_selection(dev, self.last_input_serial);
+        self.copy_source = Some(src);
+        let _ = conn.flush();
+    }
+
     fn effective_theme(&self) -> RageTheme {
         self.app.theme().clone()
     }
@@ -1373,9 +1569,15 @@ impl<A: RageApp + 'static> SeatHandler for AppHost<A> {
         &mut self.seat_state
     }
 
-    fn new_seat(&mut self, _: &Connection, _: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
+    fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         if self.seat.is_none() {
-            self.seat = Some(seat);
+            self.seat = Some(seat.clone());
+        }
+        if self.data_device.is_none() {
+            if let Some(mgr) = &self.data_device_manager {
+                self.data_device = Some(mgr.get_data_device(qh, &seat));
+                set_native_clipboard_host_active(true);
+            }
         }
     }
 
@@ -1546,10 +1748,11 @@ impl<A: RageApp + 'static> KeyboardHandler for AppHost<A> {
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
         _: &wl_surface::WlSurface,
-        _: u32,
+        serial: u32,
         _: &[u32],
         _: &[Keysym],
     ) {
+        self.last_input_serial = serial;
     }
 
     fn leave(
@@ -1569,9 +1772,10 @@ impl<A: RageApp + 'static> KeyboardHandler for AppHost<A> {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        serial: u32,
         event: KeyEvent,
     ) {
+        self.last_input_serial = serial;
         self.handle_key_press_event(event);
     }
 
@@ -1580,9 +1784,10 @@ impl<A: RageApp + 'static> KeyboardHandler for AppHost<A> {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_keyboard::WlKeyboard,
-        _: u32,
+        serial: u32,
         _: KeyEvent,
     ) {
+        self.last_input_serial = serial;
     }
 
     fn update_modifiers(
@@ -1615,6 +1820,15 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
     ) {
         let mut popup_dirty = false;
         for event in events {
+            match event.kind {
+                PointerEventKind::Enter { serial }
+                | PointerEventKind::Leave { serial }
+                | PointerEventKind::Press { serial, .. }
+                | PointerEventKind::Release { serial, .. } => {
+                    self.last_input_serial = serial;
+                }
+                PointerEventKind::Motion { .. } | PointerEventKind::Axis { .. } => {}
+            }
             let is_popup_surface = self
                 .active_popup
                 .as_ref()
@@ -1939,7 +2153,219 @@ impl<A: RageApp + 'static> ProvidesRegistryState for AppHost<A> {
     registry_handlers![OutputState, SeatState];
 }
 
+impl<A: RageApp + 'static> DataDeviceHandler for AppHost<A> {
+    fn enter(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+        _: f64,
+        _: f64,
+        _: &wl_surface::WlSurface,
+    ) {
+    }
+
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {}
+
+    fn motion(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+        _: f64,
+        _: f64,
+    ) {
+    }
+
+    fn drop_performed(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_device::WlDataDevice,
+    ) {
+    }
+
+    fn selection(
+        &mut self,
+        conn: &Connection,
+        _: &QueueHandle<Self>,
+        data_device: &wl_data_device::WlDataDevice,
+    ) {
+        let Some(data) = data_device.data::<DataDeviceData>() else {
+            return;
+        };
+        let Some(offer) = data.selection_offer() else {
+            return;
+        };
+        let (lock, cvar) = native_clipboard();
+        let (pick_text, pick_uris) = offer.with_mime_types(|mimes| {
+            let text_mime = ["text/plain;charset=utf-8", "text/plain", "UTF8_STRING", "STRING", "TEXT"]
+                .iter()
+                .find(|m| mimes.iter().any(|avail| avail == *m))
+                .map(|s| (*s).to_string());
+            let has_uris = mimes.iter().any(|m| m == "text/uri-list");
+            (text_mime, has_uris)
+        });
+
+        let should_fetch = if let Ok(mut guard) = lock.lock() {
+            if guard.owned_active {
+                false
+            } else {
+                guard.cached_text = None;
+                guard.cached_uris = None;
+                guard.fetching_text = pick_text.is_some();
+                guard.fetching_uris = pick_uris;
+                true
+            }
+        } else {
+            false
+        };
+        if !should_fetch {
+            return;
+        }
+
+        let text_pipe = pick_text.and_then(|mime| offer.receive(mime).ok());
+        let uri_pipe = if pick_uris {
+            offer.receive("text/uri-list".into()).ok()
+        } else {
+            None
+        };
+        let _ = conn.flush();
+
+        if let Some(mut pipe) = text_pipe {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let _ = pipe.by_ref().take(1024 * 1024).read_to_end(&mut buf);
+                let text = String::from_utf8(buf).ok().filter(|s| !s.is_empty());
+                let (lock, cvar) = native_clipboard();
+                if let Ok(mut guard) = lock.lock() {
+                    if !guard.owned_active {
+                        guard.cached_text = text;
+                    }
+                    guard.fetching_text = false;
+                    cvar.notify_all();
+                }
+            });
+        } else if let Ok(mut guard) = lock.lock() {
+            guard.fetching_text = false;
+            cvar.notify_all();
+        }
+
+        if let Some(mut pipe) = uri_pipe {
+            std::thread::spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let _ = pipe.by_ref().take(1024 * 1024).read_to_end(&mut buf);
+                let uris = String::from_utf8(buf).ok().filter(|s| !s.is_empty());
+                let (lock, cvar) = native_clipboard();
+                if let Ok(mut guard) = lock.lock() {
+                    if !guard.owned_active {
+                        guard.cached_uris = uris;
+                    }
+                    guard.fetching_uris = false;
+                    cvar.notify_all();
+                }
+            });
+        } else if let Ok(mut guard) = lock.lock() {
+            guard.fetching_uris = false;
+            cvar.notify_all();
+        }
+    }
+}
+
+impl<A: RageApp + 'static> DataSourceHandler for AppHost<A> {
+    fn accept_mime(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+        _: Option<String>,
+    ) {
+    }
+
+    fn send_request(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+        mime: String,
+        mut fd: WritePipe,
+    ) {
+        let bytes = {
+            let (lock, _) = native_clipboard();
+            lock.lock()
+                .ok()
+                .and_then(|g| g.lookup_owned_payload(&mime).map(|s| s.to_vec()))
+        };
+        if let Some(payload) = bytes {
+            std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = fd.write_all(&payload);
+            });
+        }
+    }
+
+    fn cancelled(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        source: &wl_data_source::WlDataSource,
+    ) {
+        if self.copy_source.as_ref().is_some_and(|s| s.inner() == source) {
+            self.copy_source = None;
+            let (lock, cvar) = native_clipboard();
+            if let Ok(mut guard) = lock.lock() {
+                guard.owned_active = false;
+                cvar.notify_all();
+            }
+        } else {
+            source.destroy();
+        }
+    }
+
+    fn dnd_dropped(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_source::WlDataSource) {}
+
+    fn dnd_finished(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+    ) {
+    }
+
+    fn action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &wl_data_source::WlDataSource,
+        _: DndAction,
+    ) {
+    }
+}
+
+impl<A: RageApp + 'static> DataOfferHandler for AppHost<A> {
+    fn source_actions(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
+    }
+
+    fn selected_action(
+        &mut self,
+        _: &Connection,
+        _: &QueueHandle<Self>,
+        _: &mut DragOffer,
+        _: DndAction,
+    ) {
+    }
+}
+
 delegate_compositor!(@<A: RageApp + 'static> AppHost<A>);
+delegate_data_device!(@<A: RageApp + 'static> AppHost<A>);
 delegate_output!(@<A: RageApp + 'static> AppHost<A>);
 delegate_shm!(@<A: RageApp + 'static> AppHost<A>);
 delegate_seat!(@<A: RageApp + 'static> AppHost<A>);
@@ -1978,10 +2404,10 @@ fn is_text_input_id(widgets: &[Widget], target: &str) -> bool {
             | Widget::Grid { children, .. }
             | Widget::Popover { children, .. }
             | Widget::Modal { children, .. }
-            | Widget::Sheet { children, .. } => {
-                if is_text_input_id(children, target) {
-                    return true;
-                }
+            | Widget::Sheet { children, .. }
+                if is_text_input_id(children, target) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -1998,10 +2424,10 @@ fn has_active_spinner(widgets: &[Widget]) -> bool {
             | Widget::Grid { children, .. }
             | Widget::Popover { children, .. }
             | Widget::Modal { children, .. }
-            | Widget::Sheet { children, .. } => {
-                if has_active_spinner(children) {
-                    return true;
-                }
+            | Widget::Sheet { children, .. }
+                if has_active_spinner(children) =>
+            {
+                return true;
             }
             _ => {}
         }
@@ -2030,6 +2456,34 @@ mod tests {
                 paths[1].clone(),
                 PathBuf::from("/var/log/a b.log"),
             ]
+        );
+    }
+
+    #[test]
+    fn native_clipboard_state_serves_owned_mime_payloads() {
+        let mut st = NativeClipboardState {
+            active_host: true,
+            ..Default::default()
+        };
+        st.set_owned_payloads(vec![
+            ("text/plain;charset=utf-8".into(), b"hello rageos".to_vec()),
+            ("UTF8_STRING".into(), b"hello rageos".to_vec()),
+        ]);
+        assert!(st.owned_active);
+        assert!(st.pending_publish);
+        assert_eq!(st.owned_text().as_deref(), Some("hello rageos"));
+        assert_eq!(
+            st.lookup_owned_payload("text/plain;charset=utf-8"),
+            Some(b"hello rageos".as_slice())
+        );
+        assert_eq!(st.owned_uris(), None);
+
+        let uris = encode_file_uri_list(&[PathBuf::from("/tmp/doc 1.txt")]);
+        st.set_owned_payloads(vec![("text/uri-list".into(), uris.as_bytes().to_vec())]);
+        assert_eq!(st.owned_text(), None);
+        assert_eq!(
+            decode_file_uri_list(&st.owned_uris().expect("uri list")),
+            vec![PathBuf::from("/tmp/doc 1.txt")]
         );
     }
 }
