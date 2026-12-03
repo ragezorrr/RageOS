@@ -96,6 +96,7 @@ pub struct WindowOpenAnim {
 pub struct CachedWindowSnapshot {
     pub tex_buf: TextureBuffer<GlesTexture>,
     pub visual_geo: Rectangle<i32, Logical>,
+    pub src: Option<Rectangle<f64, Logical>>,
     pub commit: CommitCounter,
 }
 
@@ -969,9 +970,14 @@ impl RageState {
             let tex = states.texture::<GlesTexture>(ctx_id)?.clone();
             let buf_scale = states.buffer_scale();
             let buf_transform = states.buffer_transform();
+            let src = states
+                .view()
+                .map(|v| v.src)
+                .or_else(|| states.buffer_size().map(|sz| Rectangle::from_size(sz.to_f64())));
             Some(CachedWindowSnapshot {
                 tex_buf: TextureBuffer::from_texture(renderer, tex, buf_scale, buf_transform, None),
                 visual_geo,
+                src,
                 commit,
             })
         })
@@ -1137,7 +1143,7 @@ impl RageState {
                     rel_loc.to_f64().to_physical(out_scale),
                     &ca.snapshot.tex_buf,
                     Some(alpha),
-                    None,
+                    ca.snapshot.src,
                     Some(vg.size),
                     Kind::Unspecified,
                 ),

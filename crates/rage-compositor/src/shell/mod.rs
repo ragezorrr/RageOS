@@ -6986,7 +6986,9 @@ impl ShellState {
                 &bounce_lifts,
                 self.dock_hide_offset,
             );
-            let mag_raster_px = ((theme.shell.dock_icon_size as f32 * 1.65) * (64.0 / 56.0)).round().max(16.0) as i32;
+            let mag_raster_px = (((theme.shell.dock_icon_size as f32 * 1.65) * (64.0 / 56.0)) * scale as f32)
+                .round()
+                .clamp(16.0, 512.0) as i32;
             let mut active_icon_keys = Vec::with_capacity(self.dock_slots.len());
             for (idx, slot) in self.dock_slots.iter().enumerate() {
                 if slot.is_divider {
@@ -7032,7 +7034,7 @@ impl ShellState {
                             phys_pt(ix as f64, draw_iy as f64),
                             tex_buf,
                             None,
-                            None,
+                            Some(Rectangle::from_size(Size::from((mag_raster_px as f64, mag_raster_px as f64)))),
                             Some(Size::from((sz_i, sz_i))),
                             Kind::Unspecified,
                         ),
