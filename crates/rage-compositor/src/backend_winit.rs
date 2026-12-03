@@ -13,7 +13,7 @@ use smithay::{
         },
         winit::{self, WinitEvent},
     },
-    desktop::space::{space_render_elements, SpaceRenderElements},
+    desktop::space::space_render_elements,
     input::keyboard::{FilterResult, XkbConfig},
     output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
     reexports::wayland_server::{Display, ListeningSocket},
@@ -33,7 +33,7 @@ use crate::{
 render_elements! {
     DesktopElements<=GlesRenderer>;
     Shell=ShellRenderElement,
-    Space=SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
+    Window=WaylandSurfaceRenderElement<GlesRenderer>,
 }
 
 pub fn run() -> Result<(), Box<dyn std::error::Error>> {
@@ -304,20 +304,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             let out_phys = backend.window_size();
             let out_scale = output.current_scale().fractional_scale();
             let hide_shell = state.has_fullscreen_window();
-            let cached_wins = {
+            if !hide_shell {
                 let renderer = backend.renderer();
-                let preview_win_elems =
+                if let Ok(preview_win_elems) =
                     space_render_elements(renderer, [&state.space], &output, 1.0_f32)
-                        .ok();
-                if !hide_shell {
-                    if let Some(elems_ref) = preview_win_elems.as_deref() {
-                        state
-                            .shell
-                            .prepare_backdrop(renderer, out_phys, out_scale, elems_ref);
-                    }
+                {
+                    state
+                        .shell
+                        .prepare_backdrop(renderer, out_phys, out_scale, &preview_win_elems);
                 }
-                preview_win_elems
-            };
+            }
 
             let clear_color = state.theme.palette().desktop_fallback_bg.to_array();
             if let Some(pending) = state.take_screenshot_request() {
@@ -340,18 +336,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                 } else {
                     state.shell.render_elements(renderer, &state.theme, out_scale)
                 };
-                let win_elems = match cached_wins {
-                    Some(w) => w,
-                    None => space_render_elements(renderer, [&state.space], &output, 1.0_f32)?,
-                };
-                let win_shadows = if hide_shell {
-                    Vec::new()
-                } else {
-                    state.shell.window_shadow_elements(&state.space, &state.theme)
-                };
+                let win_scene = state.build_window_scene_elements(
+                    renderer,
+                    &output,
+                    out_scale,
+                    hide_shell,
+                    DesktopElements::Window,
+                    DesktopElements::Shell,
+                );
 
                 let mut elements: Vec<DesktopElements> =
-                    Vec::with_capacity(shell_elems.len() + win_elems.len() + win_shadows.len() + 3);
+                    Vec::with_capacity(shell_elems.len() + win_scene.len() + 3);
                 if let Some(nc) = state.shell.night_color_element() {
                     elements.push(DesktopElements::Shell(nc));
                 }
@@ -366,12 +361,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     elements.push(DesktopElements::Shell(cur));
                 }
                 elements.extend(shell_elems.into_iter().map(DesktopElements::Shell));
-                elements.extend(win_elems.into_iter().map(DesktopElements::Space));
-                elements.extend(
-                    win_shadows
-                        .into_iter()
-                        .map(|s| DesktopElements::Shell(ShellRenderElement::Glass(s))),
-                );
+                elements.extend(win_scene);
                 if let Some(wp) = state.shell.wallpaper_element(renderer) {
                     elements.push(DesktopElements::Shell(wp));
                 }

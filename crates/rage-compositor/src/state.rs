@@ -160,6 +160,11 @@ pub struct RageState {
     pub greeter_mode: bool,
     pub greeter_child: Option<std::process::Child>,
     pub fullscreen_window: Option<FullscreenWindowState>,
+    pub ssd_wayland_windows: std::collections::HashSet<u32>,
+    pub ssd_cache: crate::ssd::SsdTitlebarCache,
+    pub ssd_fonts: rage_ui::FontCache,
+    pub ssd_hovered: Option<crate::ssd::SsdHoverState>,
+    pub last_ssd_click: Option<(u64, Instant, Point<f64, Logical>)>,
     pub pre_maximize_geom: MaximizedGeomMap,
     pub pre_minimize_loc: std::collections::HashMap<u32, Point<i32, Logical>>,
     pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
@@ -362,6 +367,11 @@ impl RageState {
             greeter_mode: std::env::var_os("RAGE_GREETER").is_some(),
             greeter_child: None,
             fullscreen_window: None,
+            ssd_wayland_windows: std::collections::HashSet::new(),
+            ssd_cache: crate::ssd::SsdTitlebarCache::default(),
+            ssd_fonts: rage_ui::FontCache::new(),
+            ssd_hovered: None,
+            last_ssd_click: None,
             pre_maximize_geom: std::collections::HashMap::new(),
             pre_minimize_loc: std::collections::HashMap::new(),
             dmabuf_state,
@@ -739,6 +749,214 @@ impl RageState {
         }
         let (win, _, _) = self.fullscreen_window.as_ref()?;
         self.space.elements().any(|e| e == win).then(|| win.clone())
+    }
+
+    /// Returns true if the compositor draws a server-side titlebar above `window`.
+    pub fn window_has_ssd(&self, window: &Window) -> bool {
+        if self.greeter_mode {
+            return false;
+        }
+        if self
+            .fullscreen_window
+            .as_ref()
+            .is_some_and(|(w, _, _)| w == window)
+        {
+            return false;
+        }
+        if let Some(tl) = window.toplevel() {
+            let sid = smithay::reexports::wayland_server::Resource::id(tl.wl_surface()).protocol_id();
+            return self.ssd_wayland_windows.contains(&sid);
+        }
+        if let Some(x11) = window.x11_surface() {
+            return !x11.is_override_redirect() && !x11.is_fullscreen() && x11.is_decorated();
+        }
+        false
+    }
+
+    /// Returns the SSD titlebar height in logical px for `window` (`0` for CSD/fullscreen windows).
+    pub fn ssd_titlebar_height(&self, window: &Window) -> i32 {
+        if self.window_has_ssd(window) {
+            crate::ssd::SSD_TITLEBAR_H
+        } else {
+            0
+        }
+    }
+
+    /// Returns true if `window` is currently in maximized state.
+    pub fn window_is_maximized(&self, window: &Window) -> bool {
+        if let Some(tl) = window.toplevel() {
+            return tl.with_pending_state(|s| {
+                s.states
+                    .contains(wayland_protocols::xdg::shell::server::xdg_toplevel::State::Maximized)
+            });
+        }
+        if let Some(x11) = window.x11_surface() {
+            return x11.is_maximized();
+        }
+        false
+    }
+
+    /// Returns the actual rendered client bounding box in logical space (`bbox_from_surface_tree`
+    /// for Wayland SSD windows so residual CSD shadow geometry insets do not misalign the titlebar).
+    pub fn window_client_visual_geometry(
+        &self,
+        window: &Window,
+    ) -> Option<smithay::utils::Rectangle<i32, Logical>> {
+        let win_loc = self.space.element_location(window)?;
+        if self.window_has_ssd(window) {
+            if let Some(tl) = window.toplevel() {
+                let surf_bbox = smithay::desktop::utils::bbox_from_surface_tree(
+                    tl.wl_surface(),
+                    (0, 0),
+                );
+                if surf_bbox.size.w > 0 && surf_bbox.size.h > 0 {
+                    return Some(smithay::utils::Rectangle::new(
+                        win_loc - window.geometry().loc + surf_bbox.loc,
+                        surf_bbox.size,
+                    ));
+                }
+            }
+        }
+        self.space.element_geometry(window)
+    }
+
+    /// Returns the vertical distance from `space.element_location(win).y` up to the top edge of
+    /// its SSD titlebar (accounting for any nonzero `win.geometry().loc.y` inset).
+    pub fn ssd_top_inset(&self, window: &Window) -> i32 {
+        if !self.window_has_ssd(window) {
+            return 0;
+        }
+        let extra = self
+            .space
+            .element_location(window)
+            .zip(self.window_client_visual_geometry(window))
+            .map_or(0, |(loc, vis)| (loc.y - vis.loc.y).max(0));
+        crate::ssd::SSD_TITLEBAR_H + extra
+    }
+
+    /// Returns outer window frame bounds including the SSD titlebar when present.
+    pub fn window_frame_geometry(
+        &self,
+        window: &Window,
+    ) -> Option<smithay::utils::Rectangle<i32, Logical>> {
+        self.window_client_visual_geometry(window)
+            .map(|geo| crate::ssd::ssd_frame_rect(geo, self.window_has_ssd(window)))
+    }
+
+    /// Pushes an SSD window down below the top bar if its titlebar would otherwise overlap it.
+    pub fn ensure_ssd_below_topbar(&mut self, window: &Window) {
+        if !self.window_has_ssd(window) {
+            return;
+        }
+        let min_y = self.theme.shell.topbar_height + self.ssd_top_inset(window);
+        if let Some(loc) = self.space.element_location(window) {
+            if loc.y < min_y {
+                self.space.map_element(window.clone(), (loc.x, min_y), false);
+            }
+        }
+        for (w, target, _) in &mut self.window_open_anims {
+            if w == window && target.y < min_y {
+                target.y = min_y;
+            }
+        }
+    }
+
+    /// Builds z-ordered render elements (client surface, SSD titlebar, shadow) from top-most to bottom-most.
+    pub fn build_window_scene_elements<E>(
+        &mut self,
+        renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
+        output: &smithay::output::Output,
+        out_scale: f64,
+        hide_shell: bool,
+        wrap_win: impl Fn(
+            smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
+                smithay::backend::renderer::gles::GlesRenderer,
+            >,
+        ) -> E,
+        wrap_shell: impl Fn(crate::shell::ShellRenderElement) -> E,
+    ) -> Vec<E> {
+        use smithay::backend::renderer::element::{
+            surface::WaylandSurfaceRenderElement, AsRenderElements,
+        };
+        use smithay::utils::{Rectangle, Scale};
+
+        let out_geo = self.space.output_geometry(output).unwrap_or_default();
+        let windows: Vec<Window> = self.space.elements().rev().cloned().collect();
+        let focused_key = self
+            .focused_window()
+            .and_then(|w| crate::shell::shadow_window_key(&w));
+        let mut active_keys = Vec::with_capacity(windows.len());
+        let mut out = Vec::with_capacity(windows.len() * 4);
+
+        for (idx, win) in windows.iter().enumerate() {
+            let Some(win_loc) = self.space.element_location(win) else {
+                continue;
+            };
+            let rel_render_loc = win_loc - win.geometry().loc - out_geo.loc;
+            let win_elems = AsRenderElements::<smithay::backend::renderer::gles::GlesRenderer>::render_elements::<
+                WaylandSurfaceRenderElement<smithay::backend::renderer::gles::GlesRenderer>,
+            >(
+                win,
+                renderer,
+                rel_render_loc.to_physical_precise_round(out_scale),
+                Scale::from(out_scale),
+                1.0,
+            );
+            if win_elems.is_empty() {
+                continue;
+            }
+            for we in win_elems {
+                out.push(wrap_win(we));
+            }
+
+            let Some(wkey) = crate::shell::shadow_window_key(win) else {
+                continue;
+            };
+            active_keys.push(wkey);
+            if hide_shell {
+                continue;
+            }
+            if let Some(win_geo) = self.window_client_visual_geometry(win) {
+                let has_ssd = self.window_has_ssd(win);
+                if has_ssd {
+                    let (title, _) = crate::handlers::window_title_and_app_id(win);
+                    let active = focused_key.map_or(idx == 0, |fk| fk == wkey);
+                    let maximized = self.window_is_maximized(win);
+                    let hovered_btn = self.ssd_hovered.and_then(|h| {
+                        (h.window_key == wkey).then_some(h.part).and_then(|p| match p {
+                            crate::ssd::SsdPart::Button(b) => Some(b),
+                            _ => None,
+                        })
+                    });
+                    if let Some(tb_elem) = self.ssd_cache.render_titlebar_element(
+                        renderer,
+                        wkey,
+                        win_geo,
+                        out_geo.loc,
+                        out_scale,
+                        title.as_deref().unwrap_or("RageOS"),
+                        active,
+                        maximized,
+                        hovered_btn,
+                        &self.theme,
+                        &mut self.ssd_fonts,
+                    ) {
+                        out.push(wrap_shell(tb_elem));
+                    }
+                }
+                let frame_geo = crate::ssd::ssd_frame_rect(win_geo, has_ssd);
+                let rel_frame = Rectangle::new(frame_geo.loc - out_geo.loc, frame_geo.size);
+                if let Some(sh) =
+                    self.shell
+                        .window_shadow_element_for(wkey, rel_frame, idx == 0, &self.theme)
+                {
+                    out.push(wrap_shell(crate::shell::ShellRenderElement::Glass(sh)));
+                }
+            }
+        }
+        self.ssd_cache.retain_keys(&active_keys);
+        self.shell.retain_window_shadows(&active_keys);
+        out
     }
 
     /// Re-fits any active fullscreen window (such as the greeter) when the primary output resolution changes.
@@ -2023,12 +2241,6 @@ fn spawn_polkit_sync(wake: WakeSignal) -> mpsc::Receiver<PolkitEvent> {
 smithay::render_elements! {
     pub ScreenshotElements<=smithay::backend::renderer::gles::GlesRenderer>;
     Shell=crate::shell::ShellRenderElement,
-    Space=smithay::desktop::space::SpaceRenderElements<
-        smithay::backend::renderer::gles::GlesRenderer,
-        smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
-            smithay::backend::renderer::gles::GlesRenderer,
-        >,
-    >,
     Win=smithay::backend::renderer::element::surface::WaylandSurfaceRenderElement<
         smithay::backend::renderer::gles::GlesRenderer,
     >,
@@ -2140,7 +2352,7 @@ impl RageState {
             .elements()
             .find(|w| crate::shell::shadow_window_key(w) == Some(target_key))?
             .clone();
-        let win_geo = self.space.element_geometry(&win)?;
+        let win_geo = self.window_client_visual_geometry(&win)?;
         let win_loc = self.space.element_location(&win)?;
         let rel_render_loc = win_loc - win.geometry().loc - out_geo.loc;
         let rel_win_geo = smithay::utils::Rectangle::new(win_geo.loc - out_geo.loc, win_geo.size);
@@ -2154,10 +2366,12 @@ impl RageState {
             Scale::from(out_scale),
             1.0,
         );
-        let shadow = self.shell.single_window_shadow_element(rel_win_geo, &self.theme);
+        let has_ssd = self.window_has_ssd(&win);
+        let rel_frame_geo = crate::ssd::ssd_frame_rect(rel_win_geo, has_ssd);
+        let shadow = self.shell.single_window_shadow_element(rel_frame_geo, &self.theme);
         let crop = shadow.as_ref().map(|(_, c)| *c).or(pending.req.crop);
 
-        let mut elems: Vec<ScreenshotElements> = Vec::with_capacity(win_elems.len() + 2);
+        let mut elems: Vec<ScreenshotElements> = Vec::with_capacity(win_elems.len() + 3);
         if pending.req.include_pointer {
             let rel_cursor = Point::from((
                 self.pointer_location.x - out_geo.loc.x as f64,
@@ -2175,6 +2389,25 @@ impl RageState {
             }
         }
         elems.extend(win_elems.into_iter().map(ScreenshotElements::Win));
+        if has_ssd {
+            let (title, _) = crate::handlers::window_title_and_app_id(&win);
+            let maximized = self.window_is_maximized(&win);
+            if let Some(tb) = self.ssd_cache.render_titlebar_element(
+                renderer,
+                target_key,
+                win_geo,
+                out_geo.loc,
+                out_scale,
+                title.as_deref().unwrap_or("RageOS"),
+                true,
+                maximized,
+                None,
+                &self.theme,
+                &mut self.ssd_fonts,
+            ) {
+                elems.push(ScreenshotElements::Shell(tb));
+            }
+        }
         if let Some((sh, _)) = shadow {
             elems.push(ScreenshotElements::Shell(crate::shell::ShellRenderElement::Glass(sh)));
         }
@@ -2215,15 +2448,16 @@ impl RageState {
         } else {
             self.shell.render_elements(renderer, &self.theme, out_scale)
         };
-        let win_elems = smithay::desktop::space::space_render_elements(renderer, [&self.space], output, 1.0_f32)
-            .unwrap_or_default();
-        let win_shadows = if hide_shell {
-            Vec::new()
-        } else {
-            self.shell.window_shadow_elements(&self.space, &self.theme)
-        };
+        let win_scene = self.build_window_scene_elements(
+            renderer,
+            output,
+            out_scale,
+            hide_shell,
+            ScreenshotElements::Win,
+            ScreenshotElements::Shell,
+        );
         let mut elems: Vec<ScreenshotElements> =
-            Vec::with_capacity(shell_elems.len() + win_elems.len() + win_shadows.len() + 3);
+            Vec::with_capacity(shell_elems.len() + win_scene.len() + 3);
         if let Some(nc) = self.shell.night_color_element() {
             elems.push(ScreenshotElements::Shell(nc));
         }
@@ -2245,12 +2479,7 @@ impl RageState {
             }
         }
         elems.extend(shell_elems.into_iter().map(ScreenshotElements::Shell));
-        elems.extend(win_elems.into_iter().map(ScreenshotElements::Space));
-        elems.extend(
-            win_shadows
-                .into_iter()
-                .map(|s| ScreenshotElements::Shell(crate::shell::ShellRenderElement::Glass(s))),
-        );
+        elems.extend(win_scene);
         if let Some(wp) = self.shell.wallpaper_element(renderer) {
             elems.push(ScreenshotElements::Shell(wp));
         }

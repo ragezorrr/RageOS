@@ -53,7 +53,7 @@ impl PointerGrab<RageState> for MoveSurfaceGrab {
         let new_loc = (
             self.initial_window_loc.x + delta.x.round() as i32,
             (self.initial_window_loc.y + delta.y.round() as i32)
-                .max(data.theme.shell.topbar_height),
+                .max(data.theme.shell.topbar_height + data.ssd_top_inset(&self.window)),
         );
         data.space.map_element(self.window.clone(), new_loc, false);
         data.shell.mark_backdrop_dirty();
@@ -282,7 +282,7 @@ impl PointerGrab<RageState> for ResizeSurfaceGrab {
         };
         let min_w = client_min_w.max(360);
         let min_h = client_min_h.max(260);
-        let top_min = data.theme.shell.topbar_height;
+        let top_min = data.theme.shell.topbar_height + data.ssd_top_inset(&self.window);
         let initial_bottom = self.initial_window_loc.y + self.initial_window_size.h;
 
         let new_w = new_w.max(min_w);

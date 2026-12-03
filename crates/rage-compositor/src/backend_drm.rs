@@ -110,7 +110,6 @@ render_elements! {
     DrmElements<=GlesRenderer>;
     Shell=ShellRenderElement,
     Window=WaylandSurfaceRenderElement<GlesRenderer>,
-    Space=smithay::desktop::space::SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>,
 }
 
 /// Selects the highest refresh rate at the connector's preferred resolution `(w, h, refresh_mhz, preferred)`.
@@ -722,7 +721,7 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
             .as_ref()
             .map(|o| o.current_scale().fractional_scale())
             .unwrap_or(1.0);
-        let mut cached_primary_wins = if direct_scanout_win.is_none() {
+        let mut cached_primary_wins = if !hide_shell && direct_scanout_win.is_none() {
             primary_output.as_ref().and_then(|o| {
                 space_render_elements(&mut gpu.renderer, [&rt.state.space], o, 1.0_f32).ok()
             })
@@ -730,17 +729,12 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
             None
         };
         if !hide_shell {
-            if let Some(preview_wins) = cached_primary_wins.as_deref() {
+            if let Some(preview_wins) = cached_primary_wins.take() {
                 rt.state
                     .shell
-                    .prepare_backdrop(&mut gpu.renderer, out_sz, primary_scale, preview_wins);
+                    .prepare_backdrop(&mut gpu.renderer, out_sz, primary_scale, &preview_wins);
             }
         }
-        let win_shadows = if hide_shell {
-            Vec::new()
-        } else {
-            rt.state.shell.window_shadow_elements(&rt.state.space, &rt.state.theme)
-        };
         for surf in gpu.surfaces.values_mut() {
             let is_primary_target = primary_output.as_ref() == Some(&surf.output);
             let want_shot = is_primary_target && pending_shot.is_some();
@@ -786,44 +780,23 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                     FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
                 )
             } else {
-                let win_elems = if is_primary_target {
-                    if let Some(w) = cached_primary_wins.take() {
-                        w
-                    } else if let Ok(w) = space_render_elements(
-                        &mut gpu.renderer,
-                        [&rt.state.space],
-                        &surf.output,
-                        1.0_f32,
-                    ) {
-                        w
-                    } else {
-                        continue;
-                    }
-                } else if let Ok(w) = space_render_elements(
-                    &mut gpu.renderer,
-                    [&rt.state.space],
-                    &surf.output,
-                    1.0_f32,
-                ) {
-                    w
-                } else {
-                    continue;
-                };
                 let shell_elems = if surf.is_primary && !hide_shell {
                     rt.state.shell.render_elements(&mut gpu.renderer, &rt.state.theme, out_scale)
                 } else {
                     Vec::new()
                 };
-                let mut v: Vec<DrmElements> =
-                    Vec::with_capacity(shell_elems.len() + win_elems.len() + win_shadows.len() + 3);
-                v.extend(shell_elems.into_iter().map(DrmElements::Shell));
-                v.extend(win_elems.into_iter().map(DrmElements::Space));
-                v.extend(
-                    win_shadows
-                        .iter()
-                        .cloned()
-                        .map(|s| DrmElements::Shell(ShellRenderElement::Glass(s))),
+                let win_scene = rt.state.build_window_scene_elements(
+                    &mut gpu.renderer,
+                    &surf.output,
+                    out_scale,
+                    hide_shell,
+                    DrmElements::Window,
+                    DrmElements::Shell,
                 );
+                let mut v: Vec<DrmElements> =
+                    Vec::with_capacity(shell_elems.len() + win_scene.len() + 3);
+                v.extend(shell_elems.into_iter().map(DrmElements::Shell));
+                v.extend(win_scene);
                 if let Some(wp) = rt.state.shell.wallpaper_element(&mut gpu.renderer) {
                     v.push(DrmElements::Shell(wp));
                 }

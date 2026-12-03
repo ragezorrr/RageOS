@@ -128,18 +128,23 @@ impl XwmHandler for RageState {
         }
         let mut rect = window.geometry();
         let work = self.work_area();
+        let tb_h = if !window.is_override_redirect() && window.is_decorated() {
+            crate::ssd::SSD_TITLEBAR_H
+        } else {
+            0
+        };
         if rect.size.w <= 0 || rect.size.h <= 0 {
             rect.size = (
                 (work.size.w * 2 / 3).clamp(480, 960),
-                (work.size.h * 4 / 5).clamp(360, 720),
+                ((work.size.h - tb_h) * 4 / 5).clamp(360, 720),
             )
                 .into();
         }
         if rect.loc.x == 0 && rect.loc.y == 0 {
             let idx = self.space.elements().count() as i32;
-            rect.loc = (48 + (idx % 6) * 28, work.loc.y + 24 + (idx % 6) * 26).into();
+            rect.loc = (48 + (idx % 6) * 28, work.loc.y + tb_h + 24 + (idx % 6) * 26).into();
         } else {
-            rect.loc.y = rect.loc.y.max(work.loc.y);
+            rect.loc.y = rect.loc.y.max(work.loc.y + tb_h);
         }
         let _ = window.configure(Some(rect));
         let _ = window.set_mapped(true);
@@ -176,11 +181,16 @@ impl XwmHandler for RageState {
         if let Some(nx) = x {
             geo.loc.x = nx;
         }
+        let tb_h = if !window.is_override_redirect() && window.is_decorated() {
+            crate::ssd::SSD_TITLEBAR_H
+        } else {
+            0
+        };
         if let Some(ny) = y {
             geo.loc.y = if window.is_override_redirect() {
                 ny
             } else {
-                ny.max(self.theme.shell.topbar_height)
+                ny.max(self.theme.shell.topbar_height + tb_h)
             };
         }
         if let Some(nw) = w {
@@ -222,17 +232,26 @@ impl XwmHandler for RageState {
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
         let work = self.work_area();
+        let tb_h = if !window.is_override_redirect() && window.is_decorated() {
+            crate::ssd::SSD_TITLEBAR_H
+        } else {
+            0
+        };
+        let max_rect = Rectangle::new(
+            (work.loc.x, work.loc.y + tb_h).into(),
+            (work.size.w, (work.size.h - tb_h).max(160)).into(),
+        );
         if let Some(win) = self.find_x11_window(&window) {
             let sid = window.window_id();
-            let cur_loc = self.space.element_location(&win).unwrap_or(work.loc);
+            let cur_loc = self.space.element_location(&win).unwrap_or(max_rect.loc);
             let cur_sz = window.geometry().size;
             if cur_sz.w > 0 && cur_sz.h > 0 {
                 self.pre_maximize_geom.entry(sid).or_insert((cur_loc, cur_sz));
             }
-            self.space.map_element(win, work.loc, true);
+            self.space.map_element(win, max_rect.loc, true);
         }
         let _ = window.set_maximized(true);
-        let _ = window.configure(Some(work));
+        let _ = window.configure(Some(max_rect));
         self.shell.mark_backdrop_dirty();
     }
 

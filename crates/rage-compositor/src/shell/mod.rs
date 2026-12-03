@@ -173,6 +173,7 @@ pub struct ShellState {
     popup_ui_buf: Option<MemoryRenderBuffer>,
     overlay_ui_buf: Option<(Rect, MemoryRenderBuffer)>,
     cursor_theme: CursorTheme,
+    pub ssd_cursor_override: Option<CursorShape>,
     apps_fingerprint: u64,
     last_apps_check: Instant,
     pub screenshot_select: Option<ScreenshotSelectState>,
@@ -470,6 +471,7 @@ impl ShellState {
             popup_ui_buf: None,
             overlay_ui_buf: None,
             cursor_theme: CursorTheme::new(),
+            ssd_cursor_override: None,
             apps_fingerprint,
             last_apps_check: now,
             screenshot_select: None,
@@ -2856,6 +2858,9 @@ impl ShellState {
             if self.dock_slot_at(theme, px, py).is_some() {
                 return Some(CursorShape::Pointer);
             }
+            if let Some(shape) = self.ssd_cursor_override {
+                return Some(shape);
+            }
         }
 
         match client_status {
@@ -3077,76 +3082,66 @@ impl ShellState {
     }
 
     /// Generates 3-lobe Gaussian-style GPU drop-shadow elements behind each mapped Wayland window,
-    /// preserving stable element IDs and commit counters for unchanged windows so partial damage works.
-    pub fn window_shadow_elements(
+    /// Builds or reuses a cached per-window drop shadow for `frame_rect` keyed by `wkey`.
+    pub fn window_shadow_element_for(
         &mut self,
-        space: &smithay::desktop::Space<smithay::desktop::Window>,
+        wkey: u64,
+        frame_rect: Rectangle<i32, Logical>,
+        is_active: bool,
         theme: &RageTheme,
-    ) -> Vec<PixelShaderElement> {
-        let Some(shaders) = &self.shaders else {
-            return Vec::new();
-        };
+    ) -> Option<PixelShaderElement> {
+        let shaders = self.shaders.as_ref()?;
         let is_dark = matches!(theme.mode, ThemeMode::Dark);
         let radius = theme.geometry.window_radius;
-        let count = space.elements().count();
-        let mut out = Vec::with_capacity(count);
-        let mut active_keys = Vec::with_capacity(count);
-        for (idx, win) in space.elements().rev().enumerate() {
-            let Some(win_rect) = space.element_geometry(win) else {
-                continue;
-            };
-            let Some(wkey) = shadow_window_key(win) else {
-                continue;
-            };
-            active_keys.push(wkey);
-            let is_active = idx == 0;
-            let (spread, pad, opacity, contact, offset_y) = if is_active {
-                (26.0_f32, 26_i32, if is_dark { 0.42 } else { 0.24 }, 0.85_f32, 6)
-            } else {
-                (18.0_f32, 18_i32, if is_dark { 0.24 } else { 0.14 }, 0.40_f32, 3)
-            };
-            let area = expand_rect(win_rect, pad, offset_y);
-            let style = ShadowStyleKey::new(radius, spread, opacity, contact);
-            let uniforms = || {
-                vec![
-                    Uniform::new("u_radius", radius),
-                    Uniform::new("u_spread", spread),
-                    Uniform::new("u_opacity", opacity),
-                    Uniform::new("u_contact", contact),
-                ]
-            };
-            let elem = match self.window_shadows.get_mut(&wkey) {
-                Some(cached) => {
-                    cached.elem.resize(area, None);
-                    if cached.style != style {
-                        cached.elem.update_uniforms(uniforms());
-                        cached.style = style;
-                    }
-                    cached.elem.clone()
+        let (spread, pad, opacity, contact, offset_y) = if is_active {
+            (26.0_f32, 26_i32, if is_dark { 0.42 } else { 0.24 }, 0.85_f32, 6)
+        } else {
+            (18.0_f32, 18_i32, if is_dark { 0.24 } else { 0.14 }, 0.40_f32, 3)
+        };
+        let area = expand_rect(frame_rect, pad, offset_y);
+        let style = ShadowStyleKey::new(radius, spread, opacity, contact);
+        let uniforms = || {
+            vec![
+                Uniform::new("u_radius", radius),
+                Uniform::new("u_spread", spread),
+                Uniform::new("u_opacity", opacity),
+                Uniform::new("u_contact", contact),
+            ]
+        };
+        let elem = match self.window_shadows.get_mut(&wkey) {
+            Some(cached) => {
+                cached.elem.resize(area, None);
+                if cached.style != style {
+                    cached.elem.update_uniforms(uniforms());
+                    cached.style = style;
                 }
-                None => {
-                    let elem = PixelShaderElement::new(
-                        shaders.drop_shadow.clone(),
-                        area,
-                        None,
-                        1.0,
-                        uniforms(),
-                        Kind::Unspecified,
-                    );
-                    self.window_shadows.insert(
-                        wkey,
-                        CachedShadowElem {
-                            elem: elem.clone(),
-                            style,
-                        },
-                    );
-                    elem
-                }
-            };
-            out.push(elem);
-        }
+                cached.elem.clone()
+            }
+            None => {
+                let elem = PixelShaderElement::new(
+                    shaders.drop_shadow.clone(),
+                    area,
+                    None,
+                    1.0,
+                    uniforms(),
+                    Kind::Unspecified,
+                );
+                self.window_shadows.insert(
+                    wkey,
+                    CachedShadowElem {
+                        elem: elem.clone(),
+                        style,
+                    },
+                );
+                elem
+            }
+        };
+        Some(elem)
+    }
+
+    /// Drops cached window drop shadows for windows that are no longer mapped.
+    pub fn retain_window_shadows(&mut self, active_keys: &[u64]) {
         self.window_shadows.retain(|k, _| active_keys.contains(k));
-        out
     }
 
     /// Builds an isolated drop shadow element and padded logical crop box for a single captured window.

@@ -300,6 +300,7 @@ impl XdgShellHandler for RageState {
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let sid = surface.wl_surface().id().protocol_id();
+        self.ssd_wayland_windows.remove(&sid);
         self.pre_maximize_geom.remove(&sid);
         self.pre_minimize_loc.remove(&sid);
         self.window_workspaces.remove(&sid);
@@ -515,19 +516,23 @@ impl XdgShellHandler for RageState {
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t == &surface))
             .cloned();
+        let tb_h = found.as_ref().map_or(0, |w| self.ssd_titlebar_height(w));
         if let Some(window) = found {
             self.window_open_anims.retain(|(w, _, _)| w != &window);
             let sid = surface.wl_surface().id().protocol_id();
-            let cur_loc = self.space.element_location(&window).unwrap_or((72, top + 24).into());
+            let cur_loc = self
+                .space
+                .element_location(&window)
+                .unwrap_or((72, top + tb_h + 24).into());
             let cur_sz = window.geometry().size;
             if cur_sz.w > 0 && cur_sz.h > 0 {
                 self.pre_maximize_geom.entry(sid).or_insert((cur_loc, cur_sz));
             }
-            self.space.map_element(window, (0, top), false);
+            self.space.map_element(window, (0, top + tb_h), false);
         }
         surface.with_pending_state(|state| {
             state.states.set(xdg_toplevel::State::Maximized);
-            state.size = Some((out_size.w, max_h).into());
+            state.size = Some((out_size.w, (max_h - tb_h).max(160)).into());
         });
         surface.send_configure();
     }
@@ -637,28 +642,71 @@ impl XdgShellHandler for RageState {
     }
 }
 
+/// Resolves the negotiated `xdg-decoration` mode: prefers SSD for windows that request
+/// system decorations or leave it unspecified, while honoring explicit `ClientSide` apps.
+pub fn resolve_xdg_decoration_mode(
+    requested: Option<zxdg_toplevel_decoration_v1::Mode>,
+    greeter_mode: bool,
+) -> zxdg_toplevel_decoration_v1::Mode {
+    if greeter_mode {
+        return zxdg_toplevel_decoration_v1::Mode::ClientSide;
+    }
+    match requested {
+        Some(zxdg_toplevel_decoration_v1::Mode::ClientSide) => {
+            zxdg_toplevel_decoration_v1::Mode::ClientSide
+        }
+        _ => zxdg_toplevel_decoration_v1::Mode::ServerSide,
+    }
+}
+
+impl RageState {
+    fn apply_xdg_decoration_mode(
+        &mut self,
+        toplevel: &ToplevelSurface,
+        requested: Option<zxdg_toplevel_decoration_v1::Mode>,
+    ) {
+        let mode = resolve_xdg_decoration_mode(requested, self.greeter_mode);
+        let sid = toplevel.wl_surface().id().protocol_id();
+        if mode == zxdg_toplevel_decoration_v1::Mode::ServerSide {
+            self.ssd_wayland_windows.insert(sid);
+        } else {
+            self.ssd_wayland_windows.remove(&sid);
+        }
+        let found_win = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t == toplevel))
+            .cloned();
+        let existing_sz = (mode == zxdg_toplevel_decoration_v1::Mode::ServerSide)
+            .then(|| found_win.as_ref().map(|w| w.geometry().size))
+            .flatten()
+            .filter(|s| s.w > 0 && s.h > 0);
+        toplevel.with_pending_state(|state| {
+            state.decoration_mode = Some(mode);
+            if let Some(sz) = existing_sz {
+                state.size = Some(sz);
+            }
+        });
+        toplevel.send_configure();
+        if mode == zxdg_toplevel_decoration_v1::Mode::ServerSide {
+            if let Some(win) = found_win {
+                self.ensure_ssd_below_topbar(&win);
+            }
+        }
+    }
+}
+
 impl XdgDecorationHandler for RageState {
     fn new_decoration(&mut self, toplevel: ToplevelSurface) {
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ClientSide);
-        });
-        toplevel.send_configure();
+        self.apply_xdg_decoration_mode(&toplevel, None);
     }
 
-    fn request_mode(&mut self, toplevel: ToplevelSurface, _mode: zxdg_toplevel_decoration_v1::Mode) {
-        // Enforce ClientSide decorations until compositor-drawn SSD titlebars exist,
-        // preventing Qt6/SDL/mpv windows from appearing completely undecorated.
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ClientSide);
-        });
-        toplevel.send_configure();
+    fn request_mode(&mut self, toplevel: ToplevelSurface, mode: zxdg_toplevel_decoration_v1::Mode) {
+        self.apply_xdg_decoration_mode(&toplevel, Some(mode));
     }
 
     fn unset_mode(&mut self, toplevel: ToplevelSurface) {
-        toplevel.with_pending_state(|state| {
-            state.decoration_mode = Some(zxdg_toplevel_decoration_v1::Mode::ClientSide);
-        });
-        toplevel.send_configure();
+        self.apply_xdg_decoration_mode(&toplevel, None);
     }
 }
 
@@ -1089,42 +1137,52 @@ impl RageState {
         }
     }
 
+    /// Minimizes a mapped Wayland or XWayland window into `minimized_windows`.
+    pub fn minimize_window(&mut self, window: &Window) {
+        if let Some(tl) = window.toplevel().cloned() {
+            self.minimize_request(tl);
+        } else if let Some(x11) = window.x11_surface().cloned() {
+            use smithay::xwayland::XwmHandler;
+            if let Some(id) = x11.xwm_id() {
+                XwmHandler::minimize_request(self, id, x11);
+            }
+        }
+    }
+
+    /// Toggles maximized state on a mapped Wayland or XWayland window.
+    pub fn toggle_maximize_window(&mut self, window: &Window) {
+        if let Some(tl) = window.toplevel().cloned() {
+            let is_max = tl.with_pending_state(|s| {
+                s.states.contains(xdg_toplevel::State::Maximized)
+            });
+            if is_max {
+                self.unmaximize_request(tl);
+            } else {
+                self.maximize_request(tl);
+            }
+        } else if let Some(x11) = window.x11_surface().cloned() {
+            use smithay::xwayland::XwmHandler;
+            if let Some(id) = x11.xwm_id() {
+                if x11.is_maximized() {
+                    XwmHandler::unmaximize_request(self, id, x11);
+                } else {
+                    XwmHandler::maximize_request(self, id, x11);
+                }
+            }
+        }
+    }
+
     /// Minimizes the focused window into `minimized_windows`.
     pub fn minimize_focused_window(&mut self) {
         if let Some(w) = self.focused_window() {
-            if let Some(tl) = w.toplevel().cloned() {
-                self.minimize_request(tl);
-            } else if let Some(x11) = w.x11_surface().cloned() {
-                use smithay::xwayland::XwmHandler;
-                if let Some(id) = x11.xwm_id() {
-                    XwmHandler::minimize_request(self, id, x11);
-                }
-            }
+            self.minimize_window(&w);
         }
     }
 
     /// Toggles maximized state on the focused window.
     pub fn toggle_maximize_focused_window(&mut self) {
         if let Some(w) = self.focused_window() {
-            if let Some(tl) = w.toplevel().cloned() {
-                let is_max = tl.with_pending_state(|s| {
-                    s.states.contains(xdg_toplevel::State::Maximized)
-                });
-                if is_max {
-                    self.unmaximize_request(tl);
-                } else {
-                    self.maximize_request(tl);
-                }
-            } else if let Some(x11) = w.x11_surface().cloned() {
-                use smithay::xwayland::XwmHandler;
-                if let Some(id) = x11.xwm_id() {
-                    if x11.is_maximized() {
-                        XwmHandler::unmaximize_request(self, id, x11);
-                    } else {
-                        XwmHandler::maximize_request(self, id, x11);
-                    }
-                }
-            }
+            self.toggle_maximize_window(&w);
         }
     }
 
@@ -1404,6 +1462,71 @@ impl RageState {
         None
     }
 
+    /// Hit-tests top-to-bottom SSD window chrome (`titlebar`, control buttons, resize borders).
+    fn hit_test_ssd(&self, pos: Point<f64, Logical>) -> Option<(Window, u64, crate::ssd::SsdPart)> {
+        for win in self.space.elements().rev() {
+            let Some(geo) = self.window_client_visual_geometry(win) else {
+                continue;
+            };
+            let px = pos.x;
+            let py = pos.y;
+            let in_client = px >= geo.loc.x as f64
+                && px < (geo.loc.x + geo.size.w) as f64
+                && py >= geo.loc.y as f64
+                && py < (geo.loc.y + geo.size.h) as f64;
+            if in_client {
+                return None;
+            }
+            if !self.window_has_ssd(win) {
+                continue;
+            }
+            let Some(wkey) = crate::shell::shadow_window_key(win) else {
+                continue;
+            };
+            if let Some(part) =
+                crate::ssd::hit_test_ssd_window(pos, geo, self.window_is_maximized(win), &self.theme)
+            {
+                return Some((win.clone(), wkey, part));
+            }
+        }
+        None
+    }
+
+    fn clear_ssd_hover(&mut self) {
+        if self.ssd_hovered.take().is_some() {
+            self.surface_committed = true;
+        }
+        if self.shell.ssd_cursor_override.take().is_some() {
+            self.cursor_dirty = true;
+        }
+    }
+
+    fn update_ssd_hover(&mut self, pos: Point<f64, Logical>, panels_hidden: bool) -> bool {
+        if panels_hidden || self.shell.overlay != ActiveOverlay::None || self.session_locked {
+            self.clear_ssd_hover();
+            return false;
+        }
+        if let Some((_, wkey, part)) = self.hit_test_ssd(pos) {
+            let next_hover = Some(crate::ssd::SsdHoverState {
+                window_key: wkey,
+                part,
+            });
+            let next_cursor = Some(crate::ssd::cursor_shape_for_ssd_part(part));
+            if self.ssd_hovered != next_hover {
+                self.ssd_hovered = next_hover;
+                self.surface_committed = true;
+            }
+            if self.shell.ssd_cursor_override != next_cursor {
+                self.shell.ssd_cursor_override = next_cursor;
+                self.cursor_dirty = true;
+            }
+            true
+        } else {
+            self.clear_ssd_hover();
+            false
+        }
+    }
+
     /// Routes pointer motion uniformly across backends while isolating overlays, panels, and LockScreen.
     pub fn dispatch_pointer_motion(
         &mut self,
@@ -1415,7 +1538,7 @@ impl RageState {
         self.pointer_location = pos;
         if self.shell.overlay == crate::shell::ActiveOverlay::ScreenshotSelect {
             let hovered = self.space.element_under(pos).and_then(|(w, _)| {
-                let geo = self.space.element_geometry(w)?;
+                let geo = self.window_frame_geometry(w)?;
                 let wkey = crate::shell::shadow_window_key(w);
                 let (title, app_id) = window_title_and_app_id(w);
                 Some((
@@ -1443,6 +1566,20 @@ impl RageState {
                 .handle_pointer_motion(pos.x as f32, pos.y as f32, &self.theme, panels_hidden)
                 || self.session_locked);
         if captured {
+            self.clear_ssd_hover();
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: pos,
+                    serial,
+                    time,
+                },
+            );
+            pointer.frame(self);
+            return;
+        }
+        if !pointer.is_grabbed() && self.update_ssd_hover(pos, panels_hidden) {
             pointer.motion(
                 self,
                 None,
@@ -1570,6 +1707,20 @@ impl RageState {
             self.dispatch_pointer_motion(pointer, effective_pos, time, serial);
             return;
         }
+        if !pointer.is_grabbed() && self.update_ssd_hover(effective_pos, panels_hidden) {
+            self.pointer_location = effective_pos;
+            pointer.motion(
+                self,
+                None,
+                &MotionEvent {
+                    location: effective_pos,
+                    serial,
+                    time,
+                },
+            );
+            pointer.frame(self);
+            return;
+        }
 
         self.pointer_location = effective_pos;
         let under = self
@@ -1628,6 +1779,84 @@ impl RageState {
             if self.apply_shell_click(click, serial, socket_name) || self.session_locked {
                 self.shell_pointer_capture = true;
                 return;
+            }
+            if !panels_hidden && self.shell.overlay == crate::shell::ActiveOverlay::None {
+                if let Some((win, wkey, part)) = self.hit_test_ssd(self.pointer_location) {
+                    self.activate_window(&win, serial);
+                    self.sync_shell_windows();
+                    if button == 0x110 {
+                        match part {
+                            crate::ssd::SsdPart::Button(crate::ssd::SsdButton::Close) => {
+                                self.last_ssd_click = None;
+                                self.ping_window(&win);
+                                close_window(&win);
+                            }
+                            crate::ssd::SsdPart::Button(crate::ssd::SsdButton::Minimize) => {
+                                self.last_ssd_click = None;
+                                self.minimize_window(&win);
+                            }
+                            crate::ssd::SsdPart::Button(crate::ssd::SsdButton::Maximize) => {
+                                self.last_ssd_click = None;
+                                self.toggle_maximize_window(&win);
+                            }
+                            crate::ssd::SsdPart::TitleBar => {
+                                let now = Instant::now();
+                                let is_double = self.last_ssd_click.is_some_and(|(pk, pt, pp)| {
+                                    pk == wkey
+                                        && now.duration_since(pt) <= Duration::from_millis(380)
+                                        && (self.pointer_location.x - pp.x)
+                                            .hypot(self.pointer_location.y - pp.y)
+                                            <= 6.0
+                                });
+                                if is_double {
+                                    self.last_ssd_click = None;
+                                    self.toggle_maximize_window(&win);
+                                } else {
+                                    self.last_ssd_click = Some((wkey, now, self.pointer_location));
+                                    let initial_loc =
+                                        self.space.element_location(&win).unwrap_or_default();
+                                    let start_data = GrabStartData {
+                                        focus: None,
+                                        button,
+                                        location: self.pointer_location,
+                                    };
+                                    let grab = MoveSurfaceGrab::new(start_data, win, initial_loc);
+                                    pointer.set_grab(
+                                        self,
+                                        grab,
+                                        serial,
+                                        smithay::input::pointer::Focus::Clear,
+                                    );
+                                }
+                            }
+                            crate::ssd::SsdPart::ResizeEdge(edge) => {
+                                self.last_ssd_click = None;
+                                if let Some(geo) = self.space.element_geometry(&win) {
+                                    let start_data = GrabStartData {
+                                        focus: None,
+                                        button,
+                                        location: self.pointer_location,
+                                    };
+                                    let grab = ResizeSurfaceGrab::new(
+                                        start_data,
+                                        win,
+                                        edge,
+                                        geo.loc,
+                                        geo.size,
+                                    );
+                                    pointer.set_grab(
+                                        self,
+                                        grab,
+                                        serial,
+                                        smithay::input::pointer::Focus::Clear,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    self.shell_pointer_capture = true;
+                    return;
+                }
             }
             if is_right
                 && self.shell.overlay == crate::shell::ActiveOverlay::None
@@ -1791,16 +2020,23 @@ impl RageState {
         let out_w = work.size.w;
         let work_h = work.size.h;
         let half_w = (out_w / 2).max(320);
+        let tb_h = self.ssd_titlebar_height(window);
+        let snap_h = (work_h - tb_h).max(160);
 
         let (loc, size, max_flag, osd_label) = match snap {
-            WindowSnap::Left => ((0, top), (half_w, work_h), false, "Snap Left"),
-            WindowSnap::Right => ((half_w, top), (out_w - half_w, work_h), false, "Snap Right"),
-            WindowSnap::Maximize => ((0, top), (out_w, work_h), true, "Maximize"),
+            WindowSnap::Left => ((0, top + tb_h), (half_w, snap_h), false, "Snap Left"),
+            WindowSnap::Right => (
+                (half_w, top + tb_h),
+                (out_w - half_w, snap_h),
+                false,
+                "Snap Right",
+            ),
+            WindowSnap::Maximize => ((0, top + tb_h), (out_w, snap_h), true, "Maximize"),
             WindowSnap::Restore => {
                 let rw = (out_w * 2 / 3).clamp(520, out_w - 64);
-                let rh = (work_h * 4 / 5).clamp(360, work_h - 32);
+                let rh = (snap_h * 4 / 5).clamp(360, snap_h - 32);
                 (
-                    ((out_w - rw) / 2, top + (work_h - rh) / 2),
+                    ((out_w - rw) / 2, top + tb_h + (snap_h - rh) / 2),
                     (rw, rh),
                     false,
                     "Restore",
@@ -3383,6 +3619,25 @@ mod tests {
         assert_eq!(
             clamp_point_to_rect(Point::from((1200.0, 900.0)), rect),
             Point::from((899.0, 649.0))
+        );
+    }
+
+    #[test]
+    fn xdg_decoration_prefers_ssd_except_explicit_csd_or_greeter() {
+        use zxdg_toplevel_decoration_v1::Mode;
+        assert_eq!(resolve_xdg_decoration_mode(None, false), Mode::ServerSide);
+        assert_eq!(
+            resolve_xdg_decoration_mode(Some(Mode::ServerSide), false),
+            Mode::ServerSide
+        );
+        assert_eq!(
+            resolve_xdg_decoration_mode(Some(Mode::ClientSide), false),
+            Mode::ClientSide
+        );
+        assert_eq!(resolve_xdg_decoration_mode(None, true), Mode::ClientSide);
+        assert_eq!(
+            resolve_xdg_decoration_mode(Some(Mode::ServerSide), true),
+            Mode::ClientSide
         );
     }
 }

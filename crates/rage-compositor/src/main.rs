@@ -6,6 +6,7 @@ mod handlers;
 mod shaders;
 mod shell;
 mod shell_ui;
+mod ssd;
 mod state;
 mod wm_ui;
 mod xwayland;
