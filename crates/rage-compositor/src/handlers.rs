@@ -1825,6 +1825,7 @@ impl RageState {
                 if let Some((win, wkey, part)) = self.hit_test_ssd(self.pointer_location) {
                     self.activate_window(&win, serial);
                     self.sync_shell_windows();
+                    let mut started_grab = false;
                     if button == 0x110 {
                         match part {
                             crate::ssd::SsdPart::Button(crate::ssd::SsdButton::Close) => {
@@ -1861,13 +1862,19 @@ impl RageState {
                                         button,
                                         location: self.pointer_location,
                                     };
-                                    let grab = MoveSurfaceGrab::new(start_data, win, initial_loc);
+                                    let grab = MoveSurfaceGrab::new_with_threshold(
+                                        start_data,
+                                        win,
+                                        initial_loc,
+                                        4.0,
+                                    );
                                     pointer.set_grab(
                                         self,
                                         grab,
                                         serial,
                                         smithay::input::pointer::Focus::Clear,
                                     );
+                                    started_grab = true;
                                 }
                             }
                             crate::ssd::SsdPart::ResizeEdge(edge) => {
@@ -1891,11 +1898,26 @@ impl RageState {
                                         serial,
                                         smithay::input::pointer::Focus::Clear,
                                     );
+                                    started_grab = true;
                                 }
                             }
                         }
                     }
-                    self.shell_pointer_capture = true;
+                    if started_grab {
+                        self.shell_pointer_capture = false;
+                        pointer.button(
+                            self,
+                            &ButtonEvent {
+                                button,
+                                state,
+                                serial,
+                                time,
+                            },
+                        );
+                        pointer.frame(self);
+                    } else {
+                        self.shell_pointer_capture = true;
+                    }
                     return;
                 }
             }
@@ -1935,7 +1957,7 @@ impl RageState {
                 self.apply_shell_click(click, serial, socket_name);
             }
             self.flush_screenshot_selection(serial);
-            if self.session_locked || self.shell_pointer_capture {
+            if self.session_locked || (self.shell_pointer_capture && !pointer.is_grabbed()) {
                 self.shell_pointer_capture = false;
                 return;
             }

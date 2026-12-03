@@ -23,6 +23,8 @@ pub struct MoveSurfaceGrab {
     pub window: Window,
     pub initial_window_loc: Point<i32, Logical>,
     snap_zone: Option<crate::handlers::WindowSnap>,
+    drag_threshold: f64,
+    dragging: bool,
 }
 
 impl MoveSurfaceGrab {
@@ -31,11 +33,22 @@ impl MoveSurfaceGrab {
         window: Window,
         initial_window_loc: Point<i32, Logical>,
     ) -> Self {
+        Self::new_with_threshold(start_data, window, initial_window_loc, 0.0)
+    }
+
+    pub fn new_with_threshold(
+        start_data: GrabStartData<RageState>,
+        window: Window,
+        initial_window_loc: Point<i32, Logical>,
+        drag_threshold: f64,
+    ) -> Self {
         Self {
             start_data,
             window,
             initial_window_loc,
             snap_zone: None,
+            drag_threshold,
+            dragging: drag_threshold <= 0.0,
         }
     }
 }
@@ -50,6 +63,12 @@ impl PointerGrab<RageState> for MoveSurfaceGrab {
     ) {
         handle.motion(data, None, event);
         let delta = event.location - self.start_data.location;
+        if !self.dragging {
+            if delta.x.hypot(delta.y) < self.drag_threshold {
+                return;
+            }
+            self.dragging = true;
+        }
         let new_loc = (
             self.initial_window_loc.x + delta.x.round() as i32,
             (self.initial_window_loc.y + delta.y.round() as i32)
