@@ -791,6 +791,45 @@ struct ActiveContextPopup {
     configured: bool,
 }
 
+const FRAME_CALLBACK_FALLBACK_MS: u64 = 120;
+
+fn should_draw_now(
+    dirty: bool,
+    animating: bool,
+    first_configure: bool,
+    frame_callback_pending: bool,
+    since_last_draw: Duration,
+) -> bool {
+    if first_configure || (!dirty && !animating) {
+        return false;
+    }
+    if !frame_callback_pending {
+        return true;
+    }
+    dirty && since_last_draw >= Duration::from_millis(FRAME_CALLBACK_FALLBACK_MS)
+}
+
+fn app_dispatch_timeout(
+    dirty: bool,
+    animating: bool,
+    first_configure: bool,
+    frame_callback_pending: bool,
+    caret_active: bool,
+    millis_until_caret: u64,
+    has_pending_background: bool,
+) -> Duration {
+    if !first_configure && (dirty || animating) && !frame_callback_pending {
+        Duration::ZERO
+    } else if caret_active {
+        let max_wait = if has_pending_background { 33 } else { 100 };
+        Duration::from_millis(millis_until_caret.clamp(12, max_wait))
+    } else if has_pending_background {
+        Duration::from_millis(33)
+    } else {
+        Duration::from_millis(100)
+    }
+}
+
 struct AppHost<A: RageApp> {
     app: A,
     registry_state: RegistryState,
@@ -810,6 +849,7 @@ struct AppHost<A: RageApp> {
     maximized: bool,
     exit: bool,
     first_configure: bool,
+    frame_callback_pending: bool,
     dirty: bool,
     seat: Option<wl_seat::WlSeat>,
     data_device_manager: Option<DataDeviceManagerState>,
@@ -891,6 +931,7 @@ pub fn run_app<A: RageApp + 'static>(
         maximized: false,
         exit: false,
         first_configure: true,
+        frame_callback_pending: false,
         dirty: true,
         seat: None,
         data_device_manager,
@@ -920,16 +961,15 @@ pub fn run_app<A: RageApp + 'static>(
     loop {
         let caret_active = host.ui.active_window
             && (host.ui.focused_input_id.is_some() || host.app.has_active_text_caret());
-        let timeout = if host.dirty || prev_animating {
-            Duration::from_millis(8)
-        } else if caret_active {
-            let max_wait = if host.app.has_pending_background() { 33 } else { 100 };
-            Duration::from_millis(host.ui.millis_until_caret_toggle().clamp(12, max_wait))
-        } else if host.app.has_pending_background() {
-            Duration::from_millis(33)
-        } else {
-            Duration::from_millis(100)
-        };
+        let timeout = app_dispatch_timeout(
+            host.dirty,
+            prev_animating,
+            host.first_configure,
+            host.frame_callback_pending,
+            caret_active,
+            host.ui.millis_until_caret_toggle(),
+            host.app.has_pending_background(),
+        );
         event_loop.dispatch(timeout, &mut host)?;
         host.flush_pending_clipboard(&qh, &conn);
         while let Ok(snap) = host.theme_rx.try_recv() {
@@ -953,21 +993,29 @@ pub fn run_app<A: RageApp + 'static>(
             || host.app.custom_animating()
             || has_active_spinner(&host.cached_widgets);
         prev_animating = animating;
-        if (host.dirty || animating)
-            && !host.first_configure
-            && host.last_draw.elapsed() >= Duration::from_millis(15)
-        {
+        let mut need_flush = false;
+        if should_draw_now(
+            host.dirty,
+            animating,
+            host.first_configure,
+            host.frame_callback_pending,
+            host.last_draw.elapsed(),
+        ) {
             host.draw(&qh);
-            host.last_draw = Instant::now();
-            host.dirty = false;
+            need_flush = true;
         }
         if let Some(op) = host.app.take_window_op() {
             host.apply_window_op(op, None);
+            need_flush = true;
         }
         let cur_title = host.app.title();
         if cur_title != host.last_title {
             host.last_title = cur_title.to_string();
             host.window.set_title(cur_title);
+            need_flush = true;
+        }
+        if need_flush {
+            let _ = conn.flush();
         }
         if host.exit {
             break;
@@ -1347,6 +1395,9 @@ impl<A: RageApp + 'static> AppHost<A> {
             surface.frame(qh, surface.clone());
             buffer.attach_to(surface).expect("attach buffer");
             self.window.commit();
+            self.frame_callback_pending = true;
+            self.last_draw = Instant::now();
+            self.dirty = false;
             return;
         }
 
@@ -1454,6 +1505,9 @@ impl<A: RageApp + 'static> AppHost<A> {
         surface.frame(qh, surface.clone());
         buffer.attach_to(surface).expect("attach buffer");
         self.window.commit();
+        self.frame_callback_pending = true;
+        self.last_draw = Instant::now();
+        self.dirty = false;
     }
 }
 
@@ -1479,13 +1533,12 @@ impl<A: RageApp + 'static> CompositorHandler for AppHost<A> {
     fn frame(
         &mut self,
         _: &Connection,
-        qh: &QueueHandle<Self>,
-        _: &wl_surface::WlSurface,
+        _qh: &QueueHandle<Self>,
+        surface: &wl_surface::WlSurface,
         _: u32,
     ) {
-        if self.dirty {
-            self.draw(qh);
-            self.dirty = false;
+        if surface == self.window.wl_surface() {
+            self.frame_callback_pending = false;
         }
     }
 
@@ -1544,6 +1597,7 @@ impl<A: RageApp + 'static> WindowHandler for AppHost<A> {
         }
         if size_changed || self.first_configure {
             self.buffer = None;
+            self.frame_callback_pending = false;
         }
         self.maximized = configure.is_maximized();
         let was_active = self.ui.active_window;
@@ -1559,7 +1613,6 @@ impl<A: RageApp + 'static> WindowHandler for AppHost<A> {
         if self.first_configure {
             self.first_configure = false;
             self.draw(qh);
-            self.dirty = false;
         }
     }
 }
@@ -2484,6 +2537,47 @@ mod tests {
         assert_eq!(
             decode_file_uri_list(&st.owned_uris().expect("uri list")),
             vec![PathBuf::from("/tmp/doc 1.txt")]
+        );
+    }
+
+    #[test]
+    fn wl_surface_frame_pacing_allows_high_refresh_and_gates_occluded_animations() {
+        assert!(!should_draw_now(true, true, true, false, Duration::from_secs(1)));
+        assert!(!should_draw_now(false, false, false, false, Duration::from_secs(1)));
+
+        // At 144Hz/240Hz (1ms-6ms intervals), draw proceeds immediately once frame callback arrives.
+        assert!(should_draw_now(true, false, false, false, Duration::from_millis(1)));
+        assert!(should_draw_now(false, true, false, false, Duration::from_millis(4)));
+
+        // While awaiting compositor frame callback (e.g. occluded window), continuous animations pause cleanly.
+        assert!(!should_draw_now(false, true, false, true, Duration::from_millis(500)));
+
+        // Explicit dirty input uses the safety fallback after 120ms if frame callback is stalled.
+        assert!(!should_draw_now(true, false, false, true, Duration::from_millis(50)));
+        assert!(should_draw_now(true, false, false, true, Duration::from_millis(120)));
+    }
+
+    #[test]
+    fn app_dispatch_timeout_avoids_busy_polling_while_waiting_for_frame_callback() {
+        assert_eq!(
+            app_dispatch_timeout(true, false, false, false, false, 500, false),
+            Duration::ZERO
+        );
+        assert_eq!(
+            app_dispatch_timeout(false, true, false, false, false, 500, false),
+            Duration::ZERO
+        );
+        assert_eq!(
+            app_dispatch_timeout(false, true, false, true, false, 500, false),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            app_dispatch_timeout(false, true, false, true, true, 40, false),
+            Duration::from_millis(40)
+        );
+        assert_eq!(
+            app_dispatch_timeout(false, false, false, true, false, 500, true),
+            Duration::from_millis(33)
         );
     }
 }

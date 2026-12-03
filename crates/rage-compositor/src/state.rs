@@ -20,13 +20,17 @@ use smithay::{
         protocol::wl_surface::WlSurface,
         DisplayHandle, Resource,
     },
-    utils::{Logical, Point},
+    utils::{Clock, Logical, Monotonic, Point},
     wayland::{
         compositor::{CompositorClientState, CompositorState},
         cursor_shape::CursorShapeManagerState,
+        drm_syncobj::{DrmSyncPointSource, DrmSyncobjState},
         fractional_scale::FractionalScaleManagerState,
         idle_inhibit::IdleInhibitManagerState,
         output::OutputManagerState,
+        pointer_constraints::PointerConstraintsState,
+        presentation::PresentationState,
+        relative_pointer::RelativePointerManagerState,
         selection::{
             data_device::DataDeviceState,
             primary_selection::PrimarySelectionState,
@@ -159,6 +163,15 @@ pub struct RageState {
     pub pre_maximize_geom: MaximizedGeomMap,
     pub pre_minimize_loc: std::collections::HashMap<u32, Point<i32, Logical>>,
     pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
+    #[allow(dead_code)]
+    pub presentation_state: PresentationState,
+    pub clock: Clock<Monotonic>,
+    #[allow(dead_code)]
+    pub pointer_constraints_state: PointerConstraintsState,
+    #[allow(dead_code)]
+    pub relative_pointer_manager_state: RelativePointerManagerState,
+    pub drm_syncobj_state: Option<DrmSyncobjState>,
+    pub pending_syncobj_sources: Vec<(WlSurface, DrmSyncPointSource)>,
     pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
     pub xwm: Option<smithay::xwayland::X11Wm>,
     pub xwayland_display: Option<u32>,
@@ -271,6 +284,12 @@ impl RageState {
         let theme = rage_theme::load_or_default_theme();
         let shell = ShellState::new_with_wake(&theme, wake.clone());
         let dmabuf_state = smithay::wayland::dmabuf::DmabufState::new();
+        let presentation_state =
+            PresentationState::new::<Self>(&display_handle, libc::CLOCK_MONOTONIC as u32);
+        let clock = Clock::new();
+        let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
+        let relative_pointer_manager_state =
+            RelativePointerManagerState::new::<Self>(&display_handle);
         let xwayland_shell_state =
             smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&display_handle);
         let theme_rx = spawn_theme_sync(wake.clone());
@@ -346,6 +365,12 @@ impl RageState {
             pre_maximize_geom: std::collections::HashMap::new(),
             pre_minimize_loc: std::collections::HashMap::new(),
             dmabuf_state,
+            presentation_state,
+            clock,
+            pointer_constraints_state,
+            relative_pointer_manager_state,
+            drm_syncobj_state: None,
+            pending_syncobj_sources: Vec::new(),
             xwayland_shell_state,
             xwm: None,
             xwayland_display: None,
@@ -705,6 +730,15 @@ impl RageState {
         self.fullscreen_window
             .as_ref()
             .is_some_and(|(w, _, _)| self.space.elements().last() == Some(w))
+    }
+
+    /// Returns the active top-most fullscreen window when eligible for direct primary-plane scanout.
+    pub fn active_fullscreen_window(&self) -> Option<Window> {
+        if !self.has_fullscreen_window() {
+            return None;
+        }
+        let (win, _, _) = self.fullscreen_window.as_ref()?;
+        self.space.elements().any(|e| e == win).then(|| win.clone())
     }
 
     /// Re-fits any active fullscreen window (such as the greeter) when the primary output resolution changes.

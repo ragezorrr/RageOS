@@ -74,7 +74,11 @@ pub fn check_local_updates() -> Vec<PendingPackageUpdate> {
 /// `checkupdates` is not installed.
 pub fn check_system_updates() -> Result<Vec<PendingPackageUpdate>, String> {
     let temp_db = TempCheckupDir::new().ok();
-    let mut cmd = Command::new("checkupdates");
+    let mut cmd = crate::scheduler::build_scoped_command(
+        crate::scheduler::CgroupSlice::Background,
+        "checkupdates",
+        &[],
+    );
     if let Some(ref guard) = temp_db {
         cmd.env("CHECKUPDATES_DB", guard.path());
     }

@@ -271,7 +271,11 @@ def detect_packages(
         elif norm.startswith("packaging/arch/yay-bin/"):
             selected.add("yay-bin")
             reasons.append(f"{norm} -> ['yay-bin']")
-        elif norm.startswith("packaging/arch/polkit/") or norm == "packaging/arch/session/rageos-portals.conf":
+        elif norm.startswith("packaging/arch/polkit/") or norm in (
+            "packaging/arch/session/rageos-portals.conf",
+            "packaging/arch/session/rageos.portal",
+            "packaging/arch/session/rage-daemons.service",
+        ):
             selected.add("rage-session")
             reasons.append(f"{norm} -> ['rage-session']")
         elif norm.startswith("packaging/arch/session/"):

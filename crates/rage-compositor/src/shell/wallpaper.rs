@@ -143,7 +143,7 @@ impl ShellState {
 
 
     /// Runs the offscreen Kawase Blur pipeline ONLY when visible frosted backdrops changed:
-    /// structural changes update at ~60Hz, overlapping surface-content commits throttle to ~12Hz,
+    /// structural changes update at ~120Hz, overlapping surface-content commits throttle to ~12Hz,
     /// and non-overlapping window commits are skipped cleanly until an overlay or panel covers them.
     pub fn prepare_backdrop(
         &mut self,
@@ -165,7 +165,7 @@ impl ShellState {
             && (self.blur_tex.is_none()
                 || promoted
                 || missing_tiers
-                || elapsed >= Duration::from_millis(16));
+                || elapsed >= Duration::from_millis(8));
         let content_due = self.backdrop_content_dirty
             && (self.blur_tex.is_none() || elapsed >= Duration::from_millis(80));
         if self.blur_tex.is_some() && !missing_tiers && !structural_due && !content_due {

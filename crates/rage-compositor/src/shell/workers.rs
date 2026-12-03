@@ -267,10 +267,16 @@ pub fn spawn_app_command(exec: &str, wayland_socket: &str) {
 
 /// Spawns a desktop application passing explicit argument vector (preserving spaces in file paths).
 pub fn spawn_app_with_args(cmd: &str, args: &[String], wayland_socket: &str) {
-    let mut command = Command::new(cmd);
-    command.args(args).env("WAYLAND_DISPLAY", wayland_socket);
-    rage_sys::scheduler::configure_child_normal_priority(&mut command);
-    match command.spawn() {
+    let result = rage_sys::scheduler::spawn_scoped_or_direct(
+        rage_sys::scheduler::CgroupSlice::App,
+        cmd,
+        args,
+        |command| {
+            command.env("WAYLAND_DISPLAY", wayland_socket);
+            rage_sys::scheduler::configure_child_normal_priority(command);
+        },
+    );
+    match result {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();

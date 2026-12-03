@@ -288,9 +288,17 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             || (had_event && pointer.is_grabbed());
 
         if needs_render {
+            let frame_interval = {
+                let mhz = output
+                    .current_mode()
+                    .map(|m| m.refresh)
+                    .unwrap_or(60_000)
+                    .clamp(30_000, 1_000_000) as u64;
+                Duration::from_nanos(1_000_000_000_000 / mhz)
+            };
             let since = last_frame.elapsed();
-            if since < Duration::from_millis(16) {
-                std::thread::sleep(Duration::from_millis(16) - since);
+            if since < frame_interval {
+                std::thread::sleep(frame_interval - since);
             }
 
             let out_phys = backend.window_size();

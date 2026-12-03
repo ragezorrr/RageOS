@@ -88,6 +88,17 @@ fn mkfs_invocation(fs_type: &str, label: &str, device_var: &str) -> String {
     }
 }
 
+/// Returns tuned mount options for supported desktop filesystems.
+fn mount_options_for_fs(fs_type: &str) -> Option<&'static str> {
+    match fs_type {
+        "btrfs" => Some("noatime,compress=zstd:3,space_cache=v2"),
+        "ext4" => Some("noatime,commit=60"),
+        "xfs" => Some("noatime"),
+        "vfat" => Some("umask=0077"),
+        _ => None,
+    }
+}
+
 /// Generates a deterministic, fail-fast Arch Linux + RageOS installation script
 /// supporting both whole-disk erasure and custom manual `PartitionPlan`s.
 pub fn generate_install_script(opts: &InstallOptions) -> String {
@@ -246,13 +257,19 @@ resolve_part_by_start() {
         let part = targets[idx];
         if part.mount_point == MOUNT_SWAP {
             script.push_str(&format!("swapon \"$PART_{idx}\"\n"));
-        } else if part.mount_point == "/" {
-            script.push_str("mkdir -p /mnt\n");
-            script.push_str(&format!("mount \"$PART_{idx}\" /mnt\n"));
         } else {
-            let dst = format!("/mnt{}", part.mount_point);
-            script.push_str(&format!("mkdir -p {}\n", shell_quote(&dst)));
-            script.push_str(&format!("mount \"$PART_{idx}\" {}\n", shell_quote(&dst)));
+            let (mkdir_cmd, target_arg) = if part.mount_point == "/" {
+                ("mkdir -p /mnt\n".to_string(), "/mnt".to_string())
+            } else {
+                let dst = shell_quote(&format!("/mnt{}", part.mount_point));
+                (format!("mkdir -p {dst}\n"), dst)
+            };
+            script.push_str(&mkdir_cmd);
+            if let Some(opts) = mount_options_for_fs(&part.fs_type) {
+                script.push_str(&format!("mount -o {opts} \"$PART_{idx}\" {target_arg}\n"));
+            } else {
+                script.push_str(&format!("mount \"$PART_{idx}\" {target_arg}\n"));
+            }
         }
     }
 
@@ -274,7 +291,7 @@ fi
 "#,
     );
     script.push_str(&format!(
-        r#"pacstrap -K /mnt base linux linux-firmware mkinitcpio archlinux-keyring ca-certificates networkmanager seatd sudo grub {extra_str} rage-desktop | while IFS= read -r line; do
+        r#"pacstrap -K /mnt base linux-zen linux-firmware mkinitcpio archlinux-keyring ca-certificates networkmanager seatd sudo grub {extra_str} rage-desktop | while IFS= read -r line; do
   printf '%s\n' "$line"
   case "$line" in
     *"downloading"*) emit_stage copy 0.22 ;;
@@ -376,7 +393,16 @@ fi
 
     script.push_str("arch-chroot /mnt systemctl enable greetd seatd NetworkManager bluetooth systemd-timesyncd\n");
     script.push_str("arch-chroot /mnt systemctl mask getty@tty1.service\n");
-    script.push_str("if [[ -e /mnt/usr/lib/systemd/system/scx_loader.service ]]; then arch-chroot /mnt systemctl enable scx_loader || true; fi\n");
+    for unit in [
+        "scx_loader.service",
+        "systemd-oomd.service",
+        "fstrim.timer",
+        "paccache.timer",
+    ] {
+        script.push_str(&format!(
+            "if [[ -e /mnt/usr/lib/systemd/system/{unit} ]]; then arch-chroot /mnt systemctl enable {unit} || true; fi\n"
+        ));
+    }
     script.push_str(
         r#"mkdir -p /mnt/etc/plymouth /mnt/etc/mkinitcpio.conf.d
 printf '[Daemon]\nTheme=rageos\nShowDelay=0\nDeviceTimeout=5\nUseSimpledrmNoLuks=true\n' > /mnt/etc/plymouth/plymouthd.conf
@@ -395,7 +421,7 @@ printf 'HOOKS=(base systemd autodetect microcode modconf kms keyboard sd-vconsol
     }
     script.push_str(
         r#"if [[ -f /mnt/etc/default/grub ]]; then
-  sed -i 's|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT="quiet splash loglevel=3 rd.udev.log_level=3 udev.log_level=3 rd.systemd.show_status=false systemd.show_status=false nowatchdog vt.global_cursor_default=0"|' /mnt/etc/default/grub
+  sed -i 's|^GRUB_CMDLINE_LINUX_DEFAULT=.*|GRUB_CMDLINE_LINUX_DEFAULT="quiet splash loglevel=3 rd.udev.log_level=3 udev.log_level=3 rd.systemd.show_status=false systemd.show_status=false nowatchdog nmi_watchdog=0 preempt=full split_lock_detect=off vt.global_cursor_default=0"|' /mnt/etc/default/grub
   sed -i 's|^#*GRUB_TIMEOUT=.*|GRUB_TIMEOUT=1|' /mnt/etc/default/grub
   if grep -q '^#*GRUB_TIMEOUT_STYLE=' /mnt/etc/default/grub; then
     sed -i 's|^#*GRUB_TIMEOUT_STYLE=.*|GRUB_TIMEOUT_STYLE=hidden|' /mnt/etc/default/grub
@@ -536,20 +562,37 @@ mod tests {
         assert!(script.contains("sfdisk --wipe always \"$DISK\""));
         assert!(script.contains("mkfs.vfat -F 32 -n 'EFI'"));
         assert!(script.contains("mkfs.ext4 -F -q -L 'RageOS'"));
-        assert!(script.contains("pacstrap -K /mnt"));
+        assert!(script.contains("mount -o noatime,commit=60 \"$PART_"));
+        assert!(script.contains("mount -o umask=0077 \"$PART_"));
+        assert!(script.contains("pacstrap -K /mnt base linux-zen "));
         assert!(script.contains("archlinux-keyring"));
         assert!(script.contains(ONLINE_REPO_URL));
         assert!(script.contains("--efi-directory=/boot/efi --bootloader-id=RageOS"));
         assert!(script.contains("useradd -m -G \"$USER_GROUPS\" -c 'Alex User' 'alex'"));
         assert!(script.contains("systemctl enable greetd seatd NetworkManager bluetooth systemd-timesyncd"));
         assert!(script.contains("systemctl mask getty@tty1.service"));
-        assert!(script.contains("systemctl enable scx_loader"));
+        assert!(script.contains("systemctl enable scx_loader.service"));
+        assert!(script.contains("systemctl enable systemd-oomd.service"));
+        assert!(script.contains("systemctl enable fstrim.timer"));
+        assert!(script.contains("systemctl enable paccache.timer"));
         assert!(script.contains("Theme=rageos"));
         assert!(script.contains("UseSimpledrmNoLuks=true"));
         assert!(script.contains("sd-vconsole plymouth block filesystems fsck"));
-        assert!(script.contains("quiet splash loglevel=3 rd.udev.log_level=3 udev.log_level=3 rd.systemd.show_status=false systemd.show_status=false nowatchdog vt.global_cursor_default=0"));
+        assert!(script.contains("quiet splash loglevel=3 rd.udev.log_level=3 udev.log_level=3 rd.systemd.show_status=false systemd.show_status=false nowatchdog nmi_watchdog=0 preempt=full split_lock_detect=off vt.global_cursor_default=0"));
         assert!(script.contains("GRUB_TIMEOUT_STYLE=hidden"));
         assert!(script.contains("GRUB_GFXPAYLOAD_LINUX=keep"));
         assert!(script.contains("emit_stage finish 1.00"));
+    }
+
+    #[test]
+    fn selects_expected_fs_mount_options() {
+        assert_eq!(
+            mount_options_for_fs("btrfs"),
+            Some("noatime,compress=zstd:3,space_cache=v2")
+        );
+        assert_eq!(mount_options_for_fs("ext4"), Some("noatime,commit=60"));
+        assert_eq!(mount_options_for_fs("xfs"), Some("noatime"));
+        assert_eq!(mount_options_for_fs("vfat"), Some("umask=0077"));
+        assert_eq!(mount_options_for_fs("unknown"), None);
     }
 }

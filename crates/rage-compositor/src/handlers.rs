@@ -6,18 +6,24 @@ use std::{
 
 use smithay::{
     backend::input::{Axis, AxisSource, ButtonState, InputBackend, PointerAxisEvent},
-    backend::renderer::utils::on_commit_buffer_handler,
+    backend::renderer::{element::RenderElementStates, utils::on_commit_buffer_handler},
     delegate_compositor, delegate_cursor_shape, delegate_data_control, delegate_data_device,
-    delegate_fractional_scale, delegate_idle_inhibit, delegate_layer_shell, delegate_output,
-    delegate_primary_selection, delegate_seat, delegate_session_lock, delegate_shm,
-    delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration, delegate_xdg_shell,
+    delegate_drm_syncobj, delegate_fractional_scale, delegate_idle_inhibit, delegate_layer_shell,
+    delegate_output, delegate_pointer_constraints, delegate_presentation,
+    delegate_primary_selection, delegate_relative_pointer, delegate_seat, delegate_session_lock,
+    delegate_shm, delegate_viewporter, delegate_xdg_activation, delegate_xdg_decoration,
+    delegate_xdg_shell,
     desktop::{
-        find_popup_root_surface, layer_map_for_output, LayerSurface, PopupKind,
-        PopupUngrabStrategy, Window, WindowSurfaceType,
+        find_popup_root_surface, layer_map_for_output,
+        utils::{surface_presentation_feedback_flags_from_states, OutputPresentationFeedback},
+        LayerSurface, PopupKind, PopupUngrabStrategy, Window, WindowSurfaceType,
     },
     input::{
         keyboard::{keysyms, Keysym, ModifiersState},
-        pointer::{AxisFrame, ButtonEvent, CursorImageStatus, Focus, GrabStartData, MotionEvent, PointerHandle},
+        pointer::{
+            AxisFrame, ButtonEvent, CursorImageStatus, Focus, GrabStartData, MotionEvent,
+            PointerHandle, RelativeMotionEvent,
+        },
         Seat, SeatHandler, SeatState,
     },
     output::Output,
@@ -29,12 +35,16 @@ use smithay::{
     wayland::{
         buffer::BufferHandler,
         compositor::{
-            with_states, with_surface_tree_downward, CompositorClientState, CompositorHandler,
-            CompositorState, TraversalAction,
+            add_blocker, add_pre_commit_hook, with_states, with_surface_tree_downward,
+            CompositorClientState, CompositorHandler, CompositorState, TraversalAction,
         },
+        drm_syncobj::{DrmSyncobjCachedState, DrmSyncobjHandler, DrmSyncobjState},
         fractional_scale::{self, FractionalScaleHandler},
         idle_inhibit::IdleInhibitHandler,
         output::OutputHandler,
+        pointer_constraints::{
+            with_pointer_constraint, PointerConstraint, PointerConstraintsHandler,
+        },
         seat::WaylandFocus,
         selection::{
             data_device::{
@@ -89,6 +99,25 @@ impl CompositorHandler for RageState {
             return &xs.compositor_state;
         }
         panic!("client must have ClientState or XWaylandClientData");
+    }
+
+    fn new_surface(&mut self, surface: &WlSurface) {
+        add_pre_commit_hook::<Self, _>(surface, |state, _dh, surface| {
+            let acquire_point = with_states(surface, |states| {
+                states
+                    .cached_state
+                    .get::<DrmSyncobjCachedState>()
+                    .pending()
+                    .acquire_point
+                    .clone()
+            });
+            if let Some(point) = acquire_point {
+                if let Ok((blocker, source)) = point.generate_blocker() {
+                    add_blocker(surface, blocker);
+                    state.pending_syncobj_sources.push((surface.clone(), source));
+                }
+            }
+        });
     }
 
     fn commit(&mut self, surface: &WlSurface) {
@@ -1439,6 +1468,134 @@ impl RageState {
         pointer.frame(self);
     }
 
+    /// Deactivates any active pointer constraint (lock/confine) on the current pointer focus.
+    pub fn deactivate_pointer_constraint_on_focus(&mut self, pointer: &PointerHandle<Self>) {
+        let Some(focus) = pointer.current_focus() else {
+            return;
+        };
+        with_pointer_constraint(&focus, pointer, |constraint| {
+            if let Some(c) = constraint {
+                if c.is_active() {
+                    c.deactivate();
+                }
+            }
+        });
+    }
+
+    /// Routes relative pointer motion cleanly, enforcing `zwp_locked_pointer_v1` /
+    /// `zwp_confined_pointer_v1` when an unlocked game or 3D client holds pointer focus.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_relative_pointer_motion(
+        &mut self,
+        pointer: &PointerHandle<Self>,
+        delta: Point<f64, Logical>,
+        delta_unaccel: Point<f64, Logical>,
+        pos: Point<f64, Logical>,
+        time: u32,
+        utime: u64,
+        serial: Serial,
+    ) {
+        if self.shell.overlay != ActiveOverlay::None || self.session_locked {
+            self.deactivate_pointer_constraint_on_focus(pointer);
+            self.dispatch_pointer_motion(pointer, pos, time, serial);
+            return;
+        }
+
+        let mut effective_pos = pos;
+        if !pointer.is_grabbed() {
+            if let Some(focus) = pointer.current_focus() {
+                enum ConstraintMode {
+                    None,
+                    Locked,
+                    Confined,
+                }
+                let mode = with_pointer_constraint(&focus, pointer, |constraint| match constraint {
+                    Some(c) => {
+                        if !c.is_active() {
+                            c.activate();
+                        }
+                        match &*c {
+                            PointerConstraint::Locked(_) => ConstraintMode::Locked,
+                            PointerConstraint::Confined(_) => ConstraintMode::Confined,
+                        }
+                    }
+                    None => ConstraintMode::None,
+                });
+                match mode {
+                    ConstraintMode::Locked => {
+                        let focus_loc = self
+                            .space
+                            .elements()
+                            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &focus))
+                            .and_then(|w| self.space.element_location(w))
+                            .map(|p| p.to_f64())
+                            .unwrap_or_default();
+                        pointer.relative_motion(
+                            self,
+                            Some((focus, focus_loc)),
+                            &RelativeMotionEvent {
+                                delta,
+                                delta_unaccel,
+                                utime,
+                            },
+                        );
+                        pointer.frame(self);
+                        return;
+                    }
+                    ConstraintMode::Confined => {
+                        if let Some(geo) = self
+                            .space
+                            .elements()
+                            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &focus))
+                            .and_then(|w| self.space.element_geometry(w))
+                        {
+                            let rect = Rectangle::new(
+                                Point::from((geo.loc.x as f64, geo.loc.y as f64)),
+                                Size::from((geo.size.w as f64, geo.size.h as f64)),
+                            );
+                            effective_pos = clamp_point_to_rect(pos, rect);
+                        }
+                    }
+                    ConstraintMode::None => {}
+                }
+            }
+        }
+
+        let panels_hidden = self.has_fullscreen_window();
+        let captured = !pointer.is_grabbed()
+            && self
+                .shell
+                .handle_pointer_motion(effective_pos.x as f32, effective_pos.y as f32, &self.theme, panels_hidden);
+        if captured {
+            self.dispatch_pointer_motion(pointer, effective_pos, time, serial);
+            return;
+        }
+
+        self.pointer_location = effective_pos;
+        let under = self
+            .surface_under(effective_pos)
+            .map(|(s, l)| (s, l.to_f64()));
+        pointer.motion(
+            self,
+            under.clone(),
+            &MotionEvent {
+                location: effective_pos,
+                serial,
+                time,
+            },
+        );
+        pointer.relative_motion(
+            self,
+            under,
+            &RelativeMotionEvent {
+                delta,
+                delta_unaccel,
+                utime,
+            },
+        );
+        pointer.frame(self);
+    }
+
     /// Routes pointer button press/release uniformly while preventing pass-through under LockScreen/overlays.
     pub fn dispatch_pointer_button(
         &mut self,
@@ -2349,6 +2506,35 @@ impl RageState {
             );
         }
     }
+
+    /// Collects pending `wp_presentation_feedback` callbacks across mapped windows for `output`.
+    pub fn take_presentation_feedback(
+        &self,
+        output: &Output,
+        render_element_states: &RenderElementStates,
+    ) -> OutputPresentationFeedback {
+        let mut feedback = OutputPresentationFeedback::new(output);
+        for window in self.space.elements() {
+            window.take_presentation_feedback(
+                &mut feedback,
+                |_, _| Some(output.clone()),
+                |surface, _| {
+                    surface_presentation_feedback_flags_from_states(surface, render_element_states)
+                },
+            );
+        }
+        feedback
+    }
+}
+
+/// Clamps pointer coordinates inside a confined logical window rectangle.
+pub fn clamp_point_to_rect(
+    pos: Point<f64, Logical>,
+    rect: Rectangle<f64, Logical>,
+) -> Point<f64, Logical> {
+    let max_x = (rect.loc.x + rect.size.w - 1.0).max(rect.loc.x);
+    let max_y = (rect.loc.y + rect.size.h - 1.0).max(rect.loc.y);
+    Point::from((pos.x.clamp(rect.loc.x, max_x), pos.y.clamp(rect.loc.y, max_y)))
 }
 
 fn close_window(w: &Window) {
@@ -2655,8 +2841,54 @@ impl smithay::wayland::dmabuf::DmabufHandler for RageState {
     }
 }
 
+impl DrmSyncobjHandler for RageState {
+    fn drm_syncobj_state(&mut self) -> Option<&mut DrmSyncobjState> {
+        self.drm_syncobj_state.as_mut()
+    }
+}
+
+impl PointerConstraintsHandler for RageState {
+    fn new_constraint(&mut self, surface: &WlSurface, pointer: &PointerHandle<Self>) {
+        if self.shell.overlay != ActiveOverlay::None || self.session_locked {
+            return;
+        }
+        if pointer.current_focus().as_ref() == Some(surface) {
+            with_pointer_constraint(surface, pointer, |constraint| {
+                if let Some(c) = constraint {
+                    c.activate();
+                }
+            });
+        }
+    }
+
+    fn cursor_position_hint(
+        &mut self,
+        surface: &WlSurface,
+        pointer: &PointerHandle<Self>,
+        location: Point<f64, Logical>,
+    ) {
+        let active = with_pointer_constraint(surface, pointer, |c| c.is_some_and(|c| c.is_active()));
+        if !active {
+            return;
+        }
+        if let Some(geo) = self
+            .space
+            .elements()
+            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == surface))
+            .and_then(|w| self.space.element_geometry(w))
+        {
+            self.pointer_location =
+                Point::from((geo.loc.x as f64 + location.x, geo.loc.y as f64 + location.y));
+        }
+    }
+}
+
 delegate_compositor!(RageState);
 smithay::delegate_dmabuf!(RageState);
+delegate_drm_syncobj!(RageState);
+delegate_presentation!(RageState);
+delegate_pointer_constraints!(RageState);
+delegate_relative_pointer!(RageState);
 delegate_xdg_shell!(RageState);
 delegate_xdg_decoration!(RageState);
 delegate_layer_shell!(RageState);
@@ -3135,5 +3367,22 @@ mod tests {
         assert!(allow_xdg_activation_request(false, Duration::from_secs(2)));
         assert!(!allow_xdg_activation_request(false, Duration::from_secs(11)));
         assert!(!allow_xdg_activation_request(true, Duration::from_secs(1)));
+    }
+
+    #[test]
+    fn clamps_confined_pointer_points_within_surface_bounds() {
+        let rect = Rectangle::new(Point::from((100.0, 50.0)), Size::from((800.0, 600.0)));
+        assert_eq!(
+            clamp_point_to_rect(Point::from((500.0, 300.0)), rect),
+            Point::from((500.0, 300.0))
+        );
+        assert_eq!(
+            clamp_point_to_rect(Point::from((0.0, 10.0)), rect),
+            Point::from((100.0, 50.0))
+        );
+        assert_eq!(
+            clamp_point_to_rect(Point::from((1200.0, 900.0)), rect),
+            Point::from((899.0, 649.0))
+        );
     }
 }

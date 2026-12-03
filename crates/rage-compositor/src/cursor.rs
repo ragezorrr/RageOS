@@ -21,10 +21,17 @@ use smithay::{
         },
     },
     input::pointer::CursorIcon,
-    utils::{Logical, Physical, Point, Transform},
+    utils::{Logical, Physical, Point, Rectangle, Size, Transform},
 };
 
 const CURSOR_LOGICAL_PX: i32 = 24;
+
+/// Computes exact native physical cursor texture side length for an output scale factor.
+pub fn cursor_physical_px(output_scale: f64) -> i32 {
+    ((CURSOR_LOGICAL_PX as f64) * output_scale.clamp(0.5, 3.0))
+        .round()
+        .max(16.0) as i32
+}
 
 /// Logical cursor shapes rendered by the RageOS compositor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -133,10 +140,11 @@ impl CursorShape {
     }
 }
 
-/// Cached rasterized cursor sprite with logical hotspot at a specific integer scale.
+/// Cached rasterized cursor sprite with logical hotspot and physical side length.
 pub struct CursorSprite {
     pub buffer: MemoryRenderBuffer,
     pub hotspot: (f64, f64),
+    pub phys_px: i32,
 }
 
 /// Lazy-cached pure-Rust cursor theme manager owned by `ShellState`.
@@ -159,21 +167,21 @@ impl CursorTheme {
         let mut theme = Self {
             sprites: HashMap::with_capacity(16),
         };
-        theme.ensure_loaded(CursorShape::Default, 1);
+        theme.ensure_loaded(CursorShape::Default, CURSOR_LOGICAL_PX);
         theme
     }
 
-    fn ensure_loaded(&mut self, shape: CursorShape, scale: i32) {
-        let s = scale.clamp(1, 3);
+    fn ensure_loaded(&mut self, shape: CursorShape, phys_px: i32) {
+        let px = phys_px.clamp(16, CURSOR_LOGICAL_PX * 3);
         self.sprites
-            .entry((shape, s))
-            .or_insert_with(|| rasterize_cursor_sprite(shape, s));
+            .entry((shape, px))
+            .or_insert_with(|| rasterize_cursor_sprite_px(shape, px));
     }
 
     pub fn sprite(&mut self, shape: CursorShape, output_scale: f64) -> &CursorSprite {
-        let scale = output_scale.ceil().clamp(1.0, 3.0) as i32;
-        self.ensure_loaded(shape, scale);
-        &self.sprites[&(shape, scale)]
+        let phys_px = cursor_physical_px(output_scale);
+        self.ensure_loaded(shape, phys_px);
+        &self.sprites[&(shape, phys_px)]
     }
 
     /// Creates a positioned Smithay render element offset by the sprite's exact scaled hotspot.
@@ -185,14 +193,16 @@ impl CursorTheme {
         output_scale: f64,
     ) -> Option<MemoryRenderBufferRenderElement<GlesRenderer>> {
         let sprite = self.sprite(shape, output_scale);
-        let draw_pos = physical_cursor_origin(loc, sprite.hotspot, output_scale);
+        let origin = physical_cursor_origin(loc, sprite.hotspot, output_scale);
+        let draw_pos = Point::from((origin.x.round(), origin.y.round()));
+        let src = Rectangle::from_size(Size::from((sprite.phys_px as f64, sprite.phys_px as f64)));
         MemoryRenderBufferRenderElement::from_buffer(
             renderer,
             draw_pos,
             &sprite.buffer,
             None,
-            None,
-            None,
+            Some(src),
+            Some(Size::from((CURSOR_LOGICAL_PX, CURSOR_LOGICAL_PX))),
             Kind::Cursor,
         )
         .ok()
@@ -216,10 +226,9 @@ fn load_cursor_svg_bytes(shape: CursorShape) -> std::borrow::Cow<'static, [u8]> 
     std::borrow::Cow::Borrowed(shape.embedded_svg())
 }
 
-/// Rasterizes a single detailed SVG cursor shape at integer `scale` (`24 * scale` physical px).
-pub fn rasterize_cursor_sprite(shape: CursorShape, scale: i32) -> CursorSprite {
-    let scale = scale.clamp(1, 3);
-    let phys_px = CURSOR_LOGICAL_PX * scale;
+/// Rasterizes a single detailed SVG cursor shape at an exact physical pixel square size (`phys_px`).
+pub fn rasterize_cursor_sprite_px(shape: CursorShape, phys_px: i32) -> CursorSprite {
+    let phys_px = phys_px.clamp(16, CURSOR_LOGICAL_PX * 3);
     let hotspot = shape.hotspot();
     let svg_bytes = load_cursor_svg_bytes(shape);
     if let Some(img) = render_svg_bytes(&svg_bytes, phys_px, phys_px, None) {
@@ -227,11 +236,15 @@ pub fn rasterize_cursor_sprite(shape: CursorShape, scale: i32) -> CursorSprite {
             &img.data,
             Fourcc::Argb8888,
             (img.width, img.height),
-            scale,
+            1,
             Transform::Normal,
             None,
         );
-        return CursorSprite { buffer, hotspot };
+        return CursorSprite {
+            buffer,
+            hotspot,
+            phys_px: img.width,
+        };
     }
 
     // Minimal procedural fallback (only used if SVG parsing ever fails)
@@ -247,7 +260,11 @@ pub fn rasterize_cursor_sprite(shape: CursorShape, scale: i32) -> CursorSprite {
         Transform::Normal,
         None,
     );
-    CursorSprite { buffer, hotspot }
+    CursorSprite {
+        buffer,
+        hotspot,
+        phys_px: CURSOR_LOGICAL_PX,
+    }
 }
 
 #[cfg(test)]
@@ -315,6 +332,23 @@ mod tests {
             let phys_tip_y = origin.y + hotspot.1 * scale;
             assert!((phys_tip_x - loc.x * scale).abs() < 1e-6);
             assert!((phys_tip_y - loc.y * scale).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn cursor_physical_px_matches_fractional_and_integer_scales() {
+        assert_eq!(cursor_physical_px(1.0), 24);
+        assert_eq!(cursor_physical_px(1.25), 30);
+        assert_eq!(cursor_physical_px(1.5), 36);
+        assert_eq!(cursor_physical_px(1.75), 42);
+        assert_eq!(cursor_physical_px(2.0), 48);
+
+        for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 2.5] {
+            let expected = cursor_physical_px(scale);
+            for ix in [0.0, 12.0, 317.0, 1024.0] {
+                let phys_w = ((24.0 * scale + ix).round() - ix) as i32;
+                assert_eq!(phys_w, expected);
+            }
         }
     }
 }

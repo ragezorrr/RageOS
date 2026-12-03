@@ -2,11 +2,12 @@
 //! starts `rage-daemons` and XDG autostart apps, and exposes `org.rageos.Session` over D-Bus.
 
 use std::{
+    collections::VecDeque,
     env, fs,
     fs::OpenOptions,
     io::{IsTerminal, Write},
     os::fd::AsRawFd,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command},
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -19,6 +20,7 @@ use rage_proto::dbus::{SESSION_PATH, SESSION_SERVICE};
 use rage_sys::{
     dbus_clients::{system_bus, LogindManagerProxy},
     desktop_apps::{parse_desktop_entry, DesktopEntry},
+    scheduler::{spawn_scoped_or_direct, systemd_user_available, CgroupSlice},
 };
 use tracing::{info, warn};
 use zbus::{connection::Builder, interface};
@@ -230,13 +232,94 @@ pub fn collect_autostart_entries() -> Vec<DesktopEntry> {
 fn spawn_command_line(exec: &str) -> Option<Child> {
     let mut parts = exec.split_whitespace();
     let bin = parts.next()?;
-    match Command::new(bin).args(parts).spawn() {
+    let args: Vec<String> = parts.map(str::to_string).collect();
+    match spawn_scoped_or_direct(CgroupSlice::App, bin, &args, |_| {}) {
         Ok(child) => Some(child),
         Err(err) => {
             warn!(%exec, ?err, "Failed to spawn session process");
             None
         }
     }
+}
+
+const DAEMON_RESTART_MAX_BURST: usize = 10;
+const DAEMON_RESTART_WINDOW: Duration = Duration::from_secs(30);
+const DAEMON_RESTART_BACKOFF: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Default)]
+struct DaemonSupervisorState {
+    restart_times: VecDeque<Instant>,
+    next_allowed_at: Option<Instant>,
+}
+
+impl DaemonSupervisorState {
+    fn record_exit(&mut self, now: Instant) -> bool {
+        while let Some(&front) = self.restart_times.front() {
+            if now.saturating_duration_since(front) > DAEMON_RESTART_WINDOW {
+                self.restart_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.restart_times.len() >= DAEMON_RESTART_MAX_BURST {
+            self.next_allowed_at = None;
+            return false;
+        }
+        self.restart_times.push_back(now);
+        self.next_allowed_at = Some(now + DAEMON_RESTART_BACKOFF);
+        true
+    }
+
+    fn take_due_respawn(&mut self, now: Instant) -> bool {
+        let Some(due) = self.next_allowed_at else {
+            return false;
+        };
+        if now >= due {
+            self.next_allowed_at = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+fn systemd_daemons_unit_installed() -> bool {
+    if Path::new("/usr/lib/systemd/user/rage-daemons.service").is_file() {
+        return true;
+    }
+    if let Some(cfg) = env::var_os("XDG_CONFIG_HOME") {
+        if PathBuf::from(cfg)
+            .join("systemd/user/rage-daemons.service")
+            .is_file()
+        {
+            return true;
+        }
+    }
+    env::var_os("HOME")
+        .map(|h| {
+            PathBuf::from(h)
+                .join(".config/systemd/user/rage-daemons.service")
+                .is_file()
+        })
+        .unwrap_or(false)
+}
+
+fn terminate_child_gracefully(child: &mut Child, timeout: Duration) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        match child.try_wait() {
+            Ok(Some(_)) | Err(_) => return,
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn clear_and_redirect_tty_stdio() {
@@ -281,10 +364,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(|d| list_rage_sockets(&PathBuf::from(d)))
         .unwrap_or_default();
 
-    let mut compositor = Command::new("rage-compositor")
-        .spawn()
+    let mut compositor = spawn_scoped_or_direct(CgroupSlice::Session, "rage-compositor", &[], |_| {})
         .map_err(|e| format!("Failed to start rage-compositor: {e}"))?;
 
+    let mut systemd_target_started = false;
     if let Some(socket) = wait_for_wayland_socket(&pre_sockets, Duration::from_secs(6)) {
         info!(%socket, "Compositor Wayland socket ready");
         env::set_var("WAYLAND_DISPLAY", &socket);
@@ -292,16 +375,50 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .args(["--systemd", "--all"])
             .status();
         let _ = Command::new("systemctl")
-            .args(["--user", "start", "rageos-session.target"])
+            .args([
+                "--user",
+                "import-environment",
+                "WAYLAND_DISPLAY",
+                "XDG_CURRENT_DESKTOP",
+                "XDG_SESSION_TYPE",
+                "XDG_SESSION_DESKTOP",
+                "QT_QPA_PLATFORM",
+                "GDK_BACKEND",
+                "MOZ_ENABLE_WAYLAND",
+                "ELECTRON_OZONE_PLATFORM_HINT",
+            ])
             .status();
+        if systemd_user_available() {
+            systemd_target_started = Command::new("systemctl")
+                .args(["--user", "start", "rageos-session.target"])
+                .status()
+                .is_ok_and(|s| s.success());
+        }
     } else {
         warn!("Timed out waiting for rage-compositor Wayland socket");
     }
 
+    let daemons_managed_by_systemd = systemd_target_started
+        && systemd_daemons_unit_installed()
+        && Command::new("systemctl")
+            .args(["--user", "is-active", "--quiet", "rage-daemons.service"])
+            .status()
+            .is_ok_and(|s| s.success());
+
+    let mut fallback_daemons: Option<Child> = if daemons_managed_by_systemd {
+        info!("rage-daemons supervised by systemd user service");
+        None
+    } else {
+        match spawn_scoped_or_direct(CgroupSlice::Session, "rage-daemons", &[], |_| {}) {
+            Ok(child) => Some(child),
+            Err(err) => {
+                warn!(?err, "Failed to start fallback rage-daemons process");
+                None
+            }
+        }
+    };
+    let mut supervisor = DaemonSupervisorState::default();
     let mut children: Vec<Child> = Vec::new();
-    if let Some(daemons) = spawn_command_line("rage-daemons") {
-        children.push(daemons);
-    }
 
     for entry in collect_autostart_entries() {
         let cmd = entry.clean_exec();
@@ -337,20 +454,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     loop {
         if exit_flag.load(Ordering::SeqCst) || TERM_REQUESTED.load(Ordering::SeqCst) {
             info!("Session exit requested; terminating compositor");
-            let _ = compositor.kill();
-            let _ = compositor.wait();
+            terminate_child_gracefully(&mut compositor, Duration::from_secs(2));
             break;
         }
         if let Some(status) = compositor.try_wait()? {
             info!(?status, "Compositor exited; ending session");
             break;
         }
+        if !daemons_managed_by_systemd {
+            if let Some(child) = fallback_daemons.as_mut() {
+                if let Ok(Some(status)) = child.try_wait() {
+                    warn!(?status, "rage-daemons exited unexpectedly; scheduling restart");
+                    fallback_daemons = None;
+                    if !supervisor.record_exit(Instant::now()) {
+                        warn!("rage-daemons hit restart burst limit; disabling fallback respawn");
+                    }
+                }
+            } else if supervisor.take_due_respawn(Instant::now()) {
+                match spawn_scoped_or_direct(CgroupSlice::Session, "rage-daemons", &[], |_| {}) {
+                    Ok(child) => {
+                        info!("Respawned rage-daemons background service");
+                        fallback_daemons = Some(child);
+                    }
+                    Err(err) => {
+                        warn!(?err, "Failed to respawn rage-daemons");
+                        supervisor.record_exit(Instant::now());
+                    }
+                }
+            }
+        }
         std::thread::sleep(Duration::from_millis(100));
     }
 
+    if systemd_target_started {
+        let _ = Command::new("systemctl")
+            .args(["--user", "stop", "rageos-session.target"])
+            .status();
+    }
+    if let Some(mut daemons) = fallback_daemons {
+        terminate_child_gracefully(&mut daemons, Duration::from_secs(2));
+    }
     for mut child in children {
-        let _ = child.kill();
-        let _ = child.wait();
+        terminate_child_gracefully(&mut child, Duration::from_millis(800));
     }
     Ok(())
 }
@@ -365,5 +510,23 @@ mod tests {
         assert!(pairs.contains(&("XDG_CURRENT_DESKTOP", "RageOS")));
         assert!(pairs.contains(&("XDG_SESSION_TYPE", "wayland")));
         assert!(pairs.contains(&("ELECTRON_OZONE_PLATFORM_HINT", "auto")));
+    }
+
+    #[test]
+    fn daemon_supervisor_restarts_with_backoff_and_respects_burst_limit() {
+        let mut sup = DaemonSupervisorState::default();
+        let t0 = Instant::now();
+        for i in 0..DAEMON_RESTART_MAX_BURST {
+            let now = t0 + Duration::from_millis((i as u64) * 100);
+            assert!(sup.record_exit(now));
+            assert!(!sup.take_due_respawn(now + Duration::from_millis(500)));
+            assert!(sup.take_due_respawn(now + DAEMON_RESTART_BACKOFF));
+            assert!(!sup.take_due_respawn(now + DAEMON_RESTART_BACKOFF));
+        }
+        let burst_hit = t0 + Duration::from_secs(2);
+        assert!(!sup.record_exit(burst_hit));
+
+        let after_window = t0 + DAEMON_RESTART_WINDOW + Duration::from_secs(2);
+        assert!(sup.record_exit(after_window));
     }
 }

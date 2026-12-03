@@ -1,1 +1,4 @@
 enable scx_loader.service
+enable systemd-oomd.service
+enable fstrim.timer
+enable paccache.timer
