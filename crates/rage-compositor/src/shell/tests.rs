@@ -185,7 +185,11 @@ use super::workers::parse_nmcli_wifi_list;
         let cx = slot.rect.x + slot.rect.w * 0.5;
         let cy = slot.rect.y + slot.rect.h * 0.5;
 
-        let click = shell.handle_pointer_press(cx, cy, false, &mut theme);
+        let press = shell.handle_pointer_press(cx, cy, false, &mut theme);
+        assert!(press.consumed && press.dock_click_app_id.is_none());
+        let click = shell
+            .handle_pointer_release(&mut theme)
+            .expect("pinned click releases to launch/focus");
         assert_eq!(click.dock_click_app_id.as_deref(), Some("rage-files"));
         assert!(shell.dock_bounces.get("rage-files").is_some_and(|b| b.launching));
 
@@ -195,7 +199,10 @@ use super::workers::parse_nmcli_wifi_list;
 
         // Clicking an already-running app does not re-trigger launch bounce
         shell.dock_bounces.clear();
-        let click2 = shell.handle_pointer_press(cx, cy, false, &mut theme);
+        shell.handle_pointer_press(cx, cy, false, &mut theme);
+        let click2 = shell
+            .handle_pointer_release(&mut theme)
+            .expect("running pinned click releases to focus");
         assert_eq!(click2.dock_click_app_id.as_deref(), Some("rage-files"));
         assert!(!shell.dock_bounces.contains_key("rage-files"));
     }
@@ -1779,4 +1786,128 @@ use super::workers::parse_nmcli_wifi_list;
         );
         assert_eq!(px_full.len(), px_ov.len());
         assert!(!px_ov.is_empty());
+    }
+
+    #[test]
+    fn dock_context_menus_are_clean_context_aware_and_list_windows() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.sync_dock_running_apps(&theme, &["rage-files".to_string()]);
+        shell.set_dock_windows(vec![DockWindowEntry {
+            key: 11,
+            app_id: "rage-files".into(),
+            title: "Home".into(),
+            minimized: false,
+            focused: true,
+        }]);
+
+        let slot = shell.dock_slots[1].clone();
+        let cx = slot.rect.x + slot.rect.w * 0.5;
+        let cy = slot.rect.y + slot.rect.h * 0.5;
+        shell.handle_pointer_press(cx, cy, true, &mut theme);
+
+        let menu = shell.open_menu.as_ref().expect("app context menu");
+        let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
+        assert!(!labels.iter().any(|l| l.contains("Hiding") || l.contains("Magnification")));
+        assert!(labels.contains(&"Hide"));
+        assert!(!labels.contains(&"Show"));
+        assert!(labels.contains(&"New Window"));
+        assert!(labels.contains(&"Remove from Dock"));
+        assert!(labels.contains(&"Quit"));
+        shell.open_menu = None;
+
+        // Multi-window switcher list in context menu
+        shell.set_dock_windows(vec![
+            DockWindowEntry {
+                key: 11,
+                app_id: "rage-files".into(),
+                title: "Home".into(),
+                minimized: false,
+                focused: true,
+            },
+            DockWindowEntry {
+                key: 22,
+                app_id: "rage-files".into(),
+                title: "Downloads".into(),
+                minimized: false,
+                focused: false,
+            },
+        ]);
+        shell.handle_pointer_press(cx, cy, true, &mut theme);
+        let menu = shell.open_menu.as_ref().expect("multi-window menu").clone();
+        assert_eq!(menu.items[0].action, PopupAction::FocusWindow(11));
+        assert!(menu.items[0].label.starts_with("✓ Home"));
+        assert_eq!(menu.items[1].action, PopupAction::FocusWindow(22));
+        assert_eq!(menu.items[1].label, "Downloads");
+
+        // Click second window row to focus it
+        let row2_x = menu.rect.x + 24.0;
+        let row2_y = menu.rect.y + 6.0 + 34.0 + 16.0;
+        let click_win = shell.handle_pointer_press(row2_x, row2_y, false, &mut theme);
+        assert_eq!(click_win.focus_window_key, Some(22));
+
+        // When all windows are minimized, show "Show" instead of "Hide"
+        shell.set_dock_windows(vec![DockWindowEntry {
+            key: 11,
+            app_id: "rage-files".into(),
+            title: "Home".into(),
+            minimized: true,
+            focused: false,
+        }]);
+        shell.handle_pointer_press(cx, cy, true, &mut theme);
+        let menu = shell.open_menu.as_ref().expect("minimized menu");
+        let labels: Vec<&str> = menu.items.iter().map(|i| i.label.as_str()).collect();
+        assert!(labels.contains(&"Show"));
+        assert!(!labels.contains(&"Hide"));
+        shell.open_menu = None;
+
+        // Dock divider / background opens dock:options with live toggles and Dock Settings tab
+        let div = shell.dock_slots.iter().find(|s| s.is_divider).expect("dock divider").clone();
+        shell.handle_pointer_press(div.rect.x + div.rect.w * 0.5, div.rect.y + div.rect.h * 0.5, true, &mut theme);
+        let opts = shell.open_menu.as_ref().expect("dock:options menu").clone();
+        assert_eq!(opts.tag, "dock:options");
+        assert_eq!(opts.items[0].toggle_state, Some(shell.dock_auto_hide));
+        assert_eq!(opts.items[1].toggle_state, Some(shell.dock_magnify));
+        assert_eq!(
+            opts.items[3].action,
+            PopupAction::LaunchExec("rage-settings --tab dockdesktop".into())
+        );
+
+        let prev_hide = shell.dock_auto_hide;
+        let toggle_res = shell.handle_pointer_press(opts.rect.x + 20.0, opts.rect.y + 20.0, false, &mut theme);
+        assert_eq!(toggle_res.dock_auto_hide_changed, Some(!prev_hide));
+        let rebuilt = shell.open_menu.as_ref().expect("toggle keeps dock:options open");
+        assert_eq!(rebuilt.items[0].toggle_state, Some(!prev_hide));
+    }
+
+    #[test]
+    fn dock_drag_reorders_and_drags_out_to_unpin_without_launching() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        assert_eq!(shell.pinned_apps[0], "rage-files");
+        assert_eq!(shell.pinned_apps[1], "rage-store");
+
+        let slot1 = shell.dock_slots[1].clone();
+        let slot2 = shell.dock_slots[2].clone();
+        let start_x = slot1.rect.x + slot1.rect.w * 0.5;
+        let start_y = slot1.rect.y + slot1.rect.h * 0.5;
+        let target_x = slot2.rect.x + slot2.rect.w * 0.5;
+
+        let press = shell.handle_pointer_press(start_x, start_y, false, &mut theme);
+        assert!(press.consumed && press.launch_exec.is_none());
+        shell.handle_pointer_motion(target_x, start_y, &theme, false);
+        assert_eq!(shell.pinned_apps[0], "rage-store");
+        assert_eq!(shell.pinned_apps[1], "rage-files");
+        assert!(shell.handle_pointer_release(&mut theme).is_none());
+        assert_eq!(shell.pinned_apps[0], "rage-store");
+
+        // Dragging well above the Dock unpins without launching
+        let new_slot1 = shell.dock_slots[1].clone();
+        let nx = new_slot1.rect.x + new_slot1.rect.w * 0.5;
+        let ny = new_slot1.rect.y + new_slot1.rect.h * 0.5;
+        shell.handle_pointer_press(nx, ny, false, &mut theme);
+        shell.handle_pointer_motion(nx, shell.layout.dock.loc.y as f32 - 120.0, &theme, false);
+        assert!(shell.dock_drag.as_ref().is_some_and(|d| d.active && d.will_unpin));
+        assert!(shell.handle_pointer_release(&mut theme).is_none());
+        assert!(!shell.is_app_pinned("rage-store"));
     }

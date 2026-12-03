@@ -255,9 +255,36 @@ pub struct DockSlot {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockWindowEntry {
+    pub key: u32,
+    pub app_id: String,
+    pub title: String,
+    pub minimized: bool,
+    pub focused: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct DockDragState {
+    pub app_id: String,
+    pub exec: String,
+    pub slot_idx: usize,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub active: bool,
+    pub will_unpin: bool,
+    pub was_running: bool,
+    pub icon: IconKind,
+    pub desktop_icon: Option<String>,
+    pub tooltip: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupAction {
     LaunchExec(String),
     FocusApp(String),
+    FocusWindow(u32),
     MinimizeApp(String),
     QuitApp(String),
     TogglePinApp(String),

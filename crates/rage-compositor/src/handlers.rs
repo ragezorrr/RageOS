@@ -1129,13 +1129,33 @@ impl RageState {
         }
     }
 
-    /// Synchronizes TopBar app title and Dock running indicators with mapped windows.
+    /// Synchronizes TopBar app title, Dock running indicators, and open window list with mapped windows.
     pub fn sync_shell_windows(&mut self) {
         let mut running_ids = Vec::new();
-        for w in self.space.elements().chain(self.minimized_windows.iter()) {
-            let (_, app_id) = window_title_and_app_id(w);
+        let focused_key = self.focused_window().and_then(|w| window_key(&w));
+        let mut dock_windows = Vec::new();
+        for (w, minimized) in self
+            .space
+            .elements()
+            .rev()
+            .map(|w| (w, false))
+            .chain(self.minimized_windows.iter().map(|w| (w, true)))
+        {
+            let (title, app_id) = window_title_and_app_id(w);
             if let Some(id) = app_id {
-                running_ids.push(id);
+                running_ids.push(id.clone());
+                if let Some(key) = window_key(w) {
+                    let clean_title = title
+                        .filter(|t| !t.trim().is_empty())
+                        .unwrap_or_else(|| id.clone());
+                    dock_windows.push(crate::shell::DockWindowEntry {
+                        key,
+                        app_id: id,
+                        title: clean_title,
+                        minimized,
+                        focused: Some(key) == focused_key && !minimized,
+                    });
+                }
             }
         }
         let (top_title, top_app_id) = self
@@ -1145,6 +1165,7 @@ impl RageState {
         let _ = self
             .shell
             .set_focused_app_info(top_title.as_deref().unwrap_or("RageOS"), top_app_id.as_deref());
+        self.shell.set_dock_windows(dock_windows);
         let dock_changed = self.shell.sync_dock_running_apps(&self.theme, &running_ids);
         if dock_changed && !self.has_fullscreen_window() {
             self.shell.mark_backdrop_dirty();

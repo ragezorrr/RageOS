@@ -105,6 +105,7 @@ pub struct ShellState {
     pub model: ShellModel,
     pub apps: Vec<DesktopEntry>,
     pub dock_slots: Vec<DockSlot>,
+    dock_windows: Vec<DockWindowEntry>,
     last_running_app_ids: Vec<String>,
     pub ui: UiInteraction,
     pub open_menu: Option<PopupMenu>,
@@ -210,6 +211,7 @@ pub struct ShellState {
     dock_last_tick: Instant,
     dock_leave_at: Option<Instant>,
     dock_pressed_idx: Option<usize>,
+    dock_drag: Option<DockDragState>,
     dock_bounces: HashMap<String, DockBounce>,
     ui_dirty: bool,
     topbar_dirty: bool,
@@ -443,6 +445,7 @@ impl ShellState {
             model,
             apps,
             dock_slots: Vec::new(),
+            dock_windows: Vec::new(),
             last_running_app_ids: Vec::new(),
             ui: UiInteraction::default(),
             open_menu: None,
@@ -548,6 +551,7 @@ impl ShellState {
             dock_last_tick: now,
             dock_leave_at: None,
             dock_pressed_idx: None,
+            dock_drag: None,
             dock_bounces: HashMap::new(),
             ui_dirty: true,
             topbar_dirty: true,
@@ -1240,11 +1244,36 @@ impl ShellState {
         items
     }
 
+    pub fn set_dock_windows(&mut self, windows: Vec<DockWindowEntry>) {
+        self.dock_windows = windows;
+    }
+
+    fn build_dock_options_popup_items(&self) -> Vec<PopupMenuItem> {
+        vec![
+            PopupMenuItem::toggle(
+                "Auto-Hide Dock",
+                self.dock_auto_hide,
+                PopupAction::ToggleDockAutoHide,
+            ),
+            PopupMenuItem::toggle(
+                "Magnification",
+                self.dock_magnify,
+                PopupAction::ToggleDockMagnify,
+            ),
+            PopupMenuItem::separator(),
+            PopupMenuItem::item(
+                "Dock Settings...",
+                PopupAction::LaunchExec("rage-settings --tab dockdesktop".into()),
+            ),
+        ]
+    }
+
     fn rebuild_open_popup_for_tag(&self, tag: &str) -> Option<Vec<PopupMenuItem>> {
         match tag {
             "wifi" => Some(self.build_wifi_popup_items()),
             "battery" => Some(self.build_battery_popup_items()),
             "kbd" => Some(self.build_keyboard_popup_items()),
+            "dock:options" => Some(self.build_dock_options_popup_items()),
             _ => None,
         }
     }
@@ -1319,7 +1348,8 @@ impl ShellState {
         let menu_open = self
             .open_menu
             .as_ref()
-            .is_some_and(|m| m.tag.starts_with("dock:"));
+            .is_some_and(|m| m.tag.starts_with("dock:"))
+            || self.dock_drag.is_some();
         let mut waiting_dwell = false;
         let want_hidden = if !self.dock_auto_hide
             || self.overlay != ActiveOverlay::None
@@ -3389,6 +3419,57 @@ impl ShellState {
             return true;
         }
 
+        if let Some(drag) = self.dock_drag.as_mut() {
+            drag.cur_x = px;
+            drag.cur_y = py;
+            self.ui.pointer_x = px;
+            self.ui.pointer_y = py;
+            if !drag.active && (px - drag.start_x).hypot(py - drag.start_y) >= 8.0 {
+                drag.active = true;
+                self.dock_pressed_idx = None;
+                self.dock_mag_target = 0.0;
+            }
+            if drag.active {
+                drag.will_unpin = py < self.layout.dock.loc.y as f32 - 72.0;
+                let app_id = drag.app_id.clone();
+                let will_unpin = drag.will_unpin;
+                if !will_unpin && self.pinned_apps.len() > 1 {
+                    if let Some(cur_pin) = self
+                        .pinned_apps
+                        .iter()
+                        .position(|p| dock::dock_app_matches(&app_id, p))
+                    {
+                        let pinned_count = self.pinned_apps.len();
+                        let mut target_pin = cur_pin;
+                        let mut best_dist = f32::MAX;
+                        for p_idx in 0..pinned_count {
+                            if let Some(slot) = self.dock_slots.get(1 + p_idx) {
+                                let cx = slot.rect.x + slot.rect.w * 0.5;
+                                let dist = (px - cx).abs();
+                                if dist < best_dist {
+                                    best_dist = dist;
+                                    target_pin = p_idx;
+                                }
+                            }
+                        }
+                        if target_pin != cur_pin {
+                            let moved = self.pinned_apps.remove(cur_pin);
+                            self.pinned_apps.insert(target_pin, moved);
+                            if let Some(d) = self.dock_drag.as_mut() {
+                                d.slot_idx = 1 + target_pin;
+                            }
+                            let running = self.last_running_app_ids.clone();
+                            self.rebuild_dock_slots(theme, &running);
+                        }
+                    }
+                }
+                self.dock_leave_at = None;
+                self.dock_dirty = true;
+                self.blur_commit.increment();
+            }
+            return true;
+        }
+
         let top_h = self.layout.topbar.size.h as f32;
         let was_in_top = self.ui.pointer_y >= 0.0 && self.ui.pointer_y <= top_h;
         let now_in_top = py >= 0.0 && py <= top_h;
@@ -3435,7 +3516,8 @@ impl ShellState {
         let menu_open = self
             .open_menu
             .as_ref()
-            .is_some_and(|m| m.tag.starts_with("dock:"));
+            .is_some_and(|m| m.tag.starts_with("dock:"))
+            || self.dock_drag.is_some();
         if !self.dock_auto_hide || now_in_dock || at_bottom_edge || menu_open {
             self.dock_leave_at = None;
         } else if self.dock_hide_offset < 12.0 && self.dock_leave_at.is_none() {
@@ -3809,6 +3891,42 @@ impl ShellState {
                 }
             }
             return None;
+        }
+        if let Some(drag) = self.dock_drag.take() {
+            self.dock_pressed_idx = None;
+            self.dock_dirty = true;
+            self.blur_commit.increment();
+            if drag.active {
+                if drag.will_unpin {
+                    let app_id = drag.app_id;
+                    self.pinned_apps
+                        .retain(|p| !dock::dock_app_matches(&app_id, p));
+                    dock::save_pinned_apps(&self.pinned_apps);
+                    let running = self.last_running_app_ids.clone();
+                    self.rebuild_dock_slots(theme, &running);
+                } else {
+                    dock::save_pinned_apps(&self.pinned_apps);
+                }
+                return None;
+            }
+            if !drag.was_running {
+                self.dock_bounces.insert(
+                    drag.app_id.clone(),
+                    DockBounce {
+                        started: Instant::now(),
+                        launching: true,
+                        stop_at: None,
+                    },
+                );
+            }
+            self.overlay = ActiveOverlay::None;
+            self.ui_dirty = true;
+            return Some(ShellClickResult {
+                consumed: true,
+                dock_click_app_id: Some(drag.app_id),
+                launch_exec: Some(drag.exec),
+                ..Default::default()
+            });
         }
         if self.dock_pressed_idx.take().is_some() {
             self.dock_dirty = true;
@@ -4952,19 +5070,45 @@ impl ShellState {
                         }
                         DockAction::LaunchOrFocus { app_id, exec } => {
                             let is_pinned = self.is_app_pinned(app_id);
+                            let matching_wins: Vec<&DockWindowEntry> = self
+                                .dock_windows
+                                .iter()
+                                .filter(|w| dock::dock_app_matches(&w.app_id, app_id))
+                                .collect();
                             if slot_clone.running {
+                                if matching_wins.len() > 1 {
+                                    for w in matching_wins.iter().take(8) {
+                                        let label = if w.focused {
+                                            format!("✓ {}", w.title)
+                                        } else if w.minimized {
+                                            format!("− {}", w.title)
+                                        } else {
+                                            w.title.clone()
+                                        };
+                                        items.push(PopupMenuItem::item(
+                                            label,
+                                            PopupAction::FocusWindow(w.key),
+                                        ));
+                                    }
+                                    items.push(PopupMenuItem::separator());
+                                }
                                 items.push(PopupMenuItem::item(
                                     "New Window",
                                     PopupAction::LaunchExec(exec.clone()),
                                 ));
-                                items.push(PopupMenuItem::item(
-                                    "Show",
-                                    PopupAction::FocusApp(app_id.clone()),
-                                ));
-                                items.push(PopupMenuItem::item(
-                                    "Hide",
-                                    PopupAction::MinimizeApp(app_id.clone()),
-                                ));
+                                if !matching_wins.is_empty()
+                                    && matching_wins.iter().all(|w| w.minimized)
+                                {
+                                    items.push(PopupMenuItem::item(
+                                        "Show",
+                                        PopupAction::FocusApp(app_id.clone()),
+                                    ));
+                                } else {
+                                    items.push(PopupMenuItem::item(
+                                        "Hide",
+                                        PopupAction::MinimizeApp(app_id.clone()),
+                                    ));
+                                }
                                 items.push(PopupMenuItem::separator());
                                 items.push(PopupMenuItem::item(
                                     if is_pinned { "Remove from Dock" } else { "Keep in Dock" },
@@ -4987,42 +5131,40 @@ impl ShellState {
                             }
                         }
                         DockAction::OpenTrash => {
-                            items.push(
-                                PopupMenuItem::item("Open Trash", PopupAction::LaunchExec("rage-files --trash".into()))
-                                    .with_icon(IconKind::Trash),
-                            );
+                            items.push(PopupMenuItem::item(
+                                "Open Trash",
+                                PopupAction::LaunchExec("rage-files --trash".into()),
+                            ));
                             let trash_empty = list_trash().map(|v| v.is_empty()).unwrap_or(true);
                             if trash_empty {
-                                items.push(PopupMenuItem::disabled("Empty Trash").with_icon(IconKind::Clear));
+                                items.push(PopupMenuItem::disabled("Empty Trash"));
                             } else {
-                                items.push(
-                                    PopupMenuItem::destructive("Empty Trash", PopupAction::EmptyTrash)
-                                        .with_icon(IconKind::Clear),
-                                );
+                                items.push(PopupMenuItem::destructive(
+                                    "Empty Trash",
+                                    PopupAction::EmptyTrash,
+                                ));
                             }
                         }
                         DockAction::Divider => {}
                     }
-                    items.push(PopupMenuItem::separator());
-                    items.push(
-                        PopupMenuItem::item(
-                            if self.dock_auto_hide { "Turn Hiding Off" } else { "Turn Hiding On" },
-                            PopupAction::ToggleDockAutoHide,
-                        )
-                        .with_icon(IconKind::Dock),
-                    );
-                    items.push(PopupMenuItem::item(
-                        if self.dock_magnify { "Turn Magnification Off" } else { "Turn Magnification On" },
-                        PopupAction::ToggleDockMagnify,
-                    ));
-                    let est_h: f32 = 12.0 + items.iter().map(|it| if it.is_separator { 10.0 } else { 26.0 }).sum::<f32>();
-                    let mx = slot_clone.rect.x + slot_clone.rect.w * 0.5 - 95.0;
-                    let my = dock_y_eff - 12.0 - est_h;
+                    let has_win_list = items
+                        .iter()
+                        .any(|it| matches!(it.action, PopupAction::FocusWindow(_)));
+                    let menu_w = if has_win_list { 230.0 } else { 200.0 };
+                    let est_h: f32 = 12.0 + items.iter().map(popup_item_height).sum::<f32>();
+                    let (anchor_cx, anchor_top_y, _) =
+                        mag_layout.slots.get(slot_idx).copied().unwrap_or((
+                            slot_clone.rect.x + slot_clone.rect.w * 0.5,
+                            dock_y_eff,
+                            slot_clone.rect.w,
+                        ));
+                    let mx = anchor_cx - menu_w * 0.5;
+                    let my = anchor_top_y.min(dock_y_eff) - 12.0 - est_h;
                     self.open_menu = Some(PopupMenu::new(
                         format!("dock:{}", slot_clone.tooltip),
                         mx,
                         my,
-                        190.0,
+                        menu_w,
                         self.output_size,
                         items,
                     ));
@@ -5032,6 +5174,33 @@ impl ShellState {
                         consumed: true,
                         ..Default::default()
                     };
+                }
+
+                if let DockAction::LaunchOrFocus { app_id, exec } = &slot_clone.action {
+                    if self.is_app_pinned(app_id) {
+                        self.dock_pressed_idx = Some(slot_idx);
+                        self.dock_drag = Some(DockDragState {
+                            app_id: app_id.clone(),
+                            exec: exec.clone(),
+                            slot_idx,
+                            start_x: px,
+                            start_y: py,
+                            cur_x: px,
+                            cur_y: py,
+                            active: false,
+                            will_unpin: false,
+                            was_running: slot_clone.running,
+                            icon: slot_clone.icon,
+                            desktop_icon: slot_clone.desktop_icon.clone(),
+                            tooltip: slot_clone.tooltip.clone(),
+                        });
+                        self.dock_dirty = true;
+                        self.blur_commit.increment();
+                        return ShellClickResult {
+                            consumed: true,
+                            ..Default::default()
+                        };
+                    }
                 }
 
                 self.dock_pressed_idx = Some(slot_idx);
@@ -5075,24 +5244,14 @@ impl ShellState {
                 }
             } else if is_right_click {
                 self.overlay = ActiveOverlay::None;
-                let items = vec![
-                    PopupMenuItem::item(
-                        if self.dock_auto_hide { "Turn Hiding Off" } else { "Turn Hiding On" },
-                        PopupAction::ToggleDockAutoHide,
-                    ),
-                    PopupMenuItem::item(
-                        if self.dock_magnify { "Turn Magnification Off" } else { "Turn Magnification On" },
-                        PopupAction::ToggleDockMagnify,
-                    ),
-                    PopupMenuItem::separator(),
-                    PopupMenuItem::item("Dock Settings...", PopupAction::LaunchExec("rage-settings".into())),
-                ];
-                let est_h: f32 = 12.0 + items.iter().map(|it| if it.is_separator { 10.0 } else { 26.0 }).sum::<f32>();
+                let items = self.build_dock_options_popup_items();
+                let menu_w = 210.0;
+                let est_h: f32 = 12.0 + items.iter().map(popup_item_height).sum::<f32>();
                 self.open_menu = Some(PopupMenu::new(
                     "dock:options",
-                    px - 95.0,
+                    px - menu_w * 0.5,
                     dock_y_eff - 12.0 - est_h,
-                    190.0,
+                    menu_w,
                     self.output_size,
                     items,
                 ));
@@ -5597,6 +5756,11 @@ impl ShellState {
             PopupAction::FocusApp(app_id) => ShellClickResult {
                 consumed: true,
                 focus_app_id: Some(app_id),
+                ..Default::default()
+            },
+            PopupAction::FocusWindow(key) => ShellClickResult {
+                consumed: true,
+                focus_window_key: Some(key),
                 ..Default::default()
             },
             PopupAction::MinimizeApp(app_id) => ShellClickResult {
@@ -6254,12 +6418,14 @@ impl ShellState {
         }
 
         if self.dock_dirty {
-            let hovered_dock_idx = if self.overlay == ActiveOverlay::None && self.open_menu.is_none() {
-                self.dock_slot_at(theme, self.ui.pointer_x, self.ui.pointer_y)
-                    .map(|(idx, _)| idx)
-            } else {
-                None
-            };
+            let drag_active = self.dock_drag.as_ref().is_some_and(|d| d.active);
+            let hovered_dock_idx =
+                if !drag_active && self.overlay == ActiveOverlay::None && self.open_menu.is_none() {
+                    self.dock_slot_at(theme, self.ui.pointer_x, self.ui.pointer_y)
+                        .map(|(idx, _)| idx)
+                } else {
+                    None
+                };
             let bounce_lifts = self.compute_bounce_lifts();
             self.dock_ui_buf = Some(render_dock_overlay_buffer_into(
                 &self.layout,
@@ -6955,11 +7121,74 @@ impl ShellState {
             }
         }
 
-        // Dock UI (lightweight overlay chrome -> GPU-cached icons -> dynamic frosted pill -> Drop Shadow)
+        // Dock UI (floating dragged icon -> lightweight overlay chrome -> GPU-cached icons -> dynamic frosted pill -> Drop Shadow)
         if !matches!(self.overlay, ActiveOverlay::Launcher | ActiveOverlay::Overview)
             && self.dock_hide_offset < (self.layout.dock.size.h as f32 + 18.0)
         {
             let hide_y = self.dock_hide_offset.round() as i32;
+            let mag_raster_px = (((theme.shell.dock_icon_size as f32 * 1.65) * (64.0 / 56.0)) * scale as f32)
+                .round()
+                .clamp(16.0, 512.0) as i32;
+            let mut active_icon_keys = Vec::with_capacity(self.dock_slots.len() + 1);
+            let active_drag = self.dock_drag.as_ref().filter(|d| d.active).cloned();
+            if let Some(drag) = &active_drag {
+                let drag_key = (
+                    format!(
+                        "{:?}|{}|{}",
+                        drag.icon,
+                        drag.desktop_icon.as_deref().unwrap_or(""),
+                        drag.tooltip
+                    ),
+                    mag_raster_px,
+                );
+                if !self.dock_icon_tex_cache.contains_key(&drag_key) {
+                    let temp_slot = DockSlot {
+                        rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+                        icon: drag.icon,
+                        desktop_icon: drag.desktop_icon.clone(),
+                        tooltip: drag.tooltip.clone(),
+                        running: drag.was_running,
+                        is_divider: false,
+                        action: DockAction::Divider,
+                    };
+                    let (px, rgba) = rasterize_dock_icon_rgba(&temp_slot, mag_raster_px);
+                    if let Ok(tex_buf) = TextureBuffer::from_memory(
+                        renderer,
+                        &rgba,
+                        Fourcc::Argb8888,
+                        (px, px),
+                        false,
+                        1,
+                        Transform::Normal,
+                        None,
+                    ) {
+                        self.dock_icon_tex_cache.insert(drag_key.clone(), tex_buf);
+                    }
+                }
+                if let Some(tex_buf) = self.dock_icon_tex_cache.get(&drag_key) {
+                    let float_sz =
+                        (theme.shell.dock_icon_size as f32 * (64.0 / 56.0) * 1.12)
+                            .round()
+                            .max(1.0) as i32;
+                    let float_x = drag.cur_x - float_sz as f32 * 0.5;
+                    let float_y = drag.cur_y - float_sz as f32 * 0.5;
+                    let alpha = if drag.will_unpin { 0.45 } else { 0.96 };
+                    out.push(ShellRenderElement::Tex(
+                        TextureRenderElement::from_texture_buffer(
+                            phys_pt(float_x as f64, float_y as f64),
+                            tex_buf,
+                            Some(alpha),
+                            Some(Rectangle::from_size(Size::from((
+                                mag_raster_px as f64,
+                                mag_raster_px as f64,
+                            )))),
+                            Some(Size::from((float_sz, float_sz))),
+                            Kind::Unspecified,
+                        ),
+                    ));
+                }
+                active_icon_keys.push(drag_key);
+            }
             if let Some(buf) = &self.dock_ui_buf {
                 if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
                     renderer,
@@ -6986,12 +7215,8 @@ impl ShellState {
                 &bounce_lifts,
                 self.dock_hide_offset,
             );
-            let mag_raster_px = (((theme.shell.dock_icon_size as f32 * 1.65) * (64.0 / 56.0)) * scale as f32)
-                .round()
-                .clamp(16.0, 512.0) as i32;
-            let mut active_icon_keys = Vec::with_capacity(self.dock_slots.len());
             for (idx, slot) in self.dock_slots.iter().enumerate() {
-                if slot.is_divider {
+                if slot.is_divider || active_drag.as_ref().is_some_and(|d| d.slot_idx == idx) {
                     continue;
                 }
                 let (cx, iy, size) = mag_layout.slots[idx];

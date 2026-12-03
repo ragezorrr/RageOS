@@ -2322,17 +2322,20 @@ fn spawn_tray_sync(wake: WakeSignal) -> mpsc::Receiver<Vec<TrayItem>> {
     std::thread::spawn(move || {
         let _ = futures_lite::future::block_on(async move {
             let conn = zbus::Connection::session().await?;
-            let mut connected_proxy = None;
-            for _ in 0..40 {
+            use futures_lite::StreamExt;
+
+            loop {
+                let mut connected_proxy = None;
                 for dest in ["org.kde.StatusNotifierWatcher", THEME_SERVICE] {
-                    if let Ok(proxy) = zbus::Proxy::new(
-                        &conn,
-                        dest,
-                        "/StatusNotifierWatcher",
-                        "org.kde.StatusNotifierWatcher",
-                    )
-                    .await
-                    {
+                    let Ok(builder) = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(&conn)
+                        .destination(dest)
+                        .and_then(|b| b.path("/StatusNotifierWatcher"))
+                        .and_then(|b| b.interface("org.kde.StatusNotifierWatcher"))
+                        .map(|b| b.cache_properties(zbus::proxy::CacheProperties::No))
+                    else {
+                        continue;
+                    };
+                    if let Ok(proxy) = builder.build().await {
                         if proxy
                             .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
                             .await
@@ -2343,50 +2346,94 @@ fn spawn_tray_sync(wake: WakeSignal) -> mpsc::Receiver<Vec<TrayItem>> {
                         }
                     }
                 }
-                if connected_proxy.is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(250));
-            }
-            let Some(proxy) = connected_proxy else {
-                return Ok::<(), zbus::Error>(());
-            };
-            let _ = proxy
-                .call_method(
-                    "RegisterStatusNotifierHost",
-                    &("org.rageos.StatusNotifierHost",),
-                )
-                .await;
-            if let Ok(items) = proxy
-                .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
-                .await
-            {
-                let resolved = resolve_tray_items(&conn, items).await;
-                if tx.send(resolved).is_ok() {
+                let Some(proxy) = connected_proxy else {
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                };
+                let _ = proxy
+                    .call_method(
+                        "RegisterStatusNotifierHost",
+                        &("org.rageos.StatusNotifierHost",),
+                    )
+                    .await;
+                if let Ok(items) = proxy
+                    .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
+                    .await
+                {
+                    let resolved = resolve_tray_items(&conn, items).await;
+                    if tx.send(resolved).is_err() {
+                        return Ok::<(), zbus::Error>(());
+                    }
                     wake.notify();
                 }
-            }
-            let mut stream = proxy.receive_all_signals().await?;
-            use futures_lite::StreamExt;
-            while let Some(msg) = stream.next().await {
-                let member = msg.header().member().map(|m| m.as_str().to_string());
-                if matches!(
-                    member.as_deref(),
-                    Some("StatusNotifierItemRegistered") | Some("StatusNotifierItemUnregistered")
-                ) {
+
+                let Ok(watcher_signals) = proxy.receive_all_signals().await else {
+                    std::thread::sleep(Duration::from_millis(500));
+                    continue;
+                };
+                let watcher_events = watcher_signals.filter_map(|msg| {
+                    let member = msg.header().member().map(|m| m.as_str().to_string())?;
+                    matches!(
+                        member.as_str(),
+                        "StatusNotifierItemRegistered" | "StatusNotifierItemUnregistered"
+                    )
+                    .then_some(member)
+                });
+                let item_rule = zbus::MatchRule::builder()
+                    .msg_type(zbus::message::Type::Signal)
+                    .interface("org.kde.StatusNotifierItem")
+                    .ok()
+                    .map(|b| b.build());
+                let item_events = if let Some(rule) = item_rule {
+                    zbus::MessageStream::for_match_rule(rule, &conn, Some(32))
+                        .await
+                        .ok()
+                        .map(|s| {
+                            s.filter_map(|res| {
+                                let msg = res.ok()?;
+                                let member =
+                                    msg.header().member().map(|m| m.as_str().to_string())?;
+                                matches!(
+                                    member.as_str(),
+                                    "NewIcon" | "NewAttentionIcon" | "NewTitle" | "NewStatus"
+                                )
+                                .then_some(member)
+                            })
+                            .boxed()
+                        })
+                } else {
+                    None
+                };
+
+                let mut events = match item_events {
+                    Some(item_stream) => futures_lite::stream::or(watcher_events.boxed(), item_stream).boxed(),
+                    None => watcher_events.boxed(),
+                };
+
+                while let Some(member) = events.next().await {
                     if let Ok(items) = proxy
                         .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
                         .await
                     {
-                        let resolved = resolve_tray_items(&conn, items).await;
+                        let expected_len = items.len();
+                        let mut resolved = resolve_tray_items(&conn, items.clone()).await;
+                        if member == "StatusNotifierItemRegistered" && resolved.len() < expected_len {
+                            std::thread::sleep(Duration::from_millis(120));
+                            if let Ok(retry_items) = proxy
+                                .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
+                                .await
+                            {
+                                resolved = resolve_tray_items(&conn, retry_items).await;
+                            }
+                        }
                         if tx.send(resolved).is_err() {
-                            break;
+                            return Ok::<(), zbus::Error>(());
                         }
                         wake.notify();
                     }
                 }
+                std::thread::sleep(Duration::from_millis(250));
             }
-            Ok::<(), zbus::Error>(())
         });
     });
     rx
