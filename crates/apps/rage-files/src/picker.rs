@@ -22,7 +22,24 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PickerMode {
     Open,
+    SelectDir,
     Save,
+}
+
+fn sanitize_accept_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '_' {
+            if chars.peek() == Some(&'_') {
+                out.push('_');
+                chars.next();
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out.trim().to_string()
 }
 
 pub(crate) fn filter_picker_items(
@@ -52,6 +69,7 @@ pub(crate) struct FilePickerApp {
     theme: RageTheme,
     mode: PickerMode,
     title: String,
+    accept_label: Option<String>,
     current_dir: PathBuf,
     bookmarks: Vec<PathBuf>,
     volumes: Vec<MountedVolume>,
@@ -88,6 +106,7 @@ impl FilePickerApp {
             .collect();
         let title_str = title.unwrap_or_else(|| match mode {
             PickerMode::Open => "Open File".into(),
+            PickerMode::SelectDir => "Select Folder".into(),
             PickerMode::Save => "Save File".into(),
         });
         let bookmarks = load_bookmarks_from(&bookmarks_config_path());
@@ -96,6 +115,7 @@ impl FilePickerApp {
             theme: RageTheme::default(),
             mode,
             title: title_str,
+            accept_label: None,
             current_dir: dir,
             bookmarks,
             volumes,
@@ -113,6 +133,21 @@ impl FilePickerApp {
         };
         app.reload();
         app
+    }
+
+    pub(crate) fn with_accept_label(mut self, label: Option<String>) -> Self {
+        self.accept_label = label
+            .map(|s| sanitize_accept_label(&s))
+            .filter(|s| !s.is_empty());
+        self
+    }
+
+    fn effective_selected_dir(&self) -> PathBuf {
+        self.selected_idx
+            .and_then(|i| self.entries.get(i))
+            .filter(|item| item.is_dir)
+            .map(|item| item.path.clone())
+            .unwrap_or_else(|| self.current_dir.clone())
     }
 
     fn sidebar_targets(&self) -> Vec<(String, IconKind, Option<PathBuf>)> {
@@ -147,7 +182,11 @@ impl FilePickerApp {
         self.selected_idx = None;
         self.scroll_row = 0;
         let raw = read_directory_sorted_opts(&self.current_dir, &self.search, false);
-        self.entries = filter_picker_items(raw, &self.filter_exts);
+        self.entries = if self.mode == PickerMode::SelectDir {
+            raw.into_iter().filter(|item| item.is_dir).collect()
+        } else {
+            filter_picker_items(raw, &self.filter_exts)
+        };
         let targets = self.sidebar_targets();
         self.sidebar_idx = targets
             .iter()
@@ -174,6 +213,7 @@ impl FilePickerApp {
                 }
                 item.path
             }
+            PickerMode::SelectDir => self.effective_selected_dir(),
             PickerMode::Save => {
                 let name = self.save_name.trim();
                 if name.is_empty() || name.contains('/') {
@@ -290,8 +330,14 @@ impl RageApp for FilePickerApp {
         ];
 
         let bot_y = ctx.height - 42.0;
-        let cancel_x = ctx.width - 178.0;
-        let ok_x = ctx.width - 96.0;
+        let ok_label: String = self.accept_label.clone().unwrap_or_else(|| match self.mode {
+            PickerMode::Open => "Open".into(),
+            PickerMode::SelectDir => "Select Folder".into(),
+            PickerMode::Save => "Save".into(),
+        });
+        let ok_w = (ok_label.chars().count() as f32 * 8.2 + 28.0).clamp(82.0, 176.0);
+        let ok_x = ctx.width - ok_w - 14.0;
+        let cancel_x = ok_x - 82.0;
         if self.mode == PickerMode::Save {
             widgets.push(Widget::TextInput {
                 rect: Rect::new(cx, bot_y, (cancel_x - cx - 10.0).max(120.0), 30.0),
@@ -300,9 +346,14 @@ impl RageApp for FilePickerApp {
                 placeholder: "File name...".into(),
             });
         } else {
+            let status_path = if self.mode == PickerMode::SelectDir {
+                self.effective_selected_dir()
+            } else {
+                self.current_dir.clone()
+            };
             widgets.push(Widget::Label {
                 rect: Rect::new(cx, bot_y + 6.0, (cancel_x - cx - 10.0).max(100.0), 20.0),
-                text: self.current_dir.display().to_string(),
+                text: status_path.display().to_string(),
                 size: 12.0,
                 secondary: true,
             });
@@ -317,13 +368,9 @@ impl RageApp for FilePickerApp {
             loading: false,
         });
         widgets.push(Widget::GlassButton {
-            rect: Rect::new(ok_x, bot_y, 82.0, 30.0),
+            rect: Rect::new(ok_x, bot_y, ok_w, 30.0),
             id: "pick_ok".into(),
-            label: match self.mode {
-                PickerMode::Open => "Open",
-                PickerMode::Save => "Save",
-            }
-            .into(),
+            label: ok_label,
             tint: Some(accent),
             icon: None,
             destructive: false,
@@ -392,6 +439,15 @@ impl RageApp for FilePickerApp {
             return false;
         }
         let Some(idx) = self.hit_row(px, py, width, height) else {
+            let sb_w = 196.0;
+            let top = self.theme.geometry.titlebar_height + 8.0;
+            let cx = sb_w + 12.0;
+            let cw = (width - cx - 14.0).max(200.0);
+            let list_y = top + 38.0;
+            let list_h = (height - list_y - 54.0).max(100.0);
+            if px >= cx && px <= cx + cw && py >= list_y && py <= list_y + list_h && self.selected_idx.take().is_some() {
+                return true;
+            }
             return false;
         };
         let Some(item) = self.entries.get(idx).cloned() else {
@@ -508,9 +564,11 @@ pub fn run_picker(
     default_name: Option<String>,
     filter: Option<String>,
     title: Option<String>,
+    accept_label: Option<String>,
 ) -> Result<Option<PathBuf>, Box<dyn std::error::Error>> {
     let chosen_out = Arc::new(Mutex::new(None));
-    let app = FilePickerApp::new(mode, start_dir, default_name, filter, title, chosen_out.clone());
+    let app = FilePickerApp::new(mode, start_dir, default_name, filter, title, chosen_out.clone())
+        .with_accept_label(accept_label);
     run_app(app, 740, 480)?;
     Ok(chosen_out.lock().ok().and_then(|g| g.clone()))
 }

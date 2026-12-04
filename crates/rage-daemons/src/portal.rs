@@ -248,43 +248,67 @@ fn extract_option_str(options: &HashMap<String, OwnedValue>, key: &str) -> Optio
         .map(ToString::to_string)
 }
 
+fn extract_option_bool(options: &HashMap<String, OwnedValue>, key: &str) -> Option<bool> {
+    options.get(key).and_then(|v| bool::try_from(v).ok())
+}
+
+fn build_picker_args(
+    flag: &str,
+    title: &str,
+    options: &HashMap<String, OwnedValue>,
+) -> Vec<String> {
+    let mut args = vec![flag.to_string()];
+    if !title.trim().is_empty() {
+        args.push("--title".to_string());
+        args.push(title.to_string());
+    }
+    if let Some(dir) = extract_option_cpath(options, "current_folder") {
+        args.push("--dir".to_string());
+        args.push(dir);
+    }
+    if let Some(name) = extract_option_str(options, "current_name") {
+        args.push("--name".to_string());
+        args.push(name);
+    }
+    if let Some(label) = extract_option_str(options, "accept_label") {
+        args.push("--accept-label".to_string());
+        args.push(label);
+    }
+    args
+}
+
 async fn invoke_rage_files_picker(
     flag: &'static str,
     title: String,
     options: HashMap<String, OwnedValue>,
 ) -> (u32, HashMap<String, OwnedValue>) {
-    let mut args = vec![flag.to_string()];
-    if !title.trim().is_empty() {
-        args.push("--title".to_string());
-        args.push(title);
-    }
-    if let Some(dir) = extract_option_cpath(&options, "current_folder") {
-        args.push("--dir".to_string());
-        args.push(dir);
-    }
-    if let Some(name) = extract_option_str(&options, "current_name") {
-        args.push("--name".to_string());
-        args.push(name);
-    }
+    let args = build_picker_args(flag, &title, &options);
 
-    let chosen = run_blocking(move || {
+    let chosen_lines = run_blocking(move || {
         let out = Command::new(resolve_rage_files_bin()).args(&args).output().ok()?;
         if !out.status.success() {
             return None;
         }
-        String::from_utf8(out.stdout)
-            .ok()
-            .map(|s| s.trim().to_string())
+        let paths: Vec<String> = String::from_utf8(out.stdout)
+            .ok()?
+            .lines()
+            .map(str::trim)
             .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .collect();
+        (!paths.is_empty()).then_some(paths)
     })
     .await;
 
-    let Some(path_str) = chosen else {
+    let Some(paths) = chosen_lines else {
         return (1, HashMap::new());
     };
-    let uri = encode_file_uri(Path::new(&path_str));
+    let uris: Vec<String> = paths
+        .into_iter()
+        .map(|p| encode_file_uri(Path::new(&p)))
+        .collect();
     let mut results = HashMap::new();
-    if let Ok(uris_val) = owned_from_value(Value::from(vec![uri])) {
+    if let Ok(uris_val) = owned_from_value(Value::from(uris)) {
         results.insert("uris".to_string(), uris_val);
     }
     (0, results)
@@ -303,7 +327,9 @@ impl PortalFileChooser {
         title: String,
         options: HashMap<String, OwnedValue>,
     ) -> (u32, HashMap<String, OwnedValue>) {
-        invoke_rage_files_picker("--pick-file", title, options).await
+        let is_dir = extract_option_bool(&options, "directory").unwrap_or(false);
+        let flag = if is_dir { "--pick-dir" } else { "--pick-file" };
+        invoke_rage_files_picker(flag, title, options).await
     }
 
     async fn save_file(
@@ -407,6 +433,32 @@ mod tests {
         assert_eq!(
             encode_file_uri(Path::new("/home/user/My Shot 1.png")),
             "file:///home/user/My%20Shot%201.png"
+        );
+    }
+
+    #[test]
+    fn builds_picker_args_with_directory_and_accept_label() {
+        let mut opts = HashMap::new();
+        opts.insert(
+            "directory".to_string(),
+            owned_from_value(Value::from(true)).unwrap(),
+        );
+        opts.insert(
+            "accept_label".to_string(),
+            owned_from_value(Value::from("_Add Folder")).unwrap(),
+        );
+        let is_dir = extract_option_bool(&opts, "directory").unwrap_or(false);
+        let flag = if is_dir { "--pick-dir" } else { "--pick-file" };
+        let args = build_picker_args(flag, "Add Folder", &opts);
+        assert_eq!(
+            args,
+            vec![
+                "--pick-dir",
+                "--title",
+                "Add Folder",
+                "--accept-label",
+                "_Add Folder"
+            ]
         );
     }
 }

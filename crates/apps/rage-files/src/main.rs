@@ -3918,17 +3918,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut picker_filter: Option<String> = None;
     let mut picker_name: Option<String> = None;
     let mut picker_title: Option<String> = None;
+    let mut picker_accept_label: Option<String> = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--trash" => start_in_trash = true,
             "--properties" => properties_path = args.next().map(PathBuf::from),
             "--pick-file" => pick_mode = Some(picker::PickerMode::Open),
+            "--pick-dir" => pick_mode = Some(picker::PickerMode::SelectDir),
             "--save-file" => pick_mode = Some(picker::PickerMode::Save),
             "--dir" => picker_dir = args.next().map(PathBuf::from),
             "--filter" => picker_filter = args.next(),
             "--name" => picker_name = args.next(),
             "--title" => picker_title = args.next(),
+            "--accept-label" => picker_accept_label = args.next(),
             _ if !arg.starts_with('-') && initial_path.is_none() => {
                 initial_path = Some(PathBuf::from(arg));
             }
@@ -3942,6 +3945,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             picker_name,
             picker_filter,
             picker_title,
+            picker_accept_label,
         )? {
             println!("{}", chosen.display());
         }
@@ -4598,6 +4602,35 @@ mod tests {
         );
         save_picker.confirm();
         assert_eq!(out.lock().unwrap().as_ref(), Some(&base.join("draft.md")));
+
+        // Directory picker filters to folders and selects current_dir when nothing is highlighted,
+        // or the selected subfolder when one is chosen.
+        let dir_out = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let mut dir_picker = picker::FilePickerApp::new(
+            picker::PickerMode::SelectDir,
+            Some(base.clone()),
+            None,
+            None,
+            None,
+            dir_out.clone(),
+        )
+        .with_accept_label(Some("_Add Folder".into()));
+        let widgets = dir_picker.view(&UiContext {
+            width: 740.0,
+            height: 480.0,
+            titlebar_height: 38.0,
+            titlebar_left_inset: 0.0,
+            titlebar_right_inset: 0.0,
+        });
+        assert!(widgets.iter().any(|w| matches!(w, Widget::GlassButton { id, label, .. } if id == "pick_ok" && label == "Add Folder")));
+        dir_picker.confirm();
+        assert_eq!(dir_out.lock().unwrap().as_ref(), Some(&base));
+
+        // Selecting row 0 ("sub") confirms `sub`
+        *dir_out.lock().unwrap() = None;
+        assert!(dir_picker.on_viewport_press(240.0, 96.0, 0x110, 740.0, 480.0));
+        dir_picker.confirm();
+        assert_eq!(dir_out.lock().unwrap().as_ref(), Some(&sub));
 
         let _ = fs::remove_dir_all(&base);
     }
