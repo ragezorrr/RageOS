@@ -700,7 +700,7 @@ fn parse_cli_args(args: &[String]) -> CliAction {
         }
         i += 1;
     }
-    CliAction::Capture("region")
+    CliAction::Capture("interactive")
 }
 
 fn main() {
@@ -721,7 +721,7 @@ mod tests {
 
     #[test]
     fn parses_cli_flags_and_edit_paths() {
-        assert_eq!(parse_cli_args(&[]), CliAction::Capture("region"));
+        assert_eq!(parse_cli_args(&[]), CliAction::Capture("interactive"));
         assert_eq!(parse_cli_args(&["--region".into()]), CliAction::Capture("region"));
         assert_eq!(parse_cli_args(&["--window".into()]), CliAction::Capture("window"));
         assert_eq!(parse_cli_args(&["--full".into()]), CliAction::Capture("fullscreen"));

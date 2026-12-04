@@ -274,6 +274,7 @@ pub struct RageState {
     pending_screenshot: Option<PendingScreenshot>,
     pending_display_mode: Option<(i32, i32)>,
     screenshot_hidden_windows: Vec<(Window, Point<i32, Logical>)>,
+    pub screenshot_dnd_path: Option<std::path::PathBuf>,
     polkit_rx: mpsc::Receiver<PolkitEvent>,
     polkit_result_tx: mpsc::Sender<(String, bool)>,
     polkit_result_rx: mpsc::Receiver<(String, bool)>,
@@ -483,6 +484,7 @@ impl RageState {
             pending_screenshot: None,
             pending_display_mode: None,
             screenshot_hidden_windows: Vec::new(),
+            screenshot_dnd_path: None,
             polkit_rx,
             polkit_result_tx,
             polkit_result_rx,
@@ -1624,6 +1626,10 @@ impl RageState {
         };
 
         match mode {
+            "interactive" => {
+                self.shell
+                    .begin_screenshot_interactive(resolved_path, include_pointer, from_app);
+            }
             "region" => {
                 self.shell.begin_screenshot_select_configured(
                     crate::shell::ScreenshotSelectMode::Region,

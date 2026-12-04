@@ -45,8 +45,9 @@ pub enum ActiveOverlay {
 /// Interactive capture target mode inside `ActiveOverlay::ScreenshotSelect`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScreenshotSelectMode {
-    Region,
+    Fullscreen,
     Window,
+    Region,
 }
 
 /// Destination policy chosen inside the compositor screenshot HUD.
@@ -80,7 +81,11 @@ pub struct ScreenshotSelectState {
     pub include_pointer: bool,
     pub delay_secs: u8,
     pub save_target: ScreenshotSaveTarget,
+    pub show_floating_thumbnail: bool,
+    pub remember_selection: bool,
     pub suppress_preview_card: bool,
+    pub options_open: bool,
+    pub hovered_option: Option<usize>,
     pub drag_start: Option<(f32, f32)>,
     pub drag_current: Option<(f32, f32)>,
     pub locked_rect: Option<Rect>,
@@ -191,6 +196,34 @@ pub struct CompletedScreenshotSelection {
     pub target_window_key: Option<u64>,
 }
 
+/// Persistent user preferences for the native interactive screenshot HUD.
+#[derive(Debug, Clone)]
+pub struct ScreenshotPrefs {
+    pub has_custom: bool,
+    pub last_mode: ScreenshotSelectMode,
+    pub last_region: Option<Rect>,
+    pub remember_selection: bool,
+    pub show_floating_thumbnail: bool,
+    pub delay_secs: u8,
+    pub include_pointer: bool,
+    pub save_target: ScreenshotSaveTarget,
+}
+
+impl Default for ScreenshotPrefs {
+    fn default() -> Self {
+        Self {
+            has_custom: false,
+            last_mode: ScreenshotSelectMode::Region,
+            last_region: None,
+            remember_selection: true,
+            show_floating_thumbnail: true,
+            delay_secs: 0,
+            include_pointer: false,
+            save_target: ScreenshotSaveTarget::FileAndClipboard,
+        }
+    }
+}
+
 /// Floating Quick Screenshot Preview Card shown after a global screenshot completes.
 #[derive(Debug, Clone)]
 pub struct ActiveScreenshotPreview {
@@ -200,6 +233,25 @@ pub struct ActiveScreenshotPreview {
     pub thumbnail: Option<PremulImage>,
     pub created_at: Instant,
     pub hovered: bool,
+}
+
+/// Active pointer drag state for dragging a screenshot thumbnail directly into apps.
+#[derive(Debug, Clone)]
+pub(crate) struct ScreenshotPreviewDrag {
+    pub path: PathBuf,
+    pub thumbnail: Option<PremulImage>,
+    pub start_x: f32,
+    pub start_y: f32,
+    pub cur_x: f32,
+    pub cur_y: f32,
+    pub active: bool,
+    pub accepted: bool,
+}
+
+/// Server-initiated Wayland DnD payload triggered when dragging the preview card thumbnail.
+#[derive(Debug, Clone)]
+pub struct ScreenshotDragRequest {
+    pub path: PathBuf,
 }
 
 /// Interactive PolicyKit password prompt state rendered over Liquid Glass.

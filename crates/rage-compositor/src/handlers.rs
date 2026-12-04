@@ -28,7 +28,10 @@ use smithay::{
     },
     output::Output,
     reexports::wayland_server::{
-        protocol::{wl_buffer, wl_output::WlOutput, wl_seat, wl_surface::WlSurface},
+        protocol::{
+            wl_buffer, wl_data_device_manager::DndAction, wl_output::WlOutput, wl_seat,
+            wl_surface::WlSurface,
+        },
         Client, Resource,
     },
     utils::{Logical, Point, Rectangle, Serial, Size},
@@ -48,8 +51,9 @@ use smithay::{
         seat::WaylandFocus,
         selection::{
             data_device::{
-                request_data_device_client_selection, set_data_device_selection,
+                request_data_device_client_selection, set_data_device_selection, start_dnd,
                 ClientDndGrabHandler, DataDeviceHandler, DataDeviceState, ServerDndGrabHandler,
+                SourceMetadata,
             },
             primary_selection::{PrimarySelectionHandler, PrimarySelectionState},
             wlr_data_control::{DataControlHandler, DataControlState},
@@ -1061,7 +1065,40 @@ delegate_data_control!(RageState);
 
 impl ClientDndGrabHandler for RageState {}
 impl ServerDndGrabHandler for RageState {
-    fn send(&mut self, _mime_type: String, _fd: OwnedFd, _seat: Seat<Self>) {}
+    fn accept(&mut self, mime_type: Option<String>, _seat: Seat<Self>) {
+        self.shell.set_screenshot_dnd_accepted(mime_type.is_some());
+    }
+
+    fn dropped(&mut self, _seat: Seat<Self>) {
+        self.shell.finish_screenshot_preview_drag(true);
+    }
+
+    fn cancelled(&mut self, _seat: Seat<Self>) {
+        self.shell.finish_screenshot_preview_drag(false);
+        self.screenshot_dnd_path = None;
+    }
+
+    fn finished(&mut self, _seat: Seat<Self>) {
+        self.screenshot_dnd_path = None;
+    }
+
+    fn send(&mut self, mime_type: String, fd: OwnedFd, _seat: Seat<Self>) {
+        let Some(path) = self.screenshot_dnd_path.clone() else {
+            return;
+        };
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let mut file = std::fs::File::from(fd);
+            if mime_type == "text/uri-list" {
+                let uri = rage_ui::encode_file_uri_list(&[path]);
+                let _ = file.write_all(uri.as_bytes());
+            } else if mime_type == "image/png" {
+                if let Ok(bytes) = std::fs::read(&path) {
+                    let _ = file.write_all(&bytes);
+                }
+            }
+        });
+    }
 }
 
 impl OutputHandler for RageState {}
@@ -1593,6 +1630,53 @@ impl RageState {
         }
     }
 
+    fn start_screenshot_preview_dnd(
+        &mut self,
+        pointer: &PointerHandle<Self>,
+        path: std::path::PathBuf,
+        pos: Point<f64, Logical>,
+        time: u32,
+        serial: Serial,
+    ) {
+        if !path.is_file() {
+            self.shell.finish_screenshot_preview_drag(false);
+            return;
+        }
+        self.screenshot_dnd_path = Some(path);
+        self.shell_pointer_capture = false;
+        self.clear_ssd_hover();
+        let dh = self.display_handle.clone();
+        let seat = self.seat.clone();
+        start_dnd(
+            &dh,
+            &seat,
+            self,
+            serial,
+            Some(GrabStartData {
+                focus: None,
+                button: 0x110,
+                location: pos,
+            }),
+            None,
+            SourceMetadata {
+                mime_types: vec!["text/uri-list".into(), "image/png".into()],
+                dnd_action: DndAction::Copy,
+            },
+        );
+        self.pointer_location = pos;
+        let under = self.surface_under(pos).map(|(s, l)| (s, l.to_f64()));
+        pointer.motion(
+            self,
+            under,
+            &MotionEvent {
+                location: pos,
+                serial,
+                time,
+            },
+        );
+        pointer.frame(self);
+    }
+
     /// Routes pointer motion uniformly across backends while isolating overlays, panels, and LockScreen.
     pub fn dispatch_pointer_motion(
         &mut self,
@@ -1625,6 +1709,9 @@ impl RageState {
                 None => self.shell.update_screenshot_hovered_window(None, None, None),
             }
         }
+        if self.shell.is_screenshot_dnd_active() {
+            self.shell.update_screenshot_dnd_pos(pos.x as f32, pos.y as f32);
+        }
         let panels_hidden = self.has_fullscreen_window();
         let captured = !pointer.is_grabbed()
             && (self
@@ -1632,6 +1719,10 @@ impl RageState {
                 .handle_pointer_motion(pos.x as f32, pos.y as f32, &self.theme, panels_hidden)
                 || self.session_locked);
         if captured {
+            if let Some(req) = self.shell.take_pending_screenshot_dnd() {
+                self.start_screenshot_preview_dnd(pointer, req.path, pos, time, serial);
+                return;
+            }
             self.clear_ssd_hover();
             pointer.motion(
                 self,
@@ -1764,12 +1855,20 @@ impl RageState {
             }
         }
 
+        if self.shell.is_screenshot_dnd_active() {
+            self.shell
+                .update_screenshot_dnd_pos(effective_pos.x as f32, effective_pos.y as f32);
+        }
         let panels_hidden = self.has_fullscreen_window();
         let captured = !pointer.is_grabbed()
             && self
                 .shell
                 .handle_pointer_motion(effective_pos.x as f32, effective_pos.y as f32, &self.theme, panels_hidden);
         if captured {
+            if let Some(req) = self.shell.take_pending_screenshot_dnd() {
+                self.start_screenshot_preview_dnd(pointer, req.path, effective_pos, time, serial);
+                return;
+            }
             self.dispatch_pointer_motion(pointer, effective_pos, time, serial);
             return;
         }
@@ -1975,16 +2074,18 @@ impl RageState {
                 }
             }
         } else if state == ButtonState::Released {
-            let mut theme = self.theme.clone();
-            let release_click = self.shell.handle_pointer_release(&mut theme);
-            self.theme = theme;
-            if let Some(click) = release_click {
-                self.apply_shell_click(click, serial, socket_name);
-            }
-            self.flush_screenshot_selection(serial);
-            if self.session_locked || (self.shell_pointer_capture && !pointer.is_grabbed()) {
-                self.shell_pointer_capture = false;
-                return;
+            if !(pointer.is_grabbed() && self.shell.is_screenshot_dnd_active()) {
+                let mut theme = self.theme.clone();
+                let release_click = self.shell.handle_pointer_release(&mut theme);
+                self.theme = theme;
+                if let Some(click) = release_click {
+                    self.apply_shell_click(click, serial, socket_name);
+                }
+                self.flush_screenshot_selection(serial);
+                if self.session_locked || (self.shell_pointer_capture && !pointer.is_grabbed()) {
+                    self.shell_pointer_capture = false;
+                    return;
+                }
             }
         }
         pointer.button(

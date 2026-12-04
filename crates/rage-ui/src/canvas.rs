@@ -1763,10 +1763,10 @@ impl<'a> Canvas<'a> {
         if img.width <= 0 || img.height <= 0 || dw <= 0.0 || dh <= 0.0 || opacity <= 0.001 {
             return;
         }
-        let min_x = (dx.floor() as i32).max(self.clip.0);
-        let min_y = (dy.floor() as i32).max(self.clip.1);
-        let max_x = ((dx + dw).ceil() as i32).min(self.clip.2);
-        let max_y = ((dy + dh).ceil() as i32).min(self.clip.3);
+        let min_x = (dx.floor() as i32).max(self.clip.0).max(0);
+        let min_y = (dy.floor() as i32).max(self.clip.1).max(0);
+        let max_x = ((dx + dw).ceil() as i32).min(self.clip.2).min(self.width);
+        let max_y = ((dy + dh).ceil() as i32).min(self.clip.3).min(self.height);
         if min_x >= max_x || min_y >= max_y {
             return;
         }
@@ -1781,10 +1781,10 @@ impl<'a> Canvas<'a> {
         let oy = dy.round() as i32;
 
         if same_size {
-            let y0 = oy.max(self.clip.1);
-            let y1 = (oy + img.height).min(self.clip.3);
-            let x0 = ox.max(self.clip.0);
-            let x1 = (ox + img.width).min(self.clip.2);
+            let y0 = oy.max(self.clip.1).max(0);
+            let y1 = (oy + img.height).min(self.clip.3).min(self.height);
+            let x0 = ox.max(self.clip.0).max(0);
+            let x1 = (ox + img.width).min(self.clip.2).min(self.width);
             for py in y0..y1 {
                 let sy = (py - oy) as usize;
                 for px in x0..x1 {
@@ -1816,17 +1816,18 @@ impl<'a> Canvas<'a> {
         let max_x_src = (img.width - 1) as f32;
         let max_y_src = (img.height - 1) as f32;
         let img_w = img.width as usize;
-        for py in min_y..=max_y {
+        let img_h = img.height as usize;
+        for py in min_y..max_y {
             let v = (((py as f32 + 0.5) - dy) / dh * img.height as f32 - 0.5).clamp(0.0, max_y_src);
-            let y0 = v.floor() as usize;
-            let y1 = (y0 + 1).min(img.height as usize - 1);
+            let y0 = (v.floor() as usize).min(img_h - 1);
+            let y1 = (y0 + 1).min(img_h - 1);
             let fy = v - y0 as f32;
             let row0 = y0 * img_w;
             let row1 = y1 * img_w;
-            for px in min_x..=max_x {
+            for px in min_x..max_x {
                 let u = (((px as f32 + 0.5) - dx) / dw * img.width as f32 - 0.5).clamp(0.0, max_x_src);
-                let x0 = u.floor() as usize;
-                let x1 = (x0 + 1).min(img.width as usize - 1);
+                let x0 = (u.floor() as usize).min(img_w - 1);
+                let x1 = (x0 + 1).min(img_w - 1);
                 let fx = u - x0 as f32;
                 let w00 = (1.0 - fx) * (1.0 - fy);
                 let w10 = fx * (1.0 - fy);
@@ -2805,5 +2806,22 @@ mod tests {
         // Pixels outside spread + 2 remain completely transparent
         assert_eq!(px_a(2, 2), 0);
         assert_eq!(px_a(94, 48), 0);
+    }
+
+    #[test]
+    fn blit_premul_bgra_edge_to_edge_scaled_does_not_panic() {
+        let src = PremulImage {
+            width: 552,
+            height: 268,
+            data: vec![255u8; 552 * 268 * 4],
+        };
+        let (w, h) = (276, 134);
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        {
+            let mut c = Canvas::new(w, h, &mut buf);
+            c.blit_premul_bgra(0.0, 0.0, w as f32, h as f32, &src, 1.0);
+            c.blit_premul_bgra(-4.3, -2.7, w as f32 + 12.4, h as f32 + 9.8, &src, 0.9);
+        }
+        assert_eq!(buf[((h - 1) * w + (w - 1)) as usize * 4 + 3], 255);
     }
 }

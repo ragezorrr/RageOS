@@ -849,7 +849,7 @@ use super::workers::parse_nmcli_wifi_list;
     }
 
     #[test]
-    fn screenshot_select_hud_buttons_and_preview_card_actions_work() {
+    fn screenshot_select_hud_buttons_options_and_preview_drag_work() {
         let mut theme = RageTheme::default();
         let mut shell = ShellState::new(&theme);
         shell.begin_screenshot_select(
@@ -860,60 +860,114 @@ use super::workers::parse_nmcli_wifi_list;
         let wf = shell.output_size.w as f32;
         let hf = shell.output_size.h as f32;
         let tb = ScreenshotToolbarRegions::compute(wf, hf);
+        assert!(tb.close_pill.x > tb.bar.x + tb.bar.w);
 
-        // Toggle save target button (FileAndClipboard -> ClipboardOnly) & pointer toggle.
-        let p1 = shell.handle_pointer_press_masked(
-            tb.target_btn.x + 6.0,
-            tb.target_btn.y + 6.0,
+        // Open Options popover menu over the toolbar and toggle ClipboardOnly + Show Mouse Pointer.
+        let open_opt = shell.handle_pointer_press_masked(
+            tb.options_btn.x + 8.0,
+            tb.options_btn.y + 8.0,
             false,
             &mut theme,
             false,
         );
-        assert!(p1.consumed);
-        let p2 = shell.handle_pointer_press_masked(
-            tb.pointer_btn.x + 6.0,
-            tb.pointer_btn.y + 6.0,
-            false,
-            &mut theme,
-            false,
-        );
-        assert!(p2.consumed);
-        let sel = shell.screenshot_select.as_ref().unwrap();
-        assert_eq!(sel.save_target, ScreenshotSaveTarget::ClipboardOnly);
-        assert!(sel.include_pointer);
+        assert!(open_opt.consumed);
+        assert!(shell.screenshot_select.as_ref().unwrap().options_open);
 
-        // Fullscreen button commits immediately when delay == 0.
-        shell.handle_pointer_press_masked(
-            tb.fullscreen_btn.x + 6.0,
-            tb.fullscreen_btn.y + 6.0,
-            false,
-            &mut theme,
-            false,
+        let menu = ScreenshotOptionsMenu::compute(
+            wf,
+            &tb,
+            shell.screenshot_select.as_ref().unwrap(),
         );
+        let clip_row = menu
+            .entries
+            .iter()
+            .find(|e| e.action == Some(ScreenshotOptionAction::SaveTarget(ScreenshotSaveTarget::ClipboardOnly)))
+            .unwrap();
+        let ptr_row = menu
+            .entries
+            .iter()
+            .find(|e| e.action == Some(ScreenshotOptionAction::ToggleShowPointer))
+            .unwrap();
+
+        assert!(shell
+            .handle_pointer_press_masked(clip_row.row_rect.x + 12.0, clip_row.row_rect.y + 8.0, false, &mut theme, false)
+            .consumed);
+        assert!(shell
+            .handle_pointer_press_masked(ptr_row.row_rect.x + 12.0, ptr_row.row_rect.y + 8.0, false, &mut theme, false)
+            .consumed);
+
+        // Switch mode to Screen (Fullscreen) via segmented pill, then click Capture.
+        assert!(shell
+            .handle_pointer_press_masked(tb.fullscreen_btn.x + 8.0, tb.fullscreen_btn.y + 8.0, false, &mut theme, false)
+            .consumed);
+        assert!(shell
+            .handle_pointer_press_masked(tb.capture_btn.x + 8.0, tb.capture_btn.y + 8.0, false, &mut theme, false)
+            .consumed);
         let done = shell.take_completed_screenshot().expect("fullscreen capture");
         assert_eq!(done.crop, None);
         assert_eq!(done.save_target, ScreenshotSaveTarget::ClipboardOnly);
         assert!(done.include_pointer);
 
-        // Open Quick Screenshot Preview Card and click Edit -> launches `--edit <path>`.
+        // Short click on Quick Preview thumbnail (<6px) still opens `--edit <path>`.
         let shot_path = std::env::temp_dir().join("rage_shot_preview_test.png");
         shell.show_screenshot_preview(shot_path.clone(), true);
         let card = shell.screenshot_preview_rect();
         let reg = ScreenshotPreviewRegions::compute(card);
-        let click = shell.handle_pointer_press_masked(
-            reg.edit_btn.x + 6.0,
-            reg.edit_btn.y + 6.0,
+        let p = shell.handle_pointer_press_masked(
+            reg.thumb.x + 20.0,
+            reg.thumb.y + 20.0,
             false,
             &mut theme,
             false,
         );
-        assert!(click.consumed);
+        assert!(p.consumed);
+        let click = shell
+            .handle_pointer_release(&mut theme)
+            .expect("short click release should launch editor");
         assert_eq!(
             click.launch_args,
             Some((
                 "rage-screenshot".into(),
                 vec!["--edit".into(), shot_path.to_string_lossy().into_owned()],
             ))
+        );
+
+        // Dragging >= 6px from thumbnail triggers compositor Wayland DnD request & floating ghost.
+        shell.show_screenshot_preview(shot_path.clone(), true);
+        assert!(shell
+            .handle_pointer_press_masked(reg.thumb.x + 20.0, reg.thumb.y + 20.0, false, &mut theme, false)
+            .consumed);
+        assert!(shell.handle_pointer_motion(reg.thumb.x + 48.0, reg.thumb.y + 24.0, &theme, false));
+        let dnd_req = shell
+            .take_pending_screenshot_dnd()
+            .expect("drag past threshold should emit DnD start request");
+        assert_eq!(dnd_req.path, shot_path);
+        assert!(shell.is_screenshot_dnd_active());
+        assert_eq!(
+            shell.effective_cursor_shape(&theme, &CursorImageStatus::default_named(), false),
+            Some(CursorShape::Grabbing)
+        );
+        shell.set_screenshot_dnd_accepted(true);
+        shell.finish_screenshot_preview_drag(true);
+        assert!(!shell.is_screenshot_dnd_active());
+    }
+
+    #[test]
+    fn screenshot_remember_last_region_restores_across_sessions() {
+        let mut theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.begin_screenshot_interactive("s1.png".into(), false, false);
+        assert!(shell.handle_pointer_press_masked(100.0, 120.0, false, &mut theme, false).consumed);
+        assert!(shell.handle_pointer_motion(360.0, 320.0, &theme, false));
+        shell.handle_pointer_release(&mut theme);
+        assert!(shell.handle_overlay_key(keysyms::KEY_Return.into(), None));
+        let first = shell.take_completed_screenshot().expect("first shot");
+        assert_eq!(first.crop, Some(Rect::new(100.0, 120.0, 260.0, 200.0)));
+
+        shell.begin_screenshot_interactive("s2.png".into(), false, false);
+        assert_eq!(
+            shell.screenshot_select.as_ref().and_then(|s| s.locked_rect),
+            Some(Rect::new(100.0, 120.0, 260.0, 200.0))
         );
     }
 

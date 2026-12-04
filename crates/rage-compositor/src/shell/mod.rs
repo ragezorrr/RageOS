@@ -54,12 +54,13 @@ use crate::{
         compute_dock_mag_layout, compute_notification_body_and_height, format_relative_notif_time,
         hit_test_region_handle, rasterize_dock_icon_rgba, region_capture_pill_rect,
         render_dock_overlay_buffer_into, render_notification_toast, render_osd_capsule,
-        render_overlay_buffer, render_popup_menu_buffer, render_screenshot_hud_buffer,
+        render_overlay_buffer, render_popup_menu_buffer, render_screenshot_dnd_ghost,
+        render_screenshot_hud_buffer, render_screenshot_options_buffer,
         render_screenshot_preview_card, render_screenshot_select_badges, render_topbar_buffer_into,
         screenshot_hud_hover_index, ControlCenterRegions, LauncherGridMetrics, NcRegionEntry,
-        NotificationCenterRegions, PolkitDialogRegions, ScreenshotPreviewRegions,
-        ScreenshotToolbarRegions, ToastHitRegions, TopBarRegions, DOCK_HORIZ_OVERHANG,
-        DOCK_TOOLTIP_HEADROOM, TOAST_WIDTH,
+        NotificationCenterRegions, PolkitDialogRegions, ScreenshotOptionAction,
+        ScreenshotOptionsMenu, ScreenshotPreviewRegions, ScreenshotToolbarRegions, ToastHitRegions,
+        TopBarRegions, DOCK_HORIZ_OVERHANG, DOCK_TOOLTIP_HEADROOM, TOAST_WIDTH,
     },
     state::WakeSignal,
     wm_ui::{
@@ -145,6 +146,9 @@ pub struct ShellState {
     snap_preview_id: Id,
     toast_ids: Vec<Id>,
     screenshot_preview_id: Id,
+    screenshot_bar_id: Id,
+    screenshot_close_id: Id,
+    screenshot_options_id: Id,
     wallpaper_elem: Option<PixelShaderElement>,
     wallpaper_buf: Option<MemoryRenderBuffer>,
     wallpaper_loaded_key: (String, Size<i32, Logical>, bool, u8, u16, bool, bool),
@@ -159,6 +163,9 @@ pub struct ShellState {
     osd_shadow_elem: Option<CachedShadowElem>,
     toast_shadow_elems: Vec<Option<CachedShadowElem>>,
     screenshot_preview_shadow_elem: Option<CachedShadowElem>,
+    screenshot_bar_shadow_elem: Option<CachedShadowElem>,
+    screenshot_close_shadow_elem: Option<CachedShadowElem>,
+    screenshot_options_shadow_elem: Option<CachedShadowElem>,
     switcher_shadow_elem: Option<CachedShadowElem>,
     clipboard_shadow_elem: Option<CachedShadowElem>,
     not_resp_shadow_elem: Option<CachedShadowElem>,
@@ -184,9 +191,12 @@ pub struct ShellState {
     overlay_ui_buf: Option<(Rect, MemoryRenderBuffer)>,
     screenshot_hud_buf: Option<(Rect, MemoryRenderBuffer)>,
     screenshot_cap_buf: Option<(Rect, MemoryRenderBuffer)>,
+    screenshot_options_buf: Option<(Rect, MemoryRenderBuffer)>,
     screenshot_hud_key: [i32; 11],
     screenshot_veil_key: [i32; 11],
     screenshot_veil_dirty: bool,
+    screenshot_options_dirty: bool,
+    screenshot_prefs: ScreenshotPrefs,
     cursor_theme: CursorTheme,
     pub ssd_cursor_override: Option<CursorShape>,
     apps_fingerprint: u64,
@@ -209,6 +219,9 @@ pub struct ShellState {
     osd_buf: Option<(Rect, MemoryRenderBuffer)>,
     screenshot_preview: Option<ActiveScreenshotPreview>,
     screenshot_preview_buf: Option<(Rect, MemoryRenderBuffer)>,
+    screenshot_preview_drag: Option<ScreenshotPreviewDrag>,
+    pending_screenshot_dnd: Option<ScreenshotDragRequest>,
+    screenshot_dnd_ghost_buf: Option<(Rect, MemoryRenderBuffer)>,
     topbar_regions: Option<TopBarRegions>,
     dock_mag_ramp: f32,
     dock_mag_target: f32,
@@ -491,6 +504,9 @@ impl ShellState {
             snap_preview_id: Id::new(),
             toast_ids: (0..6).map(|_| Id::new()).collect(),
             screenshot_preview_id: Id::new(),
+            screenshot_bar_id: Id::new(),
+            screenshot_close_id: Id::new(),
+            screenshot_options_id: Id::new(),
             wallpaper_elem: None,
             wallpaper_buf: None,
             wallpaper_loaded_key: (String::new(), Size::from((0, 0)), false, 0, 100, false, true),
@@ -505,6 +521,9 @@ impl ShellState {
             osd_shadow_elem: None,
             toast_shadow_elems: Vec::new(),
             screenshot_preview_shadow_elem: None,
+            screenshot_bar_shadow_elem: None,
+            screenshot_close_shadow_elem: None,
+            screenshot_options_shadow_elem: None,
             switcher_shadow_elem: None,
             clipboard_shadow_elem: None,
             not_resp_shadow_elem: None,
@@ -530,9 +549,12 @@ impl ShellState {
             overlay_ui_buf: None,
             screenshot_hud_buf: None,
             screenshot_cap_buf: None,
+            screenshot_options_buf: None,
             screenshot_hud_key: [0; 11],
             screenshot_veil_key: [0; 11],
             screenshot_veil_dirty: false,
+            screenshot_options_dirty: false,
+            screenshot_prefs: ScreenshotPrefs::default(),
             cursor_theme: CursorTheme::new(),
             ssd_cursor_override: None,
             apps_fingerprint,
@@ -555,6 +577,9 @@ impl ShellState {
             osd_buf: None,
             screenshot_preview: None,
             screenshot_preview_buf: None,
+            screenshot_preview_drag: None,
+            pending_screenshot_dnd: None,
+            screenshot_dnd_ghost_buf: None,
             topbar_regions: None,
             dock_mag_ramp: 0.0,
             dock_mag_target: 0.0,
@@ -961,6 +986,45 @@ impl ShellState {
         );
     }
 
+    /// Starts interactive screenshot selection using remembered mode and HUD options.
+    pub fn begin_screenshot_interactive(
+        &mut self,
+        dest_path: String,
+        include_pointer: bool,
+        suppress_preview_card: bool,
+    ) {
+        let mode = if !suppress_preview_card && self.screenshot_prefs.has_custom {
+            self.screenshot_prefs.last_mode
+        } else {
+            ScreenshotSelectMode::Region
+        };
+        let ptr = if !suppress_preview_card && self.screenshot_prefs.has_custom {
+            self.screenshot_prefs.include_pointer
+        } else {
+            include_pointer
+        };
+        let delay = if !suppress_preview_card && self.screenshot_prefs.has_custom {
+            self.screenshot_prefs.delay_secs
+        } else {
+            0
+        };
+        let save_target = if suppress_preview_card {
+            ScreenshotSaveTarget::FileOnly
+        } else if self.screenshot_prefs.has_custom {
+            self.screenshot_prefs.save_target
+        } else {
+            ScreenshotSaveTarget::FileAndClipboard
+        };
+        self.begin_screenshot_select_configured(
+            mode,
+            dest_path,
+            ptr,
+            delay,
+            save_target,
+            suppress_preview_card,
+        );
+    }
+
     /// Starts native Region / Window screenshot selection with explicit timer, destination and preview policy.
     pub fn begin_screenshot_select_configured(
         &mut self,
@@ -979,16 +1043,42 @@ impl ShellState {
         self.completed_screenshot = None;
         self.screenshot_cancelled = false;
         self.dismiss_screenshot_preview();
+        let show_floating_thumbnail = if suppress_preview_card {
+            false
+        } else if self.screenshot_prefs.has_custom {
+            self.screenshot_prefs.show_floating_thumbnail
+        } else {
+            true
+        };
+        let remember_selection = if !suppress_preview_card && self.screenshot_prefs.has_custom {
+            self.screenshot_prefs.remember_selection
+        } else {
+            true
+        };
+        let wf = self.output_size.w.max(1) as f32;
+        let hf = self.output_size.h.max(1) as f32;
+        let locked_rect = if mode == ScreenshotSelectMode::Region
+            && !suppress_preview_card
+            && remember_selection
+        {
+            clamp_remembered_region(self.screenshot_prefs.last_region, wf, hf)
+        } else {
+            None
+        };
         self.screenshot_select = Some(ScreenshotSelectState {
             mode,
             dest_path,
             include_pointer,
             delay_secs,
             save_target,
+            show_floating_thumbnail,
+            remember_selection,
             suppress_preview_card,
+            options_open: false,
+            hovered_option: None,
             drag_start: None,
             drag_current: None,
-            locked_rect: None,
+            locked_rect,
             active_handle: None,
             hovered_handle: None,
             last_box_click: None,
@@ -1001,7 +1091,9 @@ impl ShellState {
             countdown_window_key: None,
         });
         self.overlay = ActiveOverlay::ScreenshotSelect;
+        self.screenshot_options_dirty = false;
         self.overlay_dirty = true;
+        self.screenshot_veil_dirty = true;
         self.ui_dirty = true;
     }
 
@@ -1033,6 +1125,8 @@ impl ShellState {
     pub fn cancel_screenshot_select(&mut self) {
         if self.overlay == ActiveOverlay::ScreenshotSelect || self.screenshot_select.is_some() {
             self.screenshot_select = None;
+            self.screenshot_options_buf = None;
+            self.screenshot_options_dirty = false;
             if self.overlay == ActiveOverlay::ScreenshotSelect {
                 self.overlay = ActiveOverlay::None;
             }
@@ -1064,20 +1158,71 @@ impl ShellState {
 
     fn commit_screenshot_select(&mut self, crop: Option<Rect>, target_window_key: Option<u64>) {
         if let Some(sel) = self.screenshot_select.take() {
+            if !sel.suppress_preview_card {
+                self.screenshot_prefs.has_custom = true;
+                self.screenshot_prefs.last_mode = sel.mode;
+                self.screenshot_prefs.delay_secs = sel.delay_secs;
+                self.screenshot_prefs.include_pointer = sel.include_pointer;
+                self.screenshot_prefs.save_target = sel.save_target;
+                self.screenshot_prefs.show_floating_thumbnail = sel.show_floating_thumbnail;
+                self.screenshot_prefs.remember_selection = sel.remember_selection;
+                if sel.mode == ScreenshotSelectMode::Region {
+                    self.screenshot_prefs.last_region = if sel.remember_selection {
+                        crop
+                    } else {
+                        None
+                    };
+                }
+            }
             self.completed_screenshot = Some(CompletedScreenshotSelection {
                 path: sel.dest_path,
                 crop,
                 include_pointer: sel.include_pointer,
                 save_target: sel.save_target,
-                suppress_preview_card: sel.suppress_preview_card,
+                suppress_preview_card: sel.suppress_preview_card || !sel.show_floating_thumbnail,
                 target_window_key,
             });
         }
         if self.overlay == ActiveOverlay::ScreenshotSelect {
             self.overlay = ActiveOverlay::None;
         }
+        self.screenshot_options_buf = None;
+        self.screenshot_options_dirty = false;
         self.overlay_dirty = true;
         self.ui_dirty = true;
+    }
+
+    fn apply_screenshot_option(&mut self, action: ScreenshotOptionAction) {
+        let Some(sel) = &mut self.screenshot_select else {
+            return;
+        };
+        match action {
+            ScreenshotOptionAction::SaveTarget(t) => sel.save_target = t,
+            ScreenshotOptionAction::Timer(d) => sel.delay_secs = d,
+            ScreenshotOptionAction::ToggleFloatingThumbnail => {
+                sel.show_floating_thumbnail = !sel.show_floating_thumbnail;
+            }
+            ScreenshotOptionAction::ToggleRememberSelection => {
+                sel.remember_selection = !sel.remember_selection;
+                if !sel.remember_selection {
+                    self.screenshot_prefs.last_region = None;
+                }
+            }
+            ScreenshotOptionAction::ToggleShowPointer => {
+                sel.include_pointer = !sel.include_pointer;
+            }
+        }
+        if !sel.suppress_preview_card {
+            self.screenshot_prefs.has_custom = true;
+            self.screenshot_prefs.delay_secs = sel.delay_secs;
+            self.screenshot_prefs.include_pointer = sel.include_pointer;
+            self.screenshot_prefs.save_target = sel.save_target;
+            self.screenshot_prefs.show_floating_thumbnail = sel.show_floating_thumbnail;
+            self.screenshot_prefs.remember_selection = sel.remember_selection;
+        }
+        self.screenshot_options_dirty = true;
+        self.screenshot_veil_dirty = true;
+        self.overlay_dirty = true;
     }
 
     pub fn take_completed_screenshot(&mut self) -> Option<CompletedScreenshotSelection> {
@@ -1132,11 +1277,58 @@ impl ShellState {
 
     /// Dismisses the Quick Screenshot Preview Card cleanly.
     pub fn dismiss_screenshot_preview(&mut self) {
+        self.screenshot_preview_drag = None;
+        self.pending_screenshot_dnd = None;
+        self.screenshot_dnd_ghost_buf = None;
         if self.screenshot_preview.take().is_some() {
             self.screenshot_preview_buf = None;
             self.screenshot_preview_shadow_elem = None;
             self.screenshot_preview_dirty = false;
             self.backdrop_dirty = true;
+            self.ui_dirty = true;
+        }
+    }
+
+    /// Takes a pending Wayland DnD start request triggered by dragging the Quick Preview Card thumbnail.
+    pub fn take_pending_screenshot_dnd(&mut self) -> Option<ScreenshotDragRequest> {
+        self.pending_screenshot_dnd.take()
+    }
+
+    pub fn is_screenshot_dnd_active(&self) -> bool {
+        self.screenshot_preview_drag.as_ref().is_some_and(|d| d.active)
+    }
+
+    pub fn update_screenshot_dnd_pos(&mut self, px: f32, py: f32) {
+        if let Some(drag) = &mut self.screenshot_preview_drag {
+            if drag.active && ((drag.cur_x - px).abs() >= 0.5 || (drag.cur_y - py).abs() >= 0.5) {
+                drag.cur_x = px;
+                drag.cur_y = py;
+                self.ui_dirty = true;
+            }
+        }
+    }
+
+    pub fn set_screenshot_dnd_accepted(&mut self, accepted: bool) {
+        if let Some(drag) = &mut self.screenshot_preview_drag {
+            if drag.accepted != accepted {
+                drag.accepted = accepted;
+                self.ui_dirty = true;
+            }
+        }
+    }
+
+    pub fn finish_screenshot_preview_drag(&mut self, dropped: bool) {
+        self.screenshot_preview_drag = None;
+        self.pending_screenshot_dnd = None;
+        self.screenshot_dnd_ghost_buf = None;
+        if dropped {
+            self.dismiss_screenshot_preview();
+        } else {
+            if let Some(preview) = &mut self.screenshot_preview {
+                preview.created_at = Instant::now();
+                preview.hovered = false;
+            }
+            self.screenshot_preview_dirty = true;
             self.ui_dirty = true;
         }
     }
@@ -2272,6 +2464,7 @@ impl ShellState {
             || self.popup_dirty
             || self.overlay_dirty
             || self.screenshot_veil_dirty
+            || self.screenshot_options_dirty
             || self.toasts_dirty
             || self.osd_dirty
             || self.screenshot_preview_dirty
@@ -2893,6 +3086,10 @@ impl ShellState {
         let px = self.ui.pointer_x;
         let py = self.ui.pointer_y;
 
+        if self.is_screenshot_dnd_active() {
+            return Some(CursorShape::Grabbing);
+        }
+
         if self.overlay == ActiveOverlay::ScreenshotSelect {
             let wf = self.output_size.w.max(1) as f32;
             let hf = self.output_size.h.max(1) as f32;
@@ -2902,27 +3099,39 @@ impl ShellState {
                 .as_ref()
                 .is_some_and(|s| s.drag_start.is_some() || s.active_handle.is_some());
             let dragging_over_bar = active_drag && py >= tb.bar.y - 12.0;
-            if !dragging_over_bar && tb.bar.contains(px, py) {
-                return Some(CursorShape::Pointer);
-            }
             if let Some(sel) = &self.screenshot_select {
-                if sel.mode == ScreenshotSelectMode::Region {
-                    if let Some((h, _, _)) = sel.active_handle {
-                        return Some(region_handle_cursor(h));
+                if sel.options_open {
+                    let menu = ScreenshotOptionsMenu::compute(wf, &tb, sel);
+                    if menu.hit_test(px, py).is_some() {
+                        return Some(CursorShape::Pointer);
                     }
-                    if let Some(r) = sel.locked_rect {
-                        if !active_drag && region_capture_pill_rect(r, wf, hf).contains(px, py) {
-                            return Some(CursorShape::Pointer);
+                    if menu.rect.contains(px, py) {
+                        return Some(CursorShape::Default);
+                    }
+                }
+                if !dragging_over_bar && (tb.bar.contains(px, py) || tb.close_pill.contains(px, py)) {
+                    return Some(CursorShape::Pointer);
+                }
+                match sel.mode {
+                    ScreenshotSelectMode::Fullscreen => return Some(CursorShape::Crosshair),
+                    ScreenshotSelectMode::Window => return Some(CursorShape::Pointer),
+                    ScreenshotSelectMode::Region => {
+                        if let Some((h, _, _)) = sel.active_handle {
+                            return Some(region_handle_cursor(h));
                         }
-                        if !active_drag {
-                            if let Some(h) = hit_test_region_handle(r, px, py) {
-                                return Some(region_handle_cursor(h));
+                        if let Some(r) = sel.locked_rect {
+                            if !active_drag && region_capture_pill_rect(r, wf, hf).contains(px, py) {
+                                return Some(CursorShape::Pointer);
+                            }
+                            if !active_drag {
+                                if let Some(h) = hit_test_region_handle(r, px, py) {
+                                    return Some(region_handle_cursor(h));
+                                }
                             }
                         }
+                        return Some(CursorShape::Crosshair);
                     }
-                    return Some(CursorShape::Crosshair);
                 }
-                return Some(CursorShape::Pointer);
             }
             return Some(CursorShape::Crosshair);
         }
@@ -2930,6 +3139,10 @@ impl ShellState {
         if self.overlay == ActiveOverlay::None && self.screenshot_preview.is_some() {
             let card = self.screenshot_preview_rect();
             if card.contains(px, py) {
+                let reg = ScreenshotPreviewRegions::compute(card);
+                if reg.thumb.contains(px, py) && !reg.close_btn.contains(px, py) {
+                    return Some(CursorShape::Grab);
+                }
                 return Some(CursorShape::Pointer);
             }
         }
@@ -3634,6 +3847,18 @@ impl ShellState {
                     if sel.countdown_until.is_some() {
                         return true;
                     }
+                    if sel.options_open {
+                        let menu = ScreenshotOptionsMenu::compute(wf, &tb, sel);
+                        let next_opt = menu.hit_test(px, py).map(|(i, _)| i);
+                        if next_opt != sel.hovered_option {
+                            sel.hovered_option = next_opt;
+                            self.screenshot_options_dirty = true;
+                        }
+                        if hud_hov != self.screenshot_hud_key[7] {
+                            self.screenshot_veil_dirty = true;
+                        }
+                        return true;
+                    }
                     if sel.active_handle.is_some() {
                         sel.apply_handle_drag(px, py, wf, hf);
                         self.overlay_dirty = true;
@@ -3647,7 +3872,7 @@ impl ShellState {
                             && sel
                                 .locked_rect
                                 .is_some_and(|r| region_capture_pill_rect(r, wf, hf).contains(px, py));
-                        let in_hud = tb.bar.contains(px, py) || on_pill;
+                        let in_hud = tb.bar.contains(px, py) || tb.close_pill.contains(px, py) || on_pill;
                         let next_hov = if sel.mode == ScreenshotSelectMode::Region && !in_hud {
                             sel.locked_rect
                                 .and_then(|r| hit_test_region_handle(r, px, py))
@@ -3904,6 +4129,21 @@ impl ShellState {
                 }
             }
         }
+        if let Some(drag) = &mut self.screenshot_preview_drag {
+            drag.cur_x = px;
+            drag.cur_y = py;
+            if !drag.active && (px - drag.start_x).hypot(py - drag.start_y) >= 6.0 {
+                drag.active = true;
+                self.pending_screenshot_dnd = Some(ScreenshotDragRequest {
+                    path: drag.path.clone(),
+                });
+                self.screenshot_preview_dirty = true;
+            }
+            if drag.active {
+                self.ui_dirty = true;
+            }
+            return true;
+        }
         let preview_hit = !panels_hidden
             && self.overlay == ActiveOverlay::None
             && self.screenshot_preview.as_ref().is_some_and(|_| {
@@ -3923,6 +4163,22 @@ impl ShellState {
     }
 
     pub fn handle_pointer_release(&mut self, theme: &mut RageTheme) -> Option<ShellClickResult> {
+        if let Some(drag) = self.screenshot_preview_drag.take() {
+            self.screenshot_dnd_ghost_buf = None;
+            if !drag.active {
+                self.dismiss_screenshot_preview();
+                return Some(ShellClickResult {
+                    consumed: true,
+                    launch_args: Some((
+                        "rage-screenshot".into(),
+                        vec!["--edit".into(), drag.path.to_string_lossy().into_owned()],
+                    )),
+                    ..Default::default()
+                });
+            }
+            self.finish_screenshot_preview_drag(false);
+            return None;
+        }
         if self.overlay == ActiveOverlay::ScreenshotSelect {
             let out_w = self.output_size.w.max(1) as f32;
             let out_h = self.output_size.h.max(1) as f32;
@@ -4153,6 +4409,18 @@ impl ShellState {
 
         if self.overlay == ActiveOverlay::ScreenshotSelect {
             if is_right_click {
+                if let Some(sel) = &mut self.screenshot_select {
+                    if sel.options_open {
+                        sel.options_open = false;
+                        sel.hovered_option = None;
+                        self.screenshot_options_dirty = true;
+                        self.screenshot_veil_dirty = true;
+                        return ShellClickResult {
+                            consumed: true,
+                            ..Default::default()
+                        };
+                    }
+                }
                 let canceling_countdown = self
                     .screenshot_select
                     .as_mut()
@@ -4187,67 +4455,106 @@ impl ShellState {
                 };
             }
 
+            if self
+                .screenshot_select
+                .as_ref()
+                .is_some_and(|s| s.options_open)
+            {
+                let opt_menu = self
+                    .screenshot_select
+                    .as_ref()
+                    .map(|sel| ScreenshotOptionsMenu::compute(wf, &tb, sel));
+                if let Some(menu) = opt_menu {
+                    if let Some((_, action)) = menu.hit_test(px, py) {
+                        self.apply_screenshot_option(action);
+                        return ShellClickResult {
+                            consumed: true,
+                            ..Default::default()
+                        };
+                    }
+                    if menu.rect.contains(px, py) {
+                        return ShellClickResult {
+                            consumed: true,
+                            ..Default::default()
+                        };
+                    }
+                }
+                if let Some(sel) = &mut self.screenshot_select {
+                    sel.options_open = false;
+                    sel.hovered_option = None;
+                    self.screenshot_options_dirty = true;
+                    self.screenshot_veil_dirty = true;
+                }
+                if tb.options_btn.contains(px, py)
+                    || (!tb.bar.contains(px, py) && !tb.close_pill.contains(px, py))
+                {
+                    return ShellClickResult {
+                        consumed: true,
+                        ..Default::default()
+                    };
+                }
+            }
+
             if tb.cancel_btn.contains(px, py) {
                 self.cancel_screenshot_select();
             } else if tb.fullscreen_btn.contains(px, py) {
-                self.request_screenshot_capture(None, None);
+                if let Some(sel) = &mut self.screenshot_select {
+                    sel.mode = ScreenshotSelectMode::Fullscreen;
+                    sel.drag_start = None;
+                    sel.drag_current = None;
+                    sel.active_handle = None;
+                    sel.hovered_handle = None;
+                    self.overlay_dirty = true;
+                    self.screenshot_veil_dirty = true;
+                }
             } else if tb.region_btn.contains(px, py) {
+                let remembered = self.screenshot_prefs.last_region;
                 if let Some(sel) = &mut self.screenshot_select {
                     sel.mode = ScreenshotSelectMode::Region;
                     sel.drag_start = None;
                     sel.drag_current = None;
                     sel.active_handle = None;
+                    if sel.locked_rect.is_none() && sel.remember_selection {
+                        sel.locked_rect = clamp_remembered_region(remembered, wf, hf);
+                    }
                     self.overlay_dirty = true;
+                    self.screenshot_veil_dirty = true;
                 }
             } else if tb.window_btn.contains(px, py) {
                 if let Some(sel) = &mut self.screenshot_select {
                     sel.mode = ScreenshotSelectMode::Window;
                     sel.drag_start = None;
                     sel.drag_current = None;
-                    sel.locked_rect = None;
                     sel.active_handle = None;
                     sel.hovered_handle = None;
                     self.overlay_dirty = true;
+                    self.screenshot_veil_dirty = true;
                 }
-            } else if tb.delay_btn.contains(px, py) {
+            } else if tb.options_btn.contains(px, py) {
                 if let Some(sel) = &mut self.screenshot_select {
-                    sel.delay_secs = match sel.delay_secs {
-                        0 => 3,
-                        3 => 5,
-                        _ => 0,
-                    };
-                    self.overlay_dirty = true;
-                }
-            } else if tb.pointer_btn.contains(px, py) {
-                if let Some(sel) = &mut self.screenshot_select {
-                    sel.include_pointer = !sel.include_pointer;
-                    self.overlay_dirty = true;
-                }
-            } else if tb.target_btn.contains(px, py) {
-                if let Some(sel) = &mut self.screenshot_select {
-                    sel.save_target = match sel.save_target {
-                        ScreenshotSaveTarget::FileAndClipboard => {
-                            ScreenshotSaveTarget::ClipboardOnly
-                        }
-                        ScreenshotSaveTarget::ClipboardOnly => ScreenshotSaveTarget::FileOnly,
-                        ScreenshotSaveTarget::FileOnly => ScreenshotSaveTarget::FileAndClipboard,
-                    };
-                    self.overlay_dirty = true;
+                    sel.options_open = !sel.options_open;
+                    sel.hovered_option = None;
+                    self.screenshot_options_dirty = true;
+                    self.screenshot_veil_dirty = true;
                 }
             } else if tb.capture_btn.contains(px, py) {
-                let target = self.screenshot_select.as_ref().map(|sel| match sel.mode {
-                    ScreenshotSelectMode::Region => (sel.active_region_rect(wf, hf), None),
-                    ScreenshotSelectMode::Window => {
-                        (sel.hovered_window_rect, sel.hovered_window_key)
-                    }
+                let target = self.screenshot_select.as_ref().and_then(|sel| match sel.mode {
+                    ScreenshotSelectMode::Fullscreen => Some((None, None)),
+                    ScreenshotSelectMode::Region => sel.locked_rect.map(|r| (Some(r), None)),
+                    ScreenshotSelectMode::Window => sel
+                        .hovered_window_rect
+                        .map(|r| (Some(r), sel.hovered_window_key)),
                 });
                 if let Some((crop, wkey)) = target {
                     self.request_screenshot_capture(crop, wkey);
                 }
-            } else if tb.bar.contains(px, py) {
+            } else if tb.bar.contains(px, py) || tb.close_pill.contains(px, py) {
                 // Absorb click on HUD pill body.
             } else if let Some(mode) = self.screenshot_select.as_ref().map(|s| s.mode) {
                 match mode {
+                    ScreenshotSelectMode::Fullscreen => {
+                        self.request_screenshot_capture(None, None);
+                    }
                     ScreenshotSelectMode::Region => {
                         let locked = self.screenshot_select.as_ref().and_then(|s| s.locked_rect);
                         if let Some(r) = locked {
@@ -4288,6 +4595,7 @@ impl ShellState {
                             sel.drag_start = Some((px, py));
                             sel.drag_current = Some((px, py));
                             self.overlay_dirty = true;
+                            self.screenshot_veil_dirty = true;
                         }
                     }
                     ScreenshotSelectMode::Window => {
@@ -4752,7 +5060,7 @@ impl ShellState {
                             ..Default::default()
                         };
                     }
-                    if reg.edit_btn.contains(px, py) || reg.thumb.contains(px, py) {
+                    if reg.edit_btn.contains(px, py) {
                         self.dismiss_screenshot_preview();
                         return ShellClickResult {
                             consumed: true,
@@ -4760,6 +5068,22 @@ impl ShellState {
                                 "rage-screenshot".into(),
                                 vec!["--edit".into(), path_str],
                             )),
+                            ..Default::default()
+                        };
+                    }
+                    if reg.thumb.contains(px, py) {
+                        self.screenshot_preview_drag = Some(ScreenshotPreviewDrag {
+                            path,
+                            thumbnail: preview.thumbnail.clone(),
+                            start_x: px,
+                            start_y: py,
+                            cur_x: px,
+                            cur_y: py,
+                            active: false,
+                            accepted: false,
+                        });
+                        return ShellClickResult {
+                            consumed: true,
                             ..Default::default()
                         };
                     }
@@ -6254,6 +6578,15 @@ impl ShellState {
                 let out_w = self.output_size.w.max(1) as f32;
                 let out_h = self.output_size.h.max(1) as f32;
                 if sym == keysyms::KEY_Escape.into() {
+                    if let Some(sel) = &mut self.screenshot_select {
+                        if sel.options_open {
+                            sel.options_open = false;
+                            sel.hovered_option = None;
+                            self.screenshot_options_dirty = true;
+                            self.screenshot_veil_dirty = true;
+                            return true;
+                        }
+                    }
                     let cancel_cd = self
                         .screenshot_select
                         .as_mut()
@@ -6270,35 +6603,49 @@ impl ShellState {
                 {
                     // Ignore other keys while countdown is running.
                 } else if sym == keysyms::KEY_Return.into() || sym == keysyms::KEY_KP_Enter.into() {
-                    let target = self.screenshot_select.as_ref().map(|sel| match sel.mode {
-                        ScreenshotSelectMode::Region => (sel.active_region_rect(out_w, out_h), None),
-                        ScreenshotSelectMode::Window => {
-                            (sel.hovered_window_rect, sel.hovered_window_key)
-                        }
+                    let target = self.screenshot_select.as_ref().and_then(|sel| match sel.mode {
+                        ScreenshotSelectMode::Fullscreen => Some((None, None)),
+                        ScreenshotSelectMode::Region => sel.locked_rect.map(|r| (Some(r), None)),
+                        ScreenshotSelectMode::Window => sel
+                            .hovered_window_rect
+                            .map(|r| (Some(r), sel.hovered_window_key)),
                     });
                     if let Some((crop, wkey)) = target {
                         self.request_screenshot_capture(crop, wkey);
                     }
                 } else if ch == Some('1') {
+                    let remembered = self.screenshot_prefs.last_region;
                     if let Some(sel) = &mut self.screenshot_select {
                         sel.mode = ScreenshotSelectMode::Region;
                         sel.drag_start = None;
                         sel.drag_current = None;
                         sel.active_handle = None;
+                        if sel.locked_rect.is_none() && sel.remember_selection {
+                            sel.locked_rect = clamp_remembered_region(remembered, out_w, out_h);
+                        }
                         self.overlay_dirty = true;
+                        self.screenshot_veil_dirty = true;
                     }
                 } else if ch == Some('2') {
                     if let Some(sel) = &mut self.screenshot_select {
                         sel.mode = ScreenshotSelectMode::Window;
                         sel.drag_start = None;
                         sel.drag_current = None;
-                        sel.locked_rect = None;
                         sel.active_handle = None;
                         sel.hovered_handle = None;
                         self.overlay_dirty = true;
+                        self.screenshot_veil_dirty = true;
                     }
                 } else if ch == Some('3') {
-                    self.request_screenshot_capture(None, None);
+                    if let Some(sel) = &mut self.screenshot_select {
+                        sel.mode = ScreenshotSelectMode::Fullscreen;
+                        sel.drag_start = None;
+                        sel.drag_current = None;
+                        sel.active_handle = None;
+                        sel.hovered_handle = None;
+                        self.overlay_dirty = true;
+                        self.screenshot_veil_dirty = true;
+                    }
                 } else if matches!(
                     sym.raw(),
                     keysyms::KEY_Left | keysyms::KEY_Right | keysyms::KEY_Up | keysyms::KEY_Down
@@ -6314,6 +6661,7 @@ impl ShellState {
                             && sel.nudge_locked_rect(dx, dy, out_w, out_h)
                         {
                             self.overlay_dirty = true;
+                            self.screenshot_veil_dirty = true;
                         }
                     }
                 }
@@ -6552,7 +6900,7 @@ impl ShellState {
         }
 
         if self.overlay == ActiveOverlay::ScreenshotSelect {
-            if self.overlay_dirty || self.screenshot_veil_dirty {
+            if self.overlay_dirty || self.screenshot_veil_dirty || self.screenshot_options_dirty {
                 if let Some(sel) = &self.screenshot_select {
                     let wf = self.output_size.w.max(1) as f32;
                     let hf = self.output_size.h.max(1) as f32;
@@ -6561,6 +6909,7 @@ impl ShellState {
                         sel.countdown_crop
                     } else {
                         match sel.mode {
+                            ScreenshotSelectMode::Fullscreen => None,
                             ScreenshotSelectMode::Region => sel.active_region_rect(wf, hf),
                             ScreenshotSelectMode::Window => sel.hovered_window_rect.map(|r| {
                                 let x0 = r.x.clamp(0.0, wf);
@@ -6573,7 +6922,7 @@ impl ShellState {
                     };
                     let is_win = !is_countdown && sel.mode == ScreenshotSelectMode::Window;
                     let is_locked = !is_countdown && !is_win && sel.locked_rect.is_some() && active_rect.is_some();
-                    let flag_z = !is_countdown && !is_win;
+                    let flag_z = !is_countdown && !is_win && sel.mode == ScreenshotSelectMode::Region;
                     let active_or_hov = sel.active_handle.map(|a| a.0).or(sel.hovered_handle);
                     let hov_idx: i32 = match active_or_hov {
                         Some(RegionHandle::TopLeft) => 0,
@@ -6635,26 +6984,31 @@ impl ShellState {
                     let tb = ScreenshotToolbarRegions::compute(wf, hf);
                     let dragging_over_bar = (sel.drag_start.is_some() || sel.active_handle.is_some())
                         && active_rect.is_some_and(|r| r.y + r.h > tb.bar.y - 10.0);
-                    let show_hint = !is_countdown && sel.drag_start.is_none() && sel.active_handle.is_none();
+                    let show_hint = !is_countdown
+                        && !sel.options_open
+                        && sel.drag_start.is_none()
+                        && sel.active_handle.is_none();
                     let can_capture = match sel.mode {
+                        ScreenshotSelectMode::Fullscreen => true,
                         ScreenshotSelectMode::Region => sel.locked_rect.is_some(),
                         ScreenshotSelectMode::Window => sel.hovered_window_rect.is_some(),
                     };
                     let hud_hov = screenshot_hud_hover_index(&self.layout, self.ui.pointer_x, self.ui.pointer_y)
                         .map(|i| i as i32)
                         .unwrap_or(-1);
+                    let dark_bit = if matches!(theme.mode, ThemeMode::Dark) { 1 << 25 } else { 0 };
                     let hud_key = [
                         self.output_size.w,
                         self.output_size.h,
                         sel.mode as i32 + 1,
                         sel.delay_secs as i32,
-                        sel.include_pointer as i32,
+                        (sel.include_pointer as i32) | ((sel.options_open as i32) << 1),
                         sel.save_target as i32,
                         can_capture as i32,
                         hud_hov,
                         dragging_over_bar as i32,
                         show_hint as i32,
-                        acc_bits | if is_countdown { 1 << 24 } else { 0 },
+                        acc_bits | dark_bit | if is_countdown { 1 << 24 } else { 0 },
                     ];
                     if hud_key != self.screenshot_hud_key {
                         self.screenshot_hud_key = hud_key;
@@ -6666,12 +7020,32 @@ impl ShellState {
                             &self.ui,
                         );
                     }
+                    if sel.options_open {
+                        if self.screenshot_options_dirty || self.screenshot_options_buf.is_none() {
+                            let menu = ScreenshotOptionsMenu::compute(wf, &tb, sel);
+                            self.screenshot_options_buf = Some(render_screenshot_options_buffer(
+                                &menu,
+                                theme,
+                                &mut self.fonts,
+                                sel.hovered_option,
+                            ));
+                        }
+                    } else {
+                        self.screenshot_options_buf = None;
+                        self.screenshot_options_shadow_elem = None;
+                    }
                 }
+                self.screenshot_options_dirty = false;
                 self.screenshot_veil_dirty = false;
             }
         } else {
             self.screenshot_hud_buf = None;
             self.screenshot_cap_buf = None;
+            self.screenshot_options_buf = None;
+            self.screenshot_bar_shadow_elem = None;
+            self.screenshot_close_shadow_elem = None;
+            self.screenshot_options_shadow_elem = None;
+            self.screenshot_options_dirty = false;
             self.screenshot_hud_key = [0; 11];
             self.screenshot_veil_key = [0; 11];
             self.screenshot_veil_dirty = false;
@@ -6887,6 +7261,20 @@ impl ShellState {
             };
             self.screenshot_preview_dirty = false;
         }
+
+        self.screenshot_dnd_ghost_buf = self
+            .screenshot_preview_drag
+            .as_ref()
+            .filter(|d| d.active)
+            .map(|drag| {
+                render_screenshot_dnd_ghost(
+                    drag.thumbnail.as_ref(),
+                    drag.cur_x,
+                    drag.cur_y,
+                    drag.accepted,
+                    theme,
+                )
+            });
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7005,7 +7393,21 @@ impl ShellState {
         let flat_blur_optics = [0.0_f32, 0.0, 1.15, 0.0];
         let flat_lens = [1.0_f32, 1.0, 1.0, 0.0];
 
-        let mut out = Vec::with_capacity(20);
+        let mut out = Vec::with_capacity(24);
+
+        if let Some((rect, buf)) = &self.screenshot_dnd_ghost_buf {
+            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                renderer,
+                phys_pt(rect.x as f64, rect.y as f64),
+                buf,
+                None,
+                None,
+                None,
+                Kind::Unspecified,
+            ) {
+                out.push(ShellRenderElement::Ui(elem));
+            }
+        }
 
         if self.overlay == ActiveOverlay::PowerSplash {
             if let Some((rect, buf)) = &self.overlay_ui_buf {
@@ -7081,6 +7483,55 @@ impl ShellState {
         }
 
         if self.overlay == ActiveOverlay::ScreenshotSelect {
+            let hud_tint = if is_dark { [0.13, 0.14, 0.17, 0.48] } else { [0.98, 0.99, 1.0, 0.56] };
+            let opt_tint = if is_dark { [0.12, 0.13, 0.16, 0.54] } else { [0.99, 0.99, 1.0, 0.74] };
+            let hud_optics = [16.0_f32, 24.0, 1.62, 1.14];
+            let hud_lens = [1.05_f32, 1.12, 1.26, 0.36];
+
+            if let Some((opt_rect, opt_buf)) = &self.screenshot_options_buf {
+                let opt_i = Rectangle::new(
+                    (opt_rect.x.round() as i32, opt_rect.y.round() as i32).into(),
+                    (opt_rect.w.round() as i32, opt_rect.h.round() as i32).into(),
+                );
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    phys_pt(opt_rect.x as f64, opt_rect.y as f64),
+                    opt_buf,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(ShellRenderElement::Ui(elem));
+                }
+                if let Some(el) = self.make_frosted_panel(
+                    self.screenshot_options_id.clone(),
+                    opt_i,
+                    opt_tint,
+                    no_border,
+                    18.0,
+                    0.0,
+                    popup_optics,
+                    panel_lens,
+                    BackdropTier::Crisp,
+                    None,
+                ) {
+                    out.push(el);
+                }
+                if let Some(sh_prog) = self.shaders.as_ref().map(|s| s.drop_shadow.clone()) {
+                    let sh = sync_cached_shadow(
+                        &mut self.screenshot_options_shadow_elem,
+                        &sh_prog,
+                        expand_rect(opt_i, 16, 5),
+                        18.0,
+                        16.0,
+                        if is_dark { 0.42_f32 } else { 0.24_f32 },
+                        0.72_f32,
+                    );
+                    out.push(ShellRenderElement::Glass(sh));
+                }
+            }
+
             for item in [
                 self.overlay_ui_buf.as_ref(),
                 self.screenshot_cap_buf.as_ref(),
@@ -7102,6 +7553,74 @@ impl ShellState {
                     out.push(ShellRenderElement::Ui(elem));
                 }
             }
+
+            if self.screenshot_hud_buf.is_some() {
+                let tb = ScreenshotToolbarRegions::compute(
+                    self.output_size.w.max(1) as f32,
+                    self.output_size.h.max(1) as f32,
+                );
+                let bar_i = Rectangle::new(
+                    (tb.bar.x.round() as i32, tb.bar.y.round() as i32).into(),
+                    (tb.bar.w.round() as i32, tb.bar.h.round() as i32).into(),
+                );
+                let close_i = Rectangle::new(
+                    (tb.close_pill.x.round() as i32, tb.close_pill.y.round() as i32).into(),
+                    (tb.close_pill.w.round() as i32, tb.close_pill.h.round() as i32).into(),
+                );
+                let bar_r = tb.bar.h * 0.5;
+                let close_r = tb.close_pill.w * 0.5;
+                if let Some(el) = self.make_frosted_panel(
+                    self.screenshot_bar_id.clone(),
+                    bar_i,
+                    hud_tint,
+                    no_border,
+                    bar_r,
+                    0.0,
+                    hud_optics,
+                    hud_lens,
+                    BackdropTier::Medium,
+                    None,
+                ) {
+                    out.push(el);
+                }
+                if let Some(el) = self.make_frosted_panel(
+                    self.screenshot_close_id.clone(),
+                    close_i,
+                    hud_tint,
+                    no_border,
+                    close_r,
+                    0.0,
+                    hud_optics,
+                    hud_lens,
+                    BackdropTier::Medium,
+                    None,
+                ) {
+                    out.push(el);
+                }
+                if let Some(sh_prog) = self.shaders.as_ref().map(|s| s.drop_shadow.clone()) {
+                    let sh_bar = sync_cached_shadow(
+                        &mut self.screenshot_bar_shadow_elem,
+                        &sh_prog,
+                        expand_rect(bar_i, 14, 4),
+                        bar_r,
+                        14.0,
+                        if is_dark { 0.42_f32 } else { 0.24_f32 },
+                        0.72_f32,
+                    );
+                    let sh_close = sync_cached_shadow(
+                        &mut self.screenshot_close_shadow_elem,
+                        &sh_prog,
+                        expand_rect(close_i, 12, 4),
+                        close_r,
+                        12.0,
+                        if is_dark { 0.42_f32 } else { 0.24_f32 },
+                        0.72_f32,
+                    );
+                    out.push(ShellRenderElement::Glass(sh_bar));
+                    out.push(ShellRenderElement::Glass(sh_close));
+                }
+            }
+
             if let Some(el) = &self.screenshot_veil_elem {
                 out.push(ShellRenderElement::Glass(el.clone()));
             }
@@ -7189,7 +7708,7 @@ impl ShellState {
         }
 
         // Bottom-right Quick Screenshot Preview Card (foreground over optical glass + shadow)
-        if self.overlay != ActiveOverlay::LockScreen {
+        if self.overlay != ActiveOverlay::LockScreen && !self.is_screenshot_dnd_active() {
             if let Some((rect, buf)) = &self.screenshot_preview_buf {
                 let card_rect_i = Rectangle::new(
                     (rect.x.round() as i32, rect.y.round() as i32).into(),
@@ -7905,6 +8424,19 @@ fn expand_rect(rect: Rectangle<i32, Logical>, pad: i32, offset_y: i32) -> Rectan
         (rect.loc.x - pad, rect.loc.y - pad + offset_y).into(),
         (rect.size.w + pad * 2, rect.size.h + pad * 2).into(),
     )
+}
+
+fn clamp_remembered_region(rect: Option<Rect>, wf: f32, hf: f32) -> Option<Rect> {
+    let r = rect?;
+    let x0 = r.x.clamp(0.0, (wf - 12.0).max(0.0));
+    let y0 = r.y.clamp(0.0, (hf - 12.0).max(0.0));
+    let w = r.w.min((wf - x0).max(0.0));
+    let h = r.h.min((hf - y0).max(0.0));
+    if w >= 12.0 && h >= 12.0 {
+        Some(Rect::new(x0, y0, w, h))
+    } else {
+        None
+    }
 }
 
 fn region_handle_cursor(handle: RegionHandle) -> CursorShape {
