@@ -2047,7 +2047,7 @@ pub fn render_overlay_buffer(
     launcher_folder_open: Option<usize>,
     auth_model: &mut AuthModel,
     polkit_prompt: Option<&PolkitPromptState>,
-    screenshot_select: Option<&ScreenshotSelectState>,
+    _screenshot_select: Option<&ScreenshotSelectState>,
     notif_history: &[NotificationHistoryItem],
     nc_expanded_groups: &HashSet<String>,
     nc_scroll_y: f32,
@@ -3076,332 +3076,8 @@ pub fn render_overlay_buffer(
             let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
             Some((Rect::new(r.loc.x as f32, r.loc.y as f32, wf, hf), buf))
         }
-        ActiveOverlay::ScreenshotSelect => {
-            let sel_state = screenshot_select?;
-            let w = layout.fullscreen.size.w.max(1);
-            let h = layout.fullscreen.size.h.max(1);
-            let wf = w as f32;
-            let hf = h as f32;
-            let mut pixels = vec![0u8; (w * h * 4) as usize];
-            let mut canvas = Canvas::new(w, h, &mut pixels);
-            let palette = theme.palette();
-            let white = Color::from_rgb_hex(0xFFFFFF);
-            let veil = Color::from_rgba8(8, 10, 18, 126);
-
-            if let Some(deadline) = sel_state.countdown_until {
-                if let Some(r) = sel_state.countdown_crop {
-                    if r.y > 0.0 {
-                        canvas.fill_rounded_rect(0.0, 0.0, wf, r.y, 0.0, veil);
-                    }
-                    if r.y + r.h < hf {
-                        canvas.fill_rounded_rect(0.0, r.y + r.h, wf, hf - r.y - r.h, 0.0, veil);
-                    }
-                    if r.x > 0.0 {
-                        canvas.fill_rounded_rect(0.0, r.y, r.x, r.h, 0.0, veil);
-                    }
-                    if r.x + r.w < wf {
-                        canvas.fill_rounded_rect(r.x + r.w, r.y, wf - r.x - r.w, r.h, 0.0, veil);
-                    }
-                    canvas.stroke_rounded_rect(r.x, r.y, r.w, r.h, 4.0, 1.5, palette.accent);
-                }
-                let rem_s = deadline.saturating_duration_since(now).as_secs_f32().ceil().max(1.0) as u32;
-                let pill_w = 88.0;
-                let pill_h = 88.0;
-                let cx = (wf - pill_w) * 0.5;
-                let cy = (hf - pill_h) * 0.5;
-                canvas.draw_outer_pill_shadow(cx, cy, pill_w, pill_h, 44.0, 10, 4.0, 0.30, true);
-                canvas.fill_circle(cx + 44.0, cy + 44.0, 42.0, Color::from_rgba8(22, 25, 34, 224));
-                canvas.stroke_circle(cx + 44.0, cy + 44.0, 40.0, 2.5, palette.accent);
-                let txt = rem_s.to_string();
-                let tw = fonts.measure_width_bold(&txt, 34.0);
-                canvas.draw_text_bold(fonts, &txt, cx + 44.0 - tw * 0.5, cy + 56.0, 34.0, white);
-                let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
-                return Some((Rect::new(0.0, 0.0, wf, hf), buf));
-            }
-
-            let active_rect = match sel_state.mode {
-                ScreenshotSelectMode::Region => sel_state.active_region_rect(wf, hf),
-                ScreenshotSelectMode::Window => sel_state.hovered_window_rect.map(|r| {
-                    let x0 = r.x.clamp(0.0, wf);
-                    let y0 = r.y.clamp(0.0, hf);
-                    let x1 = (r.x + r.w).clamp(x0, wf);
-                    let y1 = (r.y + r.h).clamp(y0, hf);
-                    Rect::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
-                }),
-            };
-
-            if let Some(r) = active_rect {
-                // Dim only the 4 strips outside the selected rectangle so inside stays 100% clear
-                if r.y > 0.0 {
-                    canvas.fill_rounded_rect(0.0, 0.0, wf, r.y, 0.0, veil);
-                }
-                let bottom_y = r.y + r.h;
-                if bottom_y < hf {
-                    canvas.fill_rounded_rect(0.0, bottom_y, wf, hf - bottom_y, 0.0, veil);
-                }
-                if r.x > 0.0 {
-                    canvas.fill_rounded_rect(0.0, r.y, r.x, r.h, 0.0, veil);
-                }
-                let right_x = r.x + r.w;
-                if right_x < wf {
-                    canvas.fill_rounded_rect(right_x, r.y, wf - right_x, r.h, 0.0, veil);
-                }
-
-                // Subtle rule-of-thirds guides for large region selections
-                if sel_state.mode == ScreenshotSelectMode::Region && r.w >= 96.0 && r.h >= 96.0 {
-                    let guide = white.with_alpha(0.22);
-                    let t1x = r.x + r.w / 3.0;
-                    let t2x = r.x + r.w * 2.0 / 3.0;
-                    let t1y = r.y + r.h / 3.0;
-                    let t2y = r.y + r.h * 2.0 / 3.0;
-                    canvas.draw_line(t1x, r.y + 2.0, t1x, r.y + r.h - 2.0, 1.0, guide);
-                    canvas.draw_line(t2x, r.y + 2.0, t2x, r.y + r.h - 2.0, 1.0, guide);
-                    canvas.draw_line(r.x + 2.0, t1y, r.x + r.w - 2.0, t1y, 1.0, guide);
-                    canvas.draw_line(r.x + 2.0, t2y, r.x + r.w - 2.0, t2y, 1.0, guide);
-                }
-
-                // Dual-contrast selection border
-                let border_r = if sel_state.mode == ScreenshotSelectMode::Window { 10.0 } else { 3.0 };
-                canvas.stroke_rounded_rect(
-                    (r.x - 1.0).max(0.0),
-                    (r.y - 1.0).max(0.0),
-                    (r.w + 2.0).min(wf),
-                    (r.h + 2.0).min(hf),
-                    border_r,
-                    1.5,
-                    Color::from_rgba8(0, 0, 0, 130),
-                );
-                canvas.stroke_rounded_rect(
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                    border_r,
-                    2.0,
-                    if sel_state.mode == ScreenshotSelectMode::Window {
-                        palette.accent
-                    } else {
-                        white.with_alpha(0.95)
-                    },
-                );
-
-                // 8 draggable resize handles once Region rectangle is locked (or L-corners while dragging)
-                if sel_state.mode == ScreenshotSelectMode::Region && r.w >= 20.0 && r.h >= 20.0 {
-                    if sel_state.locked_rect.is_some() {
-                        for (kind, hr) in region_handle_rects(r) {
-                            let hcx = hr.x + hr.w * 0.5;
-                            let hcy = hr.y + hr.h * 0.5;
-                            let active_h = sel_state.hovered_handle == Some(kind)
-                                || sel_state.active_handle.as_ref().is_some_and(|a| a.0 == kind);
-                            let rad = if active_h { 5.8 } else { 4.8 };
-                            canvas.fill_circle(hcx, hcy, rad + 1.0, Color::from_rgba8(0, 0, 0, 110));
-                            canvas.fill_circle(hcx, hcy, rad, white);
-                            canvas.stroke_circle(hcx, hcy, rad, 1.8, palette.accent);
-                        }
-                    } else {
-                        let arm = 14.0_f32.min(r.w * 0.35).min(r.h * 0.35);
-                        let acc = palette.accent;
-                        let rx = r.x + r.w;
-                        let by = r.y + r.h;
-                        canvas.draw_line(r.x, r.y, r.x + arm, r.y, 3.0, acc);
-                        canvas.draw_line(r.x, r.y, r.x, r.y + arm, 3.0, acc);
-                        canvas.draw_line(rx - arm, r.y, rx, r.y, 3.0, acc);
-                        canvas.draw_line(rx, r.y, rx, r.y + arm, 3.0, acc);
-                        canvas.draw_line(r.x, by, r.x + arm, by, 3.0, acc);
-                        canvas.draw_line(r.x, by - arm, r.x, by, 3.0, acc);
-                        canvas.draw_line(rx - arm, by, rx, by, 3.0, acc);
-                        canvas.draw_line(rx, by - arm, rx, by, 3.0, acc);
-                    }
-                }
-
-                // Live W x H badge + floating quick Capture pill when locked
-                let dim_text = match (sel_state.mode, sel_state.hovered_window_title.as_deref()) {
-                    (ScreenshotSelectMode::Window, Some(t)) if !t.is_empty() => {
-                        let short = fonts.elide_text(t, 180.0, 12.0, true);
-                        format!("{short} · {} × {}", r.w.round() as i32, r.h.round() as i32)
-                    }
-                    _ => format!("{} × {}", r.w.round() as i32, r.h.round() as i32),
-                };
-                let tw = fonts.measure_width_bold(&dim_text, 12.0);
-                let pill_w = tw + 18.0;
-                let pill_h = 24.0;
-                let px = r.x.clamp(10.0, (wf - pill_w - 10.0).max(10.0));
-                let py = if r.y >= pill_h + 10.0 {
-                    r.y - pill_h - 6.0
-                } else {
-                    (r.y + 8.0).min(hf - pill_h - 10.0)
-                };
-                let pill_r = pill_h * 0.5;
-                canvas.fill_rounded_rect(px, py, pill_w, pill_h, pill_r, Color::from_rgba8(20, 22, 30, 218));
-                canvas.stroke_rounded_rect(px, py, pill_w, pill_h, pill_r, 0.75, white.with_alpha(0.30));
-                canvas.draw_text_bold(fonts, &dim_text, px + 9.0, py + 16.0, 12.0, white);
-
-                if sel_state.mode == ScreenshotSelectMode::Region && sel_state.locked_rect.is_some() {
-                    let cap_r = region_capture_pill_rect(r, wf, hf);
-                    if cap_r.x >= px + pill_w + 6.0 || (cap_r.y - py).abs() > pill_h {
-                        let hov = cap_r.contains(ui.pointer_x, ui.pointer_y);
-                        let cap_col = if hov {
-                            Color::from_rgba8(
-                                ((palette.accent.r * 255.0) + 18.0).min(255.0) as u8,
-                                ((palette.accent.g * 255.0) + 18.0).min(255.0) as u8,
-                                ((palette.accent.b * 255.0) + 18.0).min(255.0) as u8,
-                                255,
-                            )
-                        } else {
-                            palette.accent
-                        };
-                        canvas.fill_rounded_rect(cap_r.x, cap_r.y, cap_r.w, cap_r.h, 12.0, cap_col);
-                        let lbl = "Capture ↵";
-                        let lw = fonts.measure_width_bold(lbl, 11.5);
-                        canvas.draw_text_bold(fonts, lbl, cap_r.x + (cap_r.w - lw) * 0.5, cap_r.y + 16.0, 11.5, white);
-                    }
-                }
-            } else {
-                canvas.fill_rounded_rect(0.0, 0.0, wf, hf, 0.0, Color::from_rgba8(8, 10, 18, 108));
-                // Subtle precision crosshairs at pointer when searching for first drag point
-                if sel_state.mode == ScreenshotSelectMode::Region
-                    && ui.pointer_x >= 0.0
-                    && ui.pointer_y >= 0.0
-                {
-                    let guide = white.with_alpha(0.18);
-                    canvas.draw_line(ui.pointer_x, 0.0, ui.pointer_x, hf, 1.0, guide);
-                    canvas.draw_line(0.0, ui.pointer_y, wf, ui.pointer_y, 1.0, guide);
-                }
-            }
-
-            // Floating HUD toolbar (hidden only while actively dragging over the bottom HUD)
-            let tb = ScreenshotToolbarRegions::compute(wf, hf);
-            let dragging_over_bar = (sel_state.drag_start.is_some() || sel_state.active_handle.is_some())
-                && active_rect.is_some_and(|r| r.y + r.h > tb.bar.y - 10.0);
-            if !dragging_over_bar {
-                let br = tb.bar.h * 0.5;
-                canvas.draw_outer_pill_shadow(tb.bar.x, tb.bar.y, tb.bar.w, tb.bar.h, br, 8, 3.0, 0.26, true);
-                canvas.fill_rounded_rect(
-                    tb.bar.x,
-                    tb.bar.y,
-                    tb.bar.w,
-                    tb.bar.h,
-                    br,
-                    Color::from_rgba8(22, 25, 34, 224),
-                );
-                canvas.stroke_rounded_rect(
-                    tb.bar.x,
-                    tb.bar.y,
-                    tb.bar.w,
-                    tb.bar.h,
-                    br,
-                    0.75,
-                    Color::from_rgba8(0, 0, 0, 72),
-                );
-                canvas.stroke_rounded_rect(
-                    tb.bar.x + 0.5,
-                    tb.bar.y + 0.5,
-                    tb.bar.w - 1.0,
-                    tb.bar.h - 1.0,
-                    br - 0.5,
-                    0.75,
-                    white.with_alpha(0.28),
-                );
-
-                let delay_lbl = match sel_state.delay_secs {
-                    3 => "3s",
-                    5 => "5s",
-                    _ => "0s",
-                };
-                let target_lbl = match sel_state.save_target {
-                    ScreenshotSaveTarget::FileAndClipboard => "Save+Copy",
-                    ScreenshotSaveTarget::ClipboardOnly => "Clipboard",
-                    ScreenshotSaveTarget::FileOnly => "File only",
-                };
-                let can_capture = match sel_state.mode {
-                    ScreenshotSelectMode::Region => sel_state.locked_rect.is_some(),
-                    ScreenshotSelectMode::Window => sel_state.hovered_window_rect.is_some(),
-                };
-                let btns: [(Rect, &str, bool, bool, bool); 8] = [
-                    (tb.region_btn, "Region", sel_state.mode == ScreenshotSelectMode::Region, false, true),
-                    (tb.window_btn, "Window", sel_state.mode == ScreenshotSelectMode::Window, false, true),
-                    (tb.fullscreen_btn, "Screen", false, false, true),
-                    (tb.delay_btn, delay_lbl, sel_state.delay_secs > 0, false, true),
-                    (tb.pointer_btn, "Cursor", sel_state.include_pointer, false, true),
-                    (tb.target_btn, target_lbl, false, false, true),
-                    (tb.capture_btn, "Capture", can_capture, false, can_capture),
-                    (tb.cancel_btn, "Cancel", false, true, true),
-                ];
-                for (rect, label, active, danger, enabled) in btns {
-                    let hovered = enabled && rect.contains(ui.pointer_x, ui.pointer_y);
-                    let bg = if active {
-                        palette.accent
-                    } else if hovered && danger {
-                        Color::from_rgba8(229, 72, 77, 204)
-                    } else if hovered {
-                        white.with_alpha(0.22)
-                    } else {
-                        Color::from_rgba8(255, 255, 255, if enabled { 22 } else { 10 })
-                    };
-                    let btn_r = rect.h * 0.5;
-                    canvas.fill_rounded_rect(rect.x, rect.y, rect.w, rect.h, btn_r, bg);
-                    canvas.stroke_rounded_rect(
-                        rect.x + 0.5,
-                        rect.y + 0.5,
-                        rect.w - 1.0,
-                        rect.h - 1.0,
-                        btn_r - 0.5,
-                        0.75,
-                        white.with_alpha(if active { 0.34 } else { 0.20 }),
-                    );
-                    let lw = fonts.measure_width_bold(label, 12.0);
-                    let txt_col = if enabled { white } else { white.with_alpha(0.42) };
-                    canvas.draw_text_bold(
-                        fonts,
-                        label,
-                        rect.x + (rect.w - lw) * 0.5,
-                        rect.y + 20.0,
-                        12.0,
-                        txt_col,
-                    );
-                }
-
-                // Subtle vertical dividers between mode / option / action groups
-                let div_col = white.with_alpha(0.18);
-                let div1_x = (tb.fullscreen_btn.x + tb.fullscreen_btn.w + tb.delay_btn.x) * 0.5;
-                let div2_x = (tb.target_btn.x + tb.target_btn.w + tb.capture_btn.x) * 0.5;
-                canvas.draw_line(div1_x, tb.bar.y + 10.0, div1_x, tb.bar.y + tb.bar.h - 10.0, 1.0, div_col);
-                canvas.draw_line(div2_x, tb.bar.y + 10.0, div2_x, tb.bar.y + tb.bar.h - 10.0, 1.0, div_col);
-
-                if sel_state.drag_start.is_none() && sel_state.active_handle.is_none() {
-                    let hint = match (sel_state.mode, sel_state.locked_rect.is_some()) {
-                        (ScreenshotSelectMode::Region, false) => "Drag to select region · Click Screen for full capture · Esc to cancel",
-                        (ScreenshotSelectMode::Region, true) => "Drag handles to adjust · Arrows to nudge · Enter or Capture to save",
-                        (ScreenshotSelectMode::Window, _) => "Click any window to capture cleanly · Esc to cancel",
-                    };
-                    let hw = fonts.measure_width(hint, 11.5);
-                    let hx = ((wf - hw - 24.0) * 0.5).max(12.0);
-                    let hy = (tb.bar.y - 34.0).max(12.0);
-                    canvas.fill_rounded_rect(
-                        hx,
-                        hy,
-                        hw + 24.0,
-                        25.0,
-                        12.5,
-                        Color::from_rgba8(18, 20, 28, 198),
-                    );
-                    canvas.stroke_rounded_rect(
-                        hx + 0.5,
-                        hy + 0.5,
-                        hw + 23.0,
-                        24.0,
-                        12.0,
-                        0.75,
-                        white.with_alpha(0.22),
-                    );
-                    canvas.draw_text(fonts, hint, hx + 12.0, hy + 16.5, 11.5, white.with_alpha(0.92));
-                }
-            }
-
-            let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None);
-            Some((Rect::new(0.0, 0.0, wf, hf), buf))
-        }
-        ActiveOverlay::WindowSwitcher
+        ActiveOverlay::ScreenshotSelect
+        | ActiveOverlay::WindowSwitcher
         | ActiveOverlay::Overview
         | ActiveOverlay::ClipboardHistory
         | ActiveOverlay::NotResponding
@@ -3409,6 +3085,331 @@ pub fn render_overlay_buffer(
         | ActiveOverlay::WifiPassword
         | ActiveOverlay::PowerSplash => None,
     }
+}
+
+/// Computes the hovered HUD toolbar button bitmask/index (`0..=7`) for cheap cache invalidation.
+pub fn screenshot_hud_hover_index(layout: &ShellLayout, px: f32, py: f32) -> Option<u8> {
+    let wf = layout.fullscreen.size.w.max(1) as f32;
+    let hf = layout.fullscreen.size.h.max(1) as f32;
+    let tb = ScreenshotToolbarRegions::compute(wf, hf);
+    let rects = [
+        tb.region_btn,
+        tb.window_btn,
+        tb.fullscreen_btn,
+        tb.delay_btn,
+        tb.pointer_btn,
+        tb.target_btn,
+        tb.capture_btn,
+        tb.cancel_btn,
+    ];
+    rects.iter().position(|r| r.contains(px, py)).map(|i| i as u8)
+}
+
+/// Rasterizes ONLY the compact bottom HUD toolbar (+ hint pill) into a tight local buffer (~200 KB instead of fullscreen).
+pub fn render_screenshot_hud_buffer(
+    layout: &ShellLayout,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+    sel_state: &ScreenshotSelectState,
+    ui: &UiInteraction,
+) -> Option<(Rect, MemoryRenderBuffer)> {
+    if sel_state.countdown_until.is_some() {
+        return None;
+    }
+    let wf = layout.fullscreen.size.w.max(1) as f32;
+    let hf = layout.fullscreen.size.h.max(1) as f32;
+    let active_rect = match sel_state.mode {
+        ScreenshotSelectMode::Region => sel_state.active_region_rect(wf, hf),
+        ScreenshotSelectMode::Window => sel_state.hovered_window_rect.map(|r| {
+            let x0 = r.x.clamp(0.0, wf);
+            let y0 = r.y.clamp(0.0, hf);
+            let x1 = (r.x + r.w).clamp(x0, wf);
+            let y1 = (r.y + r.h).clamp(y0, hf);
+            Rect::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
+        }),
+    };
+    let tb = ScreenshotToolbarRegions::compute(wf, hf);
+    let dragging_over_bar = (sel_state.drag_start.is_some() || sel_state.active_handle.is_some())
+        && active_rect.is_some_and(|r| r.y + r.h > tb.bar.y - 10.0);
+    if dragging_over_bar {
+        return None;
+    }
+
+    let show_hint = sel_state.drag_start.is_none() && sel_state.active_handle.is_none();
+    let hint = if show_hint {
+        Some(match (sel_state.mode, sel_state.locked_rect.is_some()) {
+            (ScreenshotSelectMode::Region, false) => "Drag to select region · Click Screen for full capture · Esc to cancel",
+            (ScreenshotSelectMode::Region, true) => "Drag handles to adjust · Arrows to nudge · Enter or Capture to save",
+            (ScreenshotSelectMode::Window, _) => "Click any window to capture cleanly · Esc to cancel",
+        })
+    } else {
+        None
+    };
+
+    let hint_box = hint.map(|h_str| {
+        let hw = fonts.measure_width(h_str, 11.5);
+        let hx = ((wf - hw - 24.0) * 0.5).max(12.0);
+        let hy = (tb.bar.y - 34.0).max(12.0);
+        (h_str, Rect::new(hx, hy, hw + 24.0, 25.0))
+    });
+
+    let shadow_pad_x = 18.0_f32;
+    let shadow_pad_top = 12.0_f32;
+    let shadow_pad_bot = 20.0_f32;
+    let mut x0 = tb.bar.x - shadow_pad_x;
+    let mut x1 = tb.bar.x + tb.bar.w + shadow_pad_x;
+    let mut y0 = tb.bar.y - shadow_pad_top;
+    let y1 = (tb.bar.y + tb.bar.h + shadow_pad_bot).min(hf);
+    if let Some((_, hr)) = &hint_box {
+        x0 = x0.min(hr.x - 4.0);
+        x1 = x1.max(hr.x + hr.w + 4.0);
+        y0 = y0.min(hr.y - 4.0);
+    }
+    x0 = x0.max(0.0).floor();
+    y0 = y0.max(0.0).floor();
+    let bw = (x1.min(wf) - x0).ceil().max(1.0) as i32;
+    let bh = (y1 - y0).ceil().max(1.0) as i32;
+
+    let mut pixels = vec![0u8; (bw * bh * 4) as usize];
+    let mut canvas = Canvas::new(bw, bh, &mut pixels);
+    let palette = theme.palette();
+    let white = Color::from_rgb_hex(0xFFFFFF);
+
+    let bx = tb.bar.x - x0;
+    let by = tb.bar.y - y0;
+    let br = tb.bar.h * 0.5;
+    canvas.draw_outer_pill_shadow(bx, by, tb.bar.w, tb.bar.h, br, 8, 3.0, 0.26, true);
+    canvas.fill_rounded_rect(
+        bx,
+        by,
+        tb.bar.w,
+        tb.bar.h,
+        br,
+        Color::from_rgba8(22, 25, 34, 224),
+    );
+    canvas.stroke_rounded_rect(
+        bx,
+        by,
+        tb.bar.w,
+        tb.bar.h,
+        br,
+        0.75,
+        Color::from_rgba8(0, 0, 0, 72),
+    );
+    canvas.stroke_rounded_rect(
+        bx + 0.5,
+        by + 0.5,
+        tb.bar.w - 1.0,
+        tb.bar.h - 1.0,
+        br - 0.5,
+        0.75,
+        white.with_alpha(0.28),
+    );
+
+    let delay_lbl = match sel_state.delay_secs {
+        3 => "3s",
+        5 => "5s",
+        _ => "0s",
+    };
+    let target_lbl = match sel_state.save_target {
+        ScreenshotSaveTarget::FileAndClipboard => "Save+Copy",
+        ScreenshotSaveTarget::ClipboardOnly => "Clipboard",
+        ScreenshotSaveTarget::FileOnly => "File only",
+    };
+    let can_capture = match sel_state.mode {
+        ScreenshotSelectMode::Region => sel_state.locked_rect.is_some(),
+        ScreenshotSelectMode::Window => sel_state.hovered_window_rect.is_some(),
+    };
+    let btns: [(Rect, &str, bool, bool, bool); 8] = [
+        (tb.region_btn, "Region", sel_state.mode == ScreenshotSelectMode::Region, false, true),
+        (tb.window_btn, "Window", sel_state.mode == ScreenshotSelectMode::Window, false, true),
+        (tb.fullscreen_btn, "Screen", false, false, true),
+        (tb.delay_btn, delay_lbl, sel_state.delay_secs > 0, false, true),
+        (tb.pointer_btn, "Cursor", sel_state.include_pointer, false, true),
+        (tb.target_btn, target_lbl, false, false, true),
+        (tb.capture_btn, "Capture", can_capture, false, can_capture),
+        (tb.cancel_btn, "Cancel", false, true, true),
+    ];
+    for (rect, label, active, danger, enabled) in btns {
+        let hovered = enabled && rect.contains(ui.pointer_x, ui.pointer_y);
+        let bg = if active {
+            palette.accent
+        } else if hovered && danger {
+            Color::from_rgba8(229, 72, 77, 204)
+        } else if hovered {
+            white.with_alpha(0.22)
+        } else {
+            Color::from_rgba8(255, 255, 255, if enabled { 22 } else { 10 })
+        };
+        let rx = rect.x - x0;
+        let ry = rect.y - y0;
+        let btn_r = rect.h * 0.5;
+        canvas.fill_rounded_rect(rx, ry, rect.w, rect.h, btn_r, bg);
+        canvas.stroke_rounded_rect(
+            rx + 0.5,
+            ry + 0.5,
+            rect.w - 1.0,
+            rect.h - 1.0,
+            btn_r - 0.5,
+            0.75,
+            white.with_alpha(if active { 0.34 } else { 0.20 }),
+        );
+        let lw = fonts.measure_width_bold(label, 12.0);
+        let txt_col = if enabled { white } else { white.with_alpha(0.42) };
+        canvas.draw_text_bold(
+            fonts,
+            label,
+            rx + (rect.w - lw) * 0.5,
+            ry + 20.0,
+            12.0,
+            txt_col,
+        );
+    }
+
+    let div_col = white.with_alpha(0.18);
+    let div1_x = (tb.fullscreen_btn.x + tb.fullscreen_btn.w + tb.delay_btn.x) * 0.5 - x0;
+    let div2_x = (tb.target_btn.x + tb.target_btn.w + tb.capture_btn.x) * 0.5 - x0;
+    canvas.draw_line(div1_x, by + 10.0, div1_x, by + tb.bar.h - 10.0, 1.0, div_col);
+    canvas.draw_line(div2_x, by + 10.0, div2_x, by + tb.bar.h - 10.0, 1.0, div_col);
+
+    if let Some((h_str, hr)) = hint_box {
+        let hx = hr.x - x0;
+        let hy = hr.y - y0;
+        canvas.fill_rounded_rect(
+            hx,
+            hy,
+            hr.w,
+            hr.h,
+            12.5,
+            Color::from_rgba8(18, 20, 28, 198),
+        );
+        canvas.stroke_rounded_rect(
+            hx + 0.5,
+            hy + 0.5,
+            hr.w - 1.0,
+            hr.h - 1.0,
+            12.0,
+            0.75,
+            white.with_alpha(0.22),
+        );
+        canvas.draw_text(fonts, h_str, hx + 12.0, hy + 16.5, 11.5, white.with_alpha(0.92));
+    }
+
+    let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (bw, bh), 1, Transform::Normal, None);
+    Some((Rect::new(x0, y0, bw as f32, bh as f32), buf))
+}
+
+/// Rasterizes ONLY the small live `W × H` badge (+ optional `"Capture ↵"` pill, or countdown badge)
+/// in tight local buffers (~15 KB) so dragging stays GPU-bound at full display refresh rate.
+pub fn render_screenshot_select_badges(
+    layout: &ShellLayout,
+    theme: &RageTheme,
+    fonts: &mut FontCache,
+    sel_state: &ScreenshotSelectState,
+    ui: &UiInteraction,
+    now: Instant,
+) -> (Option<(Rect, MemoryRenderBuffer)>, Option<(Rect, MemoryRenderBuffer)>) {
+    let wf = layout.fullscreen.size.w.max(1) as f32;
+    let hf = layout.fullscreen.size.h.max(1) as f32;
+    let palette = theme.palette();
+    let white = Color::from_rgb_hex(0xFFFFFF);
+
+    if let Some(deadline) = sel_state.countdown_until {
+        let bw = 112_i32;
+        let bh = 112_i32;
+        let mut pixels = vec![0u8; (bw * bh * 4) as usize];
+        let mut canvas = Canvas::new(bw, bh, &mut pixels);
+        let ox = (wf - 88.0) * 0.5;
+        let oy = (hf - 88.0) * 0.5;
+        let x0 = (ox - 12.0).max(0.0).floor();
+        let y0 = (oy - 12.0).max(0.0).floor();
+        let cx = ox - x0;
+        let cy = oy - y0;
+        canvas.draw_outer_pill_shadow(cx, cy, 88.0, 88.0, 44.0, 10, 4.0, 0.30, true);
+        canvas.fill_circle(cx + 44.0, cy + 44.0, 42.0, Color::from_rgba8(22, 25, 34, 224));
+        canvas.stroke_circle(cx + 44.0, cy + 44.0, 40.0, 2.5, palette.accent);
+        let rem_s = deadline.saturating_duration_since(now).as_secs_f32().ceil().max(1.0) as u32;
+        let txt = rem_s.to_string();
+        let tw = fonts.measure_width_bold(&txt, 34.0);
+        canvas.draw_text_bold(fonts, &txt, cx + 44.0 - tw * 0.5, cy + 56.0, 34.0, white);
+        let buf = MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (bw, bh), 1, Transform::Normal, None);
+        return (Some((Rect::new(x0, y0, bw as f32, bh as f32), buf)), None);
+    }
+
+    let active_rect = match sel_state.mode {
+        ScreenshotSelectMode::Region => sel_state.active_region_rect(wf, hf),
+        ScreenshotSelectMode::Window => sel_state.hovered_window_rect.map(|r| {
+            let x0 = r.x.clamp(0.0, wf);
+            let y0 = r.y.clamp(0.0, hf);
+            let x1 = (r.x + r.w).clamp(x0, wf);
+            let y1 = (r.y + r.h).clamp(y0, hf);
+            Rect::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
+        }),
+    };
+    let Some(r) = active_rect else {
+        return (None, None);
+    };
+
+    let dim_text = match (sel_state.mode, sel_state.hovered_window_title.as_deref()) {
+        (ScreenshotSelectMode::Window, Some(t)) if !t.is_empty() => {
+            let short = fonts.elide_text(t, 180.0, 12.0, true);
+            format!("{short} · {} × {}", r.w.round() as i32, r.h.round() as i32)
+        }
+        _ => format!("{} × {}", r.w.round() as i32, r.h.round() as i32),
+    };
+    let tw = fonts.measure_width_bold(&dim_text, 12.0);
+    let pill_w = tw + 18.0;
+    let pill_h = 24.0;
+    let px = r.x.clamp(10.0, (wf - pill_w - 10.0).max(10.0));
+    let py = if r.y >= pill_h + 10.0 {
+        r.y - pill_h - 6.0
+    } else {
+        (r.y + 8.0).min(hf - pill_h - 10.0)
+    };
+    let bx = (px - 2.0).max(0.0).floor();
+    let by = (py - 2.0).max(0.0).floor();
+    let bw = (pill_w + 4.0).ceil().max(1.0) as i32;
+    let bh = (pill_h + 4.0).ceil().max(1.0) as i32;
+    let mut b_pixels = vec![0u8; (bw * bh * 4) as usize];
+    let mut b_canvas = Canvas::new(bw, bh, &mut b_pixels);
+    let pill_r = pill_h * 0.5;
+    b_canvas.fill_rounded_rect(px - bx, py - by, pill_w, pill_h, pill_r, Color::from_rgba8(20, 22, 30, 218));
+    b_canvas.stroke_rounded_rect(px - bx, py - by, pill_w, pill_h, pill_r, 0.75, white.with_alpha(0.30));
+    b_canvas.draw_text_bold(fonts, &dim_text, (px - bx) + 9.0, (py - by) + 16.0, 12.0, white);
+    let badge_buf = MemoryRenderBuffer::from_slice(&b_pixels, Fourcc::Argb8888, (bw, bh), 1, Transform::Normal, None);
+    let badge = Some((Rect::new(bx, by, bw as f32, bh as f32), badge_buf));
+
+    let mut cap = None;
+    if sel_state.mode == ScreenshotSelectMode::Region && sel_state.locked_rect.is_some() {
+        let cap_r = region_capture_pill_rect(r, wf, hf);
+        if cap_r.x >= px + pill_w + 6.0 || (cap_r.y - py).abs() > pill_h {
+            let cx0 = (cap_r.x - 2.0).max(0.0).floor();
+            let cy0 = (cap_r.y - 2.0).max(0.0).floor();
+            let cw = (cap_r.w + 4.0).ceil().max(1.0) as i32;
+            let ch = (cap_r.h + 4.0).ceil().max(1.0) as i32;
+            let mut c_pixels = vec![0u8; (cw * ch * 4) as usize];
+            let mut c_canvas = Canvas::new(cw, ch, &mut c_pixels);
+            let hov = cap_r.contains(ui.pointer_x, ui.pointer_y);
+            let cap_col = if hov {
+                Color::from_rgba8(
+                    ((palette.accent.r * 255.0) + 18.0).min(255.0) as u8,
+                    ((palette.accent.g * 255.0) + 18.0).min(255.0) as u8,
+                    ((palette.accent.b * 255.0) + 18.0).min(255.0) as u8,
+                    255,
+                )
+            } else {
+                palette.accent
+            };
+            c_canvas.fill_rounded_rect(cap_r.x - cx0, cap_r.y - cy0, cap_r.w, cap_r.h, 12.0, cap_col);
+            let lbl = "Capture ↵";
+            let lw = fonts.measure_width_bold(lbl, 11.5);
+            c_canvas.draw_text_bold(fonts, lbl, (cap_r.x - cx0) + (cap_r.w - lw) * 0.5, (cap_r.y - cy0) + 16.0, 11.5, white);
+            let c_buf = MemoryRenderBuffer::from_slice(&c_pixels, Fourcc::Argb8888, (cw, ch), 1, Transform::Normal, None);
+            cap = Some((Rect::new(cx0, cy0, cw as f32, ch as f32), c_buf));
+        }
+    }
+
+    (badge, cap)
 }
 
 fn wrap_two_lines(fonts: &mut FontCache, text: &str, max_w: f32, size: f32) -> (String, String) {

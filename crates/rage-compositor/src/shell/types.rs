@@ -293,6 +293,10 @@ pub enum PopupAction {
         menu_path: String,
         item_id: i32,
     },
+    TrayActivate {
+        bus_name: String,
+        object_path: String,
+    },
     ActivateTrayOverflow(usize),
     SetKeyboardLayout(usize),
     ToggleShowInputName,
@@ -808,6 +812,7 @@ pub struct ShellClickResult {
     pub dock_magnify_changed: Option<bool>,
     pub tray_click: Option<TrayClickAction>,
     pub tray_menu_event: Option<(String, String, i32)>,
+    pub tray_activate: Option<(String, String)>,
     pub focus_window_key: Option<u32>,
     pub close_window_key: Option<u32>,
     pub switch_workspace: Option<usize>,

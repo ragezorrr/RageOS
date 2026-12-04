@@ -10,23 +10,17 @@ use rage_ui::{
 pub enum Tool {
     Arrow,
     Rect,
-    Pen,
-    Highlight,
     Text,
     Blur,
-    Pixelate,
     Crop,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 8] = [
+    pub const ALL: [Tool; 5] = [
         Tool::Arrow,
         Tool::Rect,
-        Tool::Pen,
-        Tool::Highlight,
         Tool::Text,
         Tool::Blur,
-        Tool::Pixelate,
         Tool::Crop,
     ];
 
@@ -42,68 +36,28 @@ impl Tool {
         match self {
             Tool::Arrow => "tool_arrow",
             Tool::Rect => "tool_rect",
-            Tool::Pen => "tool_pen",
-            Tool::Highlight => "tool_highlight",
             Tool::Text => "tool_text",
             Tool::Blur => "tool_blur",
-            Tool::Pixelate => "tool_pixelate",
             Tool::Crop => "tool_crop",
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StrokePreset {
-    Small,
-    Medium,
-    Large,
+pub fn stroke_px_for_image(img_w: i32, img_h: i32) -> f32 {
+    let scale = (img_w.max(img_h) as f32 / 1400.0).clamp(0.75, 2.2);
+    (5.0 * scale).max(2.5)
 }
 
-impl StrokePreset {
-    pub fn from_index(idx: usize) -> Self {
-        match idx {
-            0 => Self::Small,
-            2 => Self::Large,
-            _ => Self::Medium,
-        }
-    }
-
-    pub fn index(self) -> usize {
-        match self {
-            Self::Small => 0,
-            Self::Medium => 1,
-            Self::Large => 2,
-        }
-    }
-
-    pub fn px(self, img_w: i32, img_h: i32) -> f32 {
-        let base = match self {
-            Self::Small => 3.0,
-            Self::Medium => 5.5,
-            Self::Large => 10.0,
-        };
-        let scale = (img_w.max(img_h) as f32 / 1400.0).clamp(0.75, 2.4);
-        (base * scale).max(2.0)
-    }
-
-    pub fn font_px(self, img_w: i32, img_h: i32) -> f32 {
-        let base = match self {
-            Self::Small => 18.0,
-            Self::Medium => 26.0,
-            Self::Large => 38.0,
-        };
-        let scale = (img_w.max(img_h) as f32 / 1400.0).clamp(0.8, 2.4);
-        base * scale
-    }
+pub fn font_px_for_image(img_w: i32, img_h: i32) -> f32 {
+    let scale = (img_w.max(img_h) as f32 / 1400.0).clamp(0.8, 2.2);
+    24.0 * scale
 }
 
-pub const SWATCH_COLORS: [Color; 6] = [
+pub const SWATCH_COLORS: [Color; 4] = [
     Color { r: 1.0, g: 0.231, b: 0.188, a: 1.0 }, // #FF3B30
     Color { r: 1.0, g: 0.624, b: 0.039, a: 1.0 }, // #FF9F0A
-    Color { r: 0.188, g: 0.820, b: 0.345, a: 1.0 }, // #30D158
-    Color { r: 0.039, g: 0.518, b: 1.0, a: 1.0 },   // #0A84FF
-    Color { r: 0.749, g: 0.353, b: 0.949, a: 1.0 }, // #BF5AF2
-    Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },       // #FFFFFF
+    Color { r: 0.039, g: 0.518, b: 1.0, a: 1.0 }, // #0A84FF
+    Color { r: 1.0, g: 1.0, b: 1.0, a: 1.0 },     // #FFFFFF
 ];
 
 #[derive(Debug, Clone, PartialEq)]
@@ -124,16 +78,6 @@ pub enum Annotation {
         color: Color,
         stroke: f32,
     },
-    Highlight {
-        points: Vec<(f32, f32)>,
-        color: Color,
-        stroke: f32,
-    },
-    Pen {
-        points: Vec<(f32, f32)>,
-        color: Color,
-        stroke: f32,
-    },
     Text {
         x: f32,
         y: f32,
@@ -147,13 +91,6 @@ pub enum Annotation {
         x1: f32,
         y1: f32,
         radius: usize,
-    },
-    Pixelate {
-        x0: f32,
-        y0: f32,
-        x1: f32,
-        y1: f32,
-        block: i32,
     },
 }
 
@@ -466,22 +403,6 @@ pub fn paint_annotation(canvas: &mut Canvas<'_>, fonts: &mut FontCache, ann: &An
                 canvas.stroke_rounded_rect(rx, ry, rw, rh, rad, *stroke, *color);
             }
         }
-        Annotation::Highlight {
-            points,
-            color,
-            stroke,
-        } => {
-            let col = color.with_alpha(0.36);
-            let width = (*stroke * 3.1).max(12.0);
-            paint_polyline(canvas, points, width, col);
-        }
-        Annotation::Pen {
-            points,
-            color,
-            stroke,
-        } => {
-            paint_polyline(canvas, points, *stroke, *color);
-        }
         Annotation::Text {
             x,
             y,
@@ -516,37 +437,7 @@ pub fn paint_annotation(canvas: &mut Canvas<'_>, fonts: &mut FontCache, ann: &An
                 canvas.box_blur_region(rx, ry, rw, rh, *radius);
             }
         }
-        Annotation::Pixelate {
-            x0,
-            y0,
-            x1,
-            y1,
-            block,
-        } => {
-            let rx = x0.min(*x1);
-            let ry = y0.min(*y1);
-            let rw = (x1 - x0).abs();
-            let rh = (y1 - y0).abs();
-            if rw >= 4.0 && rh >= 4.0 {
-                canvas.pixelate_region(rx, ry, rw, rh, *block);
-            }
-        }
     }
-}
-
-fn paint_polyline(canvas: &mut Canvas<'_>, points: &[(f32, f32)], width: f32, color: Color) {
-    if points.is_empty() {
-        return;
-    }
-    if points.len() == 1 {
-        canvas.fill_circle(points[0].0, points[0].1, width * 0.5, color);
-        return;
-    }
-    for pair in points.windows(2) {
-        canvas.draw_line(pair[0].0, pair[0].1, pair[1].0, pair[1].1, width, color);
-    }
-    let last = points[points.len() - 1];
-    canvas.fill_circle(last.0, last.1, width * 0.48, color);
 }
 
 fn crop_bgra_buffer(src_w: i32, src_h: i32, src: &[u8], crop: CropRect) -> (i32, i32, Vec<u8>) {
@@ -664,12 +555,12 @@ mod tests {
                 data,
             },
         );
-        doc.push_annotation(Annotation::Pixelate {
+        doc.push_annotation(Annotation::Blur {
             x0: 32.0,
             y0: 10.0,
             x1: 52.0,
             y1: 40.0,
-            block: 8,
+            radius: 6,
         });
         doc.apply_crop(Some(CropRect {
             x0: 20.0,

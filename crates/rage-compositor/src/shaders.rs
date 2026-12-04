@@ -417,6 +417,120 @@ void main() {
 }
 "#;
 
+/// Fullscreen GPU-accelerated screenshot selection veil, rule-of-thirds grid, borders, L-corners, and resize handles.
+pub const SCREENSHOT_VEIL_FRAG: &str = r#"
+precision highp float;
+
+varying vec2 v_coords;
+
+uniform vec2 size;
+uniform float alpha;
+uniform vec4 u_sel_rect;
+uniform vec2 u_pointer;
+uniform vec4 u_accent;
+uniform vec4 u_flags;
+
+vec4 blend_over(vec4 dst, vec4 src) {
+    float sa = clamp(src.a, 0.0, 1.0);
+    return vec4(src.rgb * sa + dst.rgb * (1.0 - sa), sa + dst.a * (1.0 - sa));
+}
+
+float round_box_sdf(vec2 p, vec2 half_size, float r) {
+    float cr = clamp(r, 0.0, min(half_size.x, half_size.y));
+    vec2 edge = abs(p) - half_size + vec2(cr);
+    return length(max(edge, 0.0)) + min(max(edge.x, edge.y), 0.0) - cr;
+}
+
+vec4 draw_handle(vec4 acc, vec2 px, vec2 center, float hovered, vec3 accent_rgb) {
+    float rad = hovered > 0.5 ? 5.8 : 4.8;
+    float d = length(px - center) - rad;
+    float sh = (1.0 - smoothstep(0.5, 1.8, d)) * 0.43;
+    acc = blend_over(acc, vec4(0.0, 0.0, 0.0, sh));
+    float fill_a = 1.0 - smoothstep(-0.7, 0.5, d);
+    float ring_t = 1.0 - smoothstep(0.7, 1.5, abs(d + 0.6));
+    vec3 hcol = mix(vec3(1.0), accent_rgb, ring_t);
+    return blend_over(acc, vec4(hcol, fill_a));
+}
+
+void main() {
+    vec2 px = v_coords * size;
+
+    if (u_sel_rect.z <= 0.5 || u_sel_rect.w <= 0.5) {
+        vec4 col = vec4(8.0 / 255.0 * 0.4235, 10.0 / 255.0 * 0.4235, 18.0 / 255.0 * 0.4235, 0.4235);
+        if (u_flags.z > 0.5 && u_pointer.x >= 0.0 && u_pointer.y >= 0.0) {
+            float cross_m = max(
+                step(abs(px.x - u_pointer.x), 0.5),
+                step(abs(px.y - u_pointer.y), 0.5)
+            );
+            col = blend_over(col, vec4(1.0, 1.0, 1.0, 0.18 * cross_m));
+        }
+        gl_FragColor = col * alpha;
+        return;
+    }
+
+    vec2 r_pos = u_sel_rect.xy;
+    vec2 r_size = u_sel_rect.zw;
+    float is_win = u_flags.x;
+    float is_locked = u_flags.y;
+    float show_thirds = u_flags.z;
+    float hov_idx = u_flags.w;
+    float radius = is_win > 0.5 ? 10.0 : 3.0;
+
+    vec2 half_sz = r_size * 0.5;
+    vec2 center = r_pos + half_sz;
+    float d = round_box_sdf(px - center, half_sz, radius);
+
+    float veil_a = 0.4941 * smoothstep(-0.5, 0.5, d);
+    vec4 acc = vec4(8.0 / 255.0 * veil_a, 10.0 / 255.0 * veil_a, 18.0 / 255.0 * veil_a, veil_a);
+
+    if (show_thirds > 0.5 && d < 0.0 && r_size.x >= 96.0 && r_size.y >= 96.0) {
+        float t1x = r_pos.x + r_size.x / 3.0;
+        float t2x = r_pos.x + r_size.x * 2.0 / 3.0;
+        float t1y = r_pos.y + r_size.y / 3.0;
+        float t2y = r_pos.y + r_size.y * 2.0 / 3.0;
+        float on_x = max(step(abs(px.x - t1x), 0.5), step(abs(px.x - t2x), 0.5));
+        float on_y = max(step(abs(px.y - t1y), 0.5), step(abs(px.y - t2y), 0.5));
+        float inside_margin = step(2.0, min(px.x - r_pos.x, r_pos.x + r_size.x - px.x))
+                            * step(2.0, min(px.y - r_pos.y, r_pos.y + r_size.y - px.y));
+        acc = blend_over(acc, vec4(1.0, 1.0, 1.0, 0.22 * max(on_x, on_y) * inside_margin));
+    }
+
+    float outer_stroke = (1.0 - smoothstep(0.9, 2.1, abs(d - 0.8))) * 0.51;
+    acc = blend_over(acc, vec4(0.0, 0.0, 0.0, outer_stroke));
+
+    vec3 rim_col = is_win > 0.5 ? u_accent.rgb : vec3(0.95);
+    float inner_stroke = 1.0 - smoothstep(0.6, 1.4, abs(d));
+    acc = blend_over(acc, vec4(rim_col, inner_stroke));
+
+    if (is_win < 0.5 && r_size.x >= 20.0 && r_size.y >= 20.0) {
+        if (is_locked < 0.5 && show_thirds > 0.5) {
+            float arm = min(14.0, min(r_size.x, r_size.y) * 0.35);
+            vec2 right_bot = r_pos + r_size;
+            float dx0 = px.x - r_pos.x;
+            float dx1 = right_bot.x - px.x;
+            float dy0 = px.y - r_pos.y;
+            float dy1 = right_bot.y - px.y;
+            float h_band = max(step(abs(dy0), 1.5), step(abs(dy1), 1.5))
+                * max(step(0.0, dx0) * step(dx0, arm), step(0.0, dx1) * step(dx1, arm));
+            float v_band = max(step(abs(dx0), 1.5), step(abs(dx1), 1.5))
+                * max(step(0.0, dy0) * step(dy0, arm), step(0.0, dy1) * step(dy1, arm));
+            acc = blend_over(acc, vec4(u_accent.rgb, max(h_band, v_band)));
+        } else if (is_locked > 0.5) {
+            acc = draw_handle(acc, px, r_pos, step(abs(hov_idx - 0.0), 0.2), u_accent.rgb);
+            acc = draw_handle(acc, px, vec2(center.x, r_pos.y), step(abs(hov_idx - 1.0), 0.2), u_accent.rgb);
+            acc = draw_handle(acc, px, vec2(r_pos.x + r_size.x, r_pos.y), step(abs(hov_idx - 2.0), 0.2), u_accent.rgb);
+            acc = draw_handle(acc, px, vec2(r_pos.x, center.y), step(abs(hov_idx - 3.0), 0.2), u_accent.rgb);
+            acc = draw_handle(acc, px, vec2(r_pos.x + r_size.x, center.y), step(abs(hov_idx - 4.0), 0.2), u_accent.rgb);
+            acc = draw_handle(acc, px, vec2(r_pos.x, r_pos.y + r_size.y), step(abs(hov_idx - 5.0), 0.2), u_accent.rgb);
+            acc = draw_handle(acc, px, vec2(center.x, r_pos.y + r_size.y), step(abs(hov_idx - 6.0), 0.2), u_accent.rgb);
+            acc = draw_handle(acc, px, r_pos + r_size, step(abs(hov_idx - 7.0), 0.2), u_accent.rgb);
+        }
+    }
+
+    gl_FragColor = acc * alpha;
+}
+"#;
+
 /// Compiled shader programs owned by the shell renderer.
 #[derive(Debug, Clone)]
 pub struct ShellShaders {
@@ -424,6 +538,7 @@ pub struct ShellShaders {
     pub rounded_glass: GlesPixelProgram,
     pub drop_shadow: GlesPixelProgram,
     pub night_color: GlesPixelProgram,
+    pub screenshot_veil: GlesPixelProgram,
     pub kawase_blur: GlesTexProgram,
     pub frosted_panel: GlesTexProgram,
 }
@@ -481,11 +596,21 @@ impl ShellShaders {
             NIGHT_COLOR_FRAG,
             &[UniformName::new("u_strength", UniformType::_1f)],
         )?;
+        let screenshot_veil = renderer.compile_custom_pixel_shader(
+            SCREENSHOT_VEIL_FRAG,
+            &[
+                UniformName::new("u_sel_rect", UniformType::_4f),
+                UniformName::new("u_pointer", UniformType::_2f),
+                UniformName::new("u_accent", UniformType::_4f),
+                UniformName::new("u_flags", UniformType::_4f),
+            ],
+        )?;
         Ok(Self {
             wallpaper,
             rounded_glass,
             drop_shadow,
             night_color,
+            screenshot_veil,
             kawase_blur,
             frosted_panel,
         })

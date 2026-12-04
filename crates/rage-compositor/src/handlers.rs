@@ -1475,6 +1475,10 @@ impl RageState {
             self.note_shell_activation_intent();
             self.trigger_tray_menu_event(bus_name, menu_path, item_id);
         }
+        if let Some((bus_name, object_path)) = click.tray_activate {
+            self.note_shell_activation_intent();
+            self.trigger_tray_activate(bus_name, object_path);
+        }
         if let Some(key) = click.focus_window_key {
             self.focus_window_by_key(key, serial);
         }

@@ -1375,6 +1375,30 @@ impl RageState {
         }
     }
 
+    /// Invokes SNI `Activate` on a tray item (used by the native fallback tray menu).
+    pub fn trigger_tray_activate(&self, bus_name: String, object_path: String) {
+        std::thread::spawn(move || {
+            let _ = futures_lite::future::block_on(async move {
+                let conn = zbus::Connection::session().await?;
+                if call_sni_point_method(&conn, &bus_name, &object_path, "Activate", 0, 0)
+                    .await
+                    .is_err()
+                {
+                    let _ = call_sni_point_method(
+                        &conn,
+                        &bus_name,
+                        &object_path,
+                        "SecondaryActivate",
+                        0,
+                        0,
+                    )
+                    .await;
+                }
+                Ok::<(), zbus::Error>(())
+            });
+        });
+    }
+
     /// Executes an interactive StatusNotifierItem click or DBusMenu fetch on a background thread.
     pub fn trigger_tray_click(&self, action: TrayClickAction) {
         let tx = self.tray_menu_tx.clone();
@@ -1385,9 +1409,10 @@ impl RageState {
                 let want_menu = action.is_right_click
                     || (action.item.item_is_menu && action.item.menu_path.is_some());
                 if want_menu {
-                    if let Some(menu_path) = action.item.menu_path.as_deref() {
+                    let candidates = collect_dbusmenu_candidates(&conn, &action.item).await;
+                    for menu_path in candidates {
                         if let Some(items) =
-                            fetch_dbusmenu_items(&conn, &action.item.bus_name, menu_path).await
+                            fetch_dbusmenu_items(&conn, &action.item.bus_name, &menu_path).await
                         {
                             if !items.is_empty() {
                                 if tx
@@ -1404,16 +1429,43 @@ impl RageState {
                             }
                         }
                     }
-                    let method = if action.is_right_click {
-                        "ContextMenu"
-                    } else {
-                        "Activate"
-                    };
+                    // Never invoke SNI `ContextMenu` on right-click so third-party apps do not paint
+                    // external popup windows outside the compositor's native menu styling.
+                    if action.is_right_click {
+                        let title = if !action.item.title.trim().is_empty() {
+                            action.item.title.trim().to_string()
+                        } else if !action.item.id.trim().is_empty() {
+                            action.item.id.trim().to_string()
+                        } else {
+                            "Application".to_string()
+                        };
+                        let fallback = vec![
+                            PopupMenuItem::header(title),
+                            PopupMenuItem::item(
+                                "Open",
+                                PopupAction::TrayActivate {
+                                    bus_name: action.item.bus_name.clone(),
+                                    object_path: action.item.object_path.clone(),
+                                },
+                            ),
+                        ];
+                        if tx
+                            .send((
+                                format!("tray:{}", action.item.service),
+                                action.anchor_x,
+                                fallback,
+                            ))
+                            .is_ok()
+                        {
+                            wake.notify();
+                        }
+                        return Ok(());
+                    }
                     let _ = call_sni_point_method(
                         &conn,
                         &action.item.bus_name,
                         &action.item.object_path,
-                        method,
+                        "Activate",
                         action.x,
                         action.y,
                     )
@@ -2068,6 +2120,78 @@ pub fn strip_menu_mnemonic(raw: &str) -> String {
     out.trim().to_string()
 }
 
+struct DbusMenuProps {
+    label: String,
+    item_type: String,
+    visible: bool,
+    enabled: bool,
+    is_submenu: bool,
+    toggle_state: Option<i32>,
+}
+
+/// Unwraps nested `zvariant::Value::Value` containers returned inside `a{sv}` / `av`.
+fn unwrap_variant<'a>(mut v: &'a zbus::zvariant::Value<'a>) -> &'a zbus::zvariant::Value<'a> {
+    while let zbus::zvariant::Value::Value(inner) = v {
+        v = inner.as_ref();
+    }
+    v
+}
+
+/// Extracts `com.canonical.dbusmenu` node properties from an `a{sv}` dictionary.
+fn extract_dbusmenu_props(val: &zbus::zvariant::Value<'_>) -> DbusMenuProps {
+    let mut props = DbusMenuProps {
+        label: String::new(),
+        item_type: String::new(),
+        visible: true,
+        enabled: true,
+        is_submenu: false,
+        toggle_state: None,
+    };
+    let zbus::zvariant::Value::Dict(dict) = unwrap_variant(val) else {
+        return props;
+    };
+    for (k, v) in dict.iter() {
+        let zbus::zvariant::Value::Str(ks) = unwrap_variant(k) else {
+            continue;
+        };
+        let v = unwrap_variant(v);
+        match ks.as_str() {
+            "label" => {
+                if let zbus::zvariant::Value::Str(s) = v {
+                    props.label = strip_menu_mnemonic(s.as_str());
+                }
+            }
+            "type" => {
+                if let zbus::zvariant::Value::Str(s) = v {
+                    props.item_type = s.as_str().to_string();
+                }
+            }
+            "visible" => {
+                if let zbus::zvariant::Value::Bool(b) = v {
+                    props.visible = *b;
+                }
+            }
+            "enabled" => {
+                if let zbus::zvariant::Value::Bool(b) = v {
+                    props.enabled = *b;
+                }
+            }
+            "children-display" => {
+                if let zbus::zvariant::Value::Str(s) = v {
+                    props.is_submenu = s.as_str() == "submenu";
+                }
+            }
+            "toggle-state" => match v {
+                zbus::zvariant::Value::I32(n) => props.toggle_state = Some(*n),
+                zbus::zvariant::Value::U32(n) => props.toggle_state = Some(*n as i32),
+                _ => {}
+            },
+            _ => {}
+        }
+    }
+    props
+}
+
 fn parse_dbusmenu_node(
     val: &zbus::zvariant::Value<'_>,
     bus_name: &str,
@@ -2075,115 +2199,84 @@ fn parse_dbusmenu_node(
     out: &mut Vec<PopupMenuItem>,
     indent: &str,
 ) {
-    let zbus::zvariant::Value::Structure(s) = val else {
+    let zbus::zvariant::Value::Structure(s) = unwrap_variant(val) else {
         return;
     };
     let fields = s.fields();
     if fields.len() < 3 {
         return;
     }
-    let item_id = match &fields[0] {
+    let item_id = match unwrap_variant(&fields[0]) {
         zbus::zvariant::Value::I32(v) => *v,
         zbus::zvariant::Value::U32(v) => *v as i32,
         _ => return,
     };
 
-    let mut label = String::new();
-    let mut item_type = String::new();
-    let mut visible = true;
-    let mut enabled = true;
-    let mut toggle_state: Option<i32> = None;
-
-    if let zbus::zvariant::Value::Dict(dict) = &fields[1] {
-        for (k, v) in dict.iter() {
-            let zbus::zvariant::Value::Str(ks) = k else {
-                continue;
-            };
-            match ks.as_str() {
-                "label" => {
-                    if let zbus::zvariant::Value::Str(s) = v {
-                        label = strip_menu_mnemonic(s.as_str());
-                    }
-                }
-                "type" => {
-                    if let zbus::zvariant::Value::Str(s) = v {
-                        item_type = s.as_str().to_string();
-                    }
-                }
-                "visible" => {
-                    if let zbus::zvariant::Value::Bool(b) = v {
-                        visible = *b;
-                    }
-                }
-                "enabled" => {
-                    if let zbus::zvariant::Value::Bool(b) = v {
-                        enabled = *b;
-                    }
-                }
-                "toggle-state" => match v {
-                    zbus::zvariant::Value::I32(n) => toggle_state = Some(*n),
-                    zbus::zvariant::Value::U32(n) => toggle_state = Some(*n as i32),
-                    _ => {}
-                },
-                _ => {}
-            }
+    let props = extract_dbusmenu_props(&fields[1]);
+    if !props.visible {
+        return;
+    }
+    if props.item_type == "separator" {
+        if !out.last().is_some_and(|it| it.is_separator) {
+            out.push(PopupMenuItem::separator());
         }
+        return;
     }
 
-    if !visible {
-        return;
-    }
-    if item_type == "separator" {
-        out.push(PopupMenuItem::separator());
-        return;
-    }
-    if !label.is_empty() {
-        let prefix = if toggle_state == Some(1) { "✓ " } else { "" };
-        let full_label = format!("{indent}{prefix}{label}");
-        let action = if enabled {
-            PopupAction::TrayMenuEvent {
+    let children = match unwrap_variant(&fields[2]) {
+        zbus::zvariant::Value::Array(arr) => Some(arr),
+        _ => None,
+    };
+    let has_children = children.is_some_and(|arr| !arr.is_empty());
+
+    if !props.label.is_empty() {
+        let prefix = if props.toggle_state == Some(1) { "✓ " } else { "" };
+        let full_label = format!("{indent}{prefix}{}", props.label);
+        if !props.enabled {
+            out.push(PopupMenuItem::disabled(full_label));
+        } else if props.is_submenu && has_children {
+            out.push(PopupMenuItem::header(full_label));
+        } else {
+            let action = PopupAction::TrayMenuEvent {
                 bus_name: bus_name.to_string(),
                 menu_path: menu_path.to_string(),
                 item_id,
+            };
+            let lower = props.label.to_ascii_lowercase();
+            if lower == "quit"
+                || lower == "exit"
+                || lower == "выход"
+                || lower.starts_with("quit ")
+                || lower.starts_with("exit ")
+            {
+                out.push(PopupMenuItem::destructive(full_label, action));
+            } else {
+                out.push(PopupMenuItem::item(full_label, action));
             }
-        } else {
-            PopupAction::Noop
-        };
-        let lower = label.to_ascii_lowercase();
-        if lower == "quit" || lower == "exit" || lower == "выход" {
-            out.push(PopupMenuItem::destructive(full_label, action));
-        } else {
-            out.push(PopupMenuItem::item(full_label, action));
         }
     }
 
-    if let zbus::zvariant::Value::Array(children) = &fields[2] {
-        let next_indent = if label.is_empty() {
+    if let Some(children) = children {
+        let next_indent = if props.label.is_empty() {
             indent.to_string()
         } else {
             format!("{indent}  ")
         };
         for child in children.iter() {
-            if let zbus::zvariant::Value::Value(boxed) = child {
-                parse_dbusmenu_node(boxed, bus_name, menu_path, out, &next_indent);
-            } else {
-                parse_dbusmenu_node(child, bus_name, menu_path, out, &next_indent);
-            }
+            parse_dbusmenu_node(child, bus_name, menu_path, out, &next_indent);
         }
     }
 }
 
-async fn fetch_dbusmenu_items(
-    conn: &zbus::Connection,
+/// Calls `com.canonical.dbusmenu.GetLayout` at the requested depth and trims edge separators.
+async fn query_dbusmenu_layout(
+    proxy: &zbus::Proxy<'_>,
     bus_name: &str,
     menu_path: &str,
+    depth: i32,
 ) -> Option<Vec<PopupMenuItem>> {
-    let proxy = zbus::Proxy::new(conn, bus_name, menu_path, "com.canonical.dbusmenu")
-        .await
-        .ok()?;
-    let _ = proxy.call_method("AboutToShow", &(0i32,)).await;
     let reply = proxy
-        .call_method("GetLayout", &(0i32, 2i32, Vec::<&str>::new()))
+        .call_method("GetLayout", &(0i32, depth, Vec::<&str>::new()))
         .await
         .ok()?;
     let (_rev, root): DbusMenuLayoutPayload = reply.body().deserialize().ok()?;
@@ -2198,6 +2291,84 @@ async fn fetch_dbusmenu_items(
         out.pop();
     }
     Some(out)
+}
+
+async fn fetch_dbusmenu_items(
+    conn: &zbus::Connection,
+    bus_name: &str,
+    menu_path: &str,
+) -> Option<Vec<PopupMenuItem>> {
+    let builder = zbus::proxy::Builder::<zbus::Proxy<'_>>::new(conn)
+        .destination(bus_name)
+        .ok()?
+        .path(menu_path)
+        .ok()?
+        .interface("com.canonical.dbusmenu")
+        .ok()?
+        .cache_properties(zbus::proxy::CacheProperties::No);
+    let proxy = builder.build().await.ok()?;
+    let need_update = proxy
+        .call_method("AboutToShow", &(0i32,))
+        .await
+        .ok()
+        .and_then(|r| r.body().deserialize::<bool>().ok())
+        .unwrap_or(false);
+    if need_update {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let mut items = query_dbusmenu_layout(&proxy, bus_name, menu_path, 3).await?;
+    if items.is_empty() {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        items = query_dbusmenu_layout(&proxy, bus_name, menu_path, 3).await?;
+    }
+    Some(items)
+}
+
+/// Reads the SNI `Menu` property as either `ObjectPath` or `String`.
+async fn read_sni_menu_path(proxy: &zbus::Proxy<'_>) -> Option<String> {
+    if let Ok(path) = proxy
+        .get_property::<zbus::zvariant::OwnedObjectPath>("Menu")
+        .await
+    {
+        let s = path.as_str().trim().to_string();
+        if !s.is_empty() && s != "/" {
+            return Some(s);
+        }
+    }
+    if let Ok(path) = proxy.get_property::<String>("Menu").await {
+        let s = path.trim().to_string();
+        if !s.is_empty() && s != "/" {
+            return Some(s);
+        }
+    }
+    None
+}
+
+/// Collects deduplicated candidate DBusMenu object paths for a tray item.
+async fn collect_dbusmenu_candidates(conn: &zbus::Connection, item: &TrayItem) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |p: String| {
+        if !p.is_empty() && p != "/" && !out.contains(&p) {
+            out.push(p);
+        }
+    };
+    if let Some(stored) = &item.menu_path {
+        push_unique(stored.clone());
+    }
+    if let Some(sni_proxy) = build_sni_proxy(conn, &item.bus_name, &item.object_path).await {
+        if let Some(live) = read_sni_menu_path(&sni_proxy).await {
+            push_unique(live);
+        }
+    }
+    for common in [
+        "/MenuBar",
+        "/com/canonical/dbusmenu",
+        "/StatusNotifierItem/menu",
+        "/Menu",
+    ] {
+        push_unique(common.to_string());
+    }
+    out
 }
 
 async fn call_sni_point_method(
@@ -2289,12 +2460,7 @@ async fn resolve_tray_items(conn: &zbus::Connection, raw_items: Vec<String>) -> 
             .unwrap_or_default();
         let icon_pixmap = decode_sni_icon_pixmap(&pixmaps, 16)
             .or_else(|| resolve_tray_icon_from_name(&icon_name, icon_theme_path.as_deref(), 16));
-        let menu_path = proxy
-            .get_property::<zbus::zvariant::OwnedObjectPath>("Menu")
-            .await
-            .ok()
-            .map(|p| p.as_str().to_string())
-            .filter(|p| !p.is_empty() && p != "/");
+        let menu_path = read_sni_menu_path(&proxy).await;
         let item_is_menu = proxy
             .get_property::<bool>("ItemIsMenu")
             .await
@@ -2966,5 +3132,140 @@ mod tests {
         assert_eq!(strip_menu_mnemonic("_Show"), "Show");
         assert_eq!(strip_menu_mnemonic("Show__App"), "Show_App");
         assert_eq!(strip_menu_mnemonic("Показать окно"), "Показать окно");
+    }
+
+    #[test]
+    fn parses_dbusmenu_layout_with_variant_wrapped_props_and_children() {
+        use zbus::zvariant::{self, Value};
+
+        let disabled_item = Value::from((
+            1i32,
+            HashMap::from([
+                ("label", Value::from("1 task running")),
+                ("enabled", Value::from(false)),
+            ]),
+            Vec::<Value<'_>>::new(),
+        ));
+        let sep_item = Value::from((
+            2i32,
+            HashMap::from([("type", Value::from("separator"))]),
+            Vec::<Value<'_>>::new(),
+        ));
+        let toggled_item = Value::from((
+            3i32,
+            HashMap::from([
+                ("label", Value::from("_Notifications")),
+                ("toggle-state", Value::from(1i32)),
+            ]),
+            Vec::<Value<'_>>::new(),
+        ));
+        let hidden_item = Value::from((
+            4i32,
+            HashMap::from([("label", Value::from("Hidden")), ("visible", Value::from(false))]),
+            Vec::<Value<'_>>::new(),
+        ));
+        let nested_child = Value::from((
+            6i32,
+            HashMap::from([("label", Value::from("_Nested"))]),
+            Vec::<Value<'_>>::new(),
+        ));
+        let submenu_item = Value::from((
+            5i32,
+            HashMap::from([
+                ("label", Value::from("More")),
+                ("children-display", Value::from("submenu")),
+            ]),
+            vec![nested_child],
+        ));
+        let quit_item = Value::from((
+            7i32,
+            HashMap::from([("label", Value::from("_Quit Program"))]),
+            Vec::<Value<'_>>::new(),
+        ));
+
+        let payload = (
+            1u32,
+            (
+                0i32,
+                HashMap::<&str, Value<'_>>::new(),
+                vec![
+                    disabled_item,
+                    sep_item,
+                    toggled_item,
+                    hidden_item,
+                    submenu_item,
+                    quit_item,
+                ],
+            ),
+        );
+
+        let ctxt = zvariant::serialized::Context::new_dbus(zvariant::Endian::Little, 0);
+        let encoded = zvariant::to_bytes(ctxt, &payload).expect("serialize dbusmenu layout");
+        let ((rev, root), _): (DbusMenuLayoutPayload, usize) =
+            encoded.deserialize().expect("deserialize DbusMenuLayoutPayload");
+        assert_eq!(rev, 1);
+
+        let mut parsed = Vec::new();
+        for child in &root.2 {
+            parse_dbusmenu_node(child, ":1.99", "/MenuBar", &mut parsed, "");
+        }
+        assert_eq!(parsed.len(), 6);
+        assert_eq!(parsed[0].label, "1 task running");
+        assert!(parsed[0].disabled);
+        assert_eq!(parsed[0].action, PopupAction::Noop);
+
+        assert!(parsed[1].is_separator);
+
+        assert_eq!(parsed[2].label, "✓ Notifications");
+        assert!(!parsed[2].disabled);
+        assert_eq!(
+            parsed[2].action,
+            PopupAction::TrayMenuEvent {
+                bus_name: ":1.99".into(),
+                menu_path: "/MenuBar".into(),
+                item_id: 3,
+            }
+        );
+
+        assert_eq!(parsed[3].label, "More");
+        assert!(parsed[3].is_header);
+
+        assert_eq!(parsed[4].label, "  Nested");
+        assert_eq!(
+            parsed[4].action,
+            PopupAction::TrayMenuEvent {
+                bus_name: ":1.99".into(),
+                menu_path: "/MenuBar".into(),
+                item_id: 6,
+            }
+        );
+
+        assert_eq!(parsed[5].label, "Quit Program");
+        assert!(parsed[5].destructive);
+    }
+
+    #[test]
+    fn unwraps_double_boxed_variant_node() {
+        use zbus::zvariant::Value;
+
+        let inner = Value::from((
+            9i32,
+            HashMap::from([("label", Value::from("_Open App"))]),
+            Vec::<Value<'_>>::new(),
+        ));
+        let wrapped = Value::Value(Box::new(Value::Value(Box::new(inner))));
+        let mut parsed = Vec::new();
+        parse_dbusmenu_node(&wrapped, ":1.5", "/com/canonical/dbusmenu", &mut parsed, "");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].label, "Open App");
+        assert!(!parsed[0].disabled);
+        assert_eq!(
+            parsed[0].action,
+            PopupAction::TrayMenuEvent {
+                bus_name: ":1.5".into(),
+                menu_path: "/com/canonical/dbusmenu".into(),
+                item_id: 9,
+            }
+        );
     }
 }
