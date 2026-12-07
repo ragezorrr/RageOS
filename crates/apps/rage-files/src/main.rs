@@ -156,6 +156,7 @@ struct FilesApp {
     quick_preview: Option<QuickPreviewState>,
     confirm_empty_trash: bool,
     confirm_delete_permanent: bool,
+    confirm_run_executable: Option<PathBuf>,
     dir_fingerprint: Option<(i64, usize)>,
     last_dir_poll: Instant,
     status: String,
@@ -260,6 +261,7 @@ impl FilesApp {
             quick_preview: None,
             confirm_empty_trash: false,
             confirm_delete_permanent: false,
+            confirm_run_executable: None,
             dir_fingerprint: None,
             last_dir_poll: Instant::now(),
             status: String::new(),
@@ -1257,16 +1259,28 @@ impl FilesApp {
         }
     }
 
+    fn try_launch_executable(&mut self, path: &Path) {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file");
+        match launch_executable(path) {
+            Ok(()) => self.status = format!("Launched {name}"),
+            Err(e) if e == "NOT_EXECUTABLE" => {
+                self.confirm_run_executable = Some(path.to_path_buf());
+                self.status = format!("{name} does not have execute permission");
+            }
+            Err(err) => self.status = format!("Launch failed: {err}"),
+        }
+    }
+
     fn open_item(&mut self, item: FileItem) {
         if item.is_dir {
             self.navigate_dir(item.path);
         } else if is_archive_path(&item.path) {
             self.start_extract(item.path);
         } else if is_runnable_binary(&item.path) {
-            match launch_executable(&item.path) {
-                Ok(()) => self.status = format!("Launched {}", item.name),
-                Err(err) => self.status = format!("Launch failed: {err}"),
-            }
+            self.try_launch_executable(&item.path);
         } else {
             open_file_path(&item.path);
             self.status = format!("Opened {}", item.name);
@@ -2556,6 +2570,25 @@ impl RageApp for FilesApp {
                 destructive: true,
             });
         }
+        if let Some(ref exe_path) = self.confirm_run_executable {
+            let dw = 340.0_f32.min((ctx.width - 32.0).max(240.0));
+            let dh = 152.0;
+            let name = exe_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("file");
+            widgets.push(Widget::ConfirmDialog {
+                rect: Rect::new((ctx.width - dw) * 0.5, (ctx.height - dh) * 0.5, dw, dh),
+                id: "confirm_run_exec".into(),
+                title: "Make Executable & Run?".into(),
+                message: format!(
+                    "\"{name}\" is not marked executable. Grant execute permission and run it?"
+                ),
+                confirm_label: "Allow & Run".into(),
+                cancel_label: "Cancel".into(),
+                destructive: false,
+            });
+        }
         widgets
     }
 
@@ -3085,6 +3118,9 @@ impl RageApp for FilesApp {
                 self.confirm_empty_trash = false;
                 return true;
             }
+            if self.confirm_run_executable.take().is_some() {
+                return true;
+            }
             if self.path_bar.take().is_some() {
                 self.status = "Path edit canceled".into();
                 return true;
@@ -3200,6 +3236,7 @@ impl RageApp for FilesApp {
         if focused_input.is_some()
             || self.confirm_delete_permanent
             || self.confirm_empty_trash
+            || self.confirm_run_executable.is_some()
         {
             return false;
         }
@@ -3334,6 +3371,7 @@ impl RageApp for FilesApp {
                     self.drag_select = None;
                     self.confirm_empty_trash = false;
                     self.confirm_delete_permanent = false;
+                    self.confirm_run_executable = None;
                     match entry {
                         SidebarEntry::Place(place) => {
                             self.in_trash = place == ViewPlace::Trash;
@@ -3415,10 +3453,7 @@ impl RageApp for FilesApp {
                     "Empty Trash" => self.request_empty_trash(),
                     "Run" => {
                         if let Some(item) = self.selected_item().cloned() {
-                            match launch_executable(&item.path) {
-                                Ok(()) => self.status = format!("Launched {}", item.name),
-                                Err(err) => self.status = format!("Launch failed: {err}"),
-                            }
+                            self.try_launch_executable(&item.path);
                         }
                     }
                     "Make Executable" => {
@@ -3552,10 +3587,7 @@ impl RageApp for FilesApp {
             }
             ("run_selected", ActionValue::Trigger) => {
                 if let Some(item) = self.selected_item().cloned() {
-                    match launch_executable(&item.path) {
-                        Ok(()) => self.status = format!("Launched {}", item.name),
-                        Err(err) => self.status = format!("Launch failed: {err}"),
-                    }
+                    self.try_launch_executable(&item.path);
                 }
             }
             ("compress_selected", ActionValue::Trigger) => {
@@ -3601,6 +3633,21 @@ impl RageApp for FilesApp {
                 self.confirm_delete_permanent = false;
                 if confirmed {
                     self.delete_selected_permanently();
+                }
+            }
+            ("confirm_run_exec", ActionValue::Bool(confirmed)) => {
+                if let Some(path) = self.confirm_run_executable.take() {
+                    if confirmed {
+                        let name = path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("file")
+                            .to_string();
+                        match make_executable_and_launch(&path) {
+                            Ok(()) => self.status = format!("Launched {name}"),
+                            Err(err) => self.status = format!("Launch failed: {err}"),
+                        }
+                    }
                 }
             }
             ("tab_new", ActionValue::Trigger) => {
@@ -3926,7 +3973,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "--properties" => properties_path = args.next().map(PathBuf::from),
             "--pick-file" => pick_mode = Some(picker::PickerMode::Open),
             "--pick-dir" => pick_mode = Some(picker::PickerMode::SelectDir),
-            "--save-file" => pick_mode = Some(picker::PickerMode::Save),
+            "--save-file" | "--save-files" => pick_mode = Some(picker::PickerMode::Save),
+            "--multiple" => {}
+            "--choice" => {
+                let _ = args.next();
+            }
             "--dir" => picker_dir = args.next().map(PathBuf::from),
             "--filter" => picker_filter = args.next(),
             "--name" => picker_name = args.next(),
@@ -4190,7 +4241,8 @@ mod tests {
         make_executable(&elf_path).unwrap();
         assert!(has_exec_bit(&elf_path));
 
-        launch_executable(&script_path).unwrap();
+        assert!(launch_executable(&script_path).is_err());
+        make_executable_and_launch(&script_path).unwrap();
         let start = std::time::Instant::now();
         while !script_out.exists() && start.elapsed() < std::time::Duration::from_secs(2) {
             std::thread::sleep(std::time::Duration::from_millis(10));

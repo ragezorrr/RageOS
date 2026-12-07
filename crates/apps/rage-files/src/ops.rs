@@ -375,7 +375,7 @@ pub(crate) fn make_executable(path: &Path) -> std::io::Result<()> {
 
 pub(crate) fn launch_executable(path: &Path) -> Result<(), String> {
     if !has_exec_bit(path) {
-        make_executable(path).map_err(|e| format!("chmod +x failed: {e}"))?;
+        return Err("NOT_EXECUTABLE".to_string());
     }
     let cwd = path
         .parent()
@@ -389,6 +389,13 @@ pub(crate) fn launch_executable(path: &Path) -> Result<(), String> {
         .spawn()
         .map(|_| ())
         .map_err(|e| e.to_string())
+}
+
+pub(crate) fn make_executable_and_launch(path: &Path) -> Result<(), String> {
+    if !has_exec_bit(path) {
+        make_executable(path).map_err(|e| format!("chmod +x failed: {e}"))?;
+    }
+    launch_executable(path)
 }
 
 pub(crate) fn icon_for_file(item: &FileItem) -> IconKind {

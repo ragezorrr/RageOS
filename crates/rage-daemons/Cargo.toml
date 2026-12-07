@@ -8,6 +8,7 @@ license.workspace = true
 rage-theme.workspace = true
 rage-proto.workspace = true
 rage-sys.workspace = true
+libc.workspace = true
 flate2.workspace = true
 crc32fast.workspace = true
 futures-lite.workspace = true

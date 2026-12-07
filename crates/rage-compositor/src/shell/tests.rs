@@ -1808,22 +1808,7 @@ use super::workers::parse_nmcli_wifi_list;
         shell.sync_backdrop_tracking_flags();
 
         // Both full dock buffer and lightweight overlay buffer render with exact dimensions.
-        let mut px_full = Vec::new();
         let mut px_ov = Vec::new();
-        let _full = crate::shell_ui::render_dock_buffer_into(
-            &shell.layout,
-            &theme,
-            &mut shell.fonts,
-            &shell.dock_slots,
-            0.0,
-            0.0,
-            Some(0),
-            None,
-            &[],
-            0.0,
-            true,
-            &mut px_full,
-        );
         let _ov = crate::shell_ui::render_dock_overlay_buffer_into(
             &shell.layout,
             &theme,
@@ -1838,8 +1823,13 @@ use super::workers::parse_nmcli_wifi_list;
             true,
             &mut px_ov,
         );
-        assert_eq!(px_full.len(), px_ov.len());
         assert!(!px_ov.is_empty());
+
+        // Ensure notification_center_rect_for safely handles stale indices without panicking.
+        let mut expanded = std::collections::HashSet::new();
+        expanded.insert("missing".into());
+        let rect = shell.layout.notification_center_rect_for(false, &[], &expanded);
+        assert!(rect.size.w > 0 && rect.size.h >= 142);
     }
 
     #[test]

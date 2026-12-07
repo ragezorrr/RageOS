@@ -2368,7 +2368,7 @@ impl Widget {
                 } else {
                     Color::from_rgba8(60, 60, 67, 24)
                 };
-                let pop_rect = combobox_popup_rect(*rect, options.len(), canvas.height as f32);
+                let pop_rect = combobox_popup_rect(*rect, options.len(), canvas.logical_height());
                 canvas.draw_shadow(pop_rect.x, pop_rect.y, pop_rect.w, pop_rect.h, pop_r, 10);
                 let glass_tint = palette.elevated_bg.with_alpha(if is_dark { 0.56 } else { 0.64 });
                 canvas.fill_glass_surface(
@@ -2429,7 +2429,7 @@ impl Widget {
             } => {
                 let white = Color::from_rgb_hex(0xFFFFFF);
                 let scrim = Color::from_rgba8(0, 0, 0, if is_dark { 108 } else { 52 });
-                canvas.fill_rounded_rect(0.0, 0.0, canvas.width as f32, canvas.height as f32, 0.0, scrim);
+                canvas.fill_rounded_rect(0.0, 0.0, canvas.logical_width(), canvas.logical_height(), 0.0, scrim);
 
                 let card_r = geom.window_radius.max(28.0);
                 canvas.draw_shadow(rect.x, rect.y, rect.w, rect.h, card_r, 16);
@@ -2537,7 +2537,7 @@ impl Widget {
                 let is_sheet = matches!(self, Self::Sheet { .. });
                 let white = Color::from_rgb_hex(0xFFFFFF);
                 let scrim = Color::from_rgba8(0, 0, 0, if is_dark { 108 } else { 52 });
-                canvas.fill_rounded_rect(0.0, 0.0, canvas.width as f32, canvas.height as f32, 0.0, scrim);
+                canvas.fill_rounded_rect(0.0, 0.0, canvas.logical_width(), canvas.logical_height(), 0.0, scrim);
 
                 let card_r = geom.window_radius.max(26.0);
                 canvas.draw_shadow(rect.x, rect.y, rect.w, rect.h, card_r, 16);
@@ -3018,6 +3018,27 @@ pub(crate) fn find_text_input_text_by_id(widgets: &[Widget], target_id: &str) ->
                 }
             }
             Widget::TextInput { id, text, .. } if id == target_id => return Some(text.clone()),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Looks up the logical bounding rectangle of a `Widget::TextInput` by `id`.
+pub(crate) fn find_text_input_rect_by_id(widgets: &[Widget], target_id: &str) -> Option<Rect> {
+    for w in widgets.iter().rev() {
+        match w {
+            Widget::Modal { children, .. }
+            | Widget::Sheet { children, .. }
+            | Widget::ScrollArea { children, .. }
+            | Widget::Card { children, .. }
+            | Widget::Grid { children, .. }
+            | Widget::Popover { children, .. } => {
+                if let Some(r) = find_text_input_rect_by_id(children, target_id) {
+                    return Some(r);
+                }
+            }
+            Widget::TextInput { id, rect, .. } if id == target_id => return Some(*rect),
             _ => {}
         }
     }

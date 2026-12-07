@@ -10,10 +10,13 @@ rage-proto.workspace = true
 rage-sys = { path = "../rage-sys" }
 rage-ui = { path = "../rage-ui" }
 smithay.workspace = true
+async-io.workspace = true
 futures-lite.workspace = true
 zbus.workspace = true
 wayland-server.workspace = true
-wayland-protocols.workspace = true
+wayland-protocols = { workspace = true, features = ["server", "staging", "unstable"] }
+wayland-protocols-wlr = { workspace = true, features = ["server"] }
+pipewire.workspace = true
 calloop.workspace = true
 drm.workspace = true
 drm-fourcc.workspace = true

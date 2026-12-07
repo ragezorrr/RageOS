@@ -2,15 +2,16 @@
 Description=RageOS Background Desktop Daemons
 PartOf=rageos-session.target
 After=rageos-session.target
+StartLimitIntervalSec=30s
+StartLimitBurst=10
 
 [Service]
-Type=simple
+Type=dbus
+BusName=org.rageos.Theme
 ExecStart=/usr/bin/rage-daemons
 Slice=session.slice
 Restart=on-failure
 RestartSec=1s
-StartLimitIntervalSec=30s
-StartLimitBurst=10
 TimeoutStopSec=5s
 OOMScoreAdjust=-200
 ManagedOOMPreference=avoid

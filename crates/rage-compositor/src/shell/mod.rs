@@ -81,7 +81,7 @@ mod workers;
 mod tests;
 
 pub use types::*;
-pub use workers::{spawn_app_command, spawn_app_with_args};
+pub use workers::{set_worker_xwayland_display, spawn_app_command, spawn_app_with_args};
 
 use dock::{dock_slot_key, load_pinned_apps};
 use wallpaper::load_user_avatar_image;
@@ -98,11 +98,93 @@ render_elements! {
     Tex=TextureRenderElement<GlesTexture>,
 }
 
+/// Per-output shell geometry, wallpaper/scrim buffers, shaders, and Kawase backdrop state.
+pub struct OutputShellView {
+    #[allow(dead_code)]
+    pub name: String,
+    pub size: Size<i32, Logical>,
+    pub scale: f64,
+    pub is_primary: bool,
+    pub gpu_id: u64,
+    pub layout: ShellLayout,
+    pub shaders: Option<ShellShaders>,
+    pub blur_pipeline: BlurPipeline,
+    pub blur_tex: Option<BackdropTextures>,
+    pub blur_commit: CommitCounter,
+    pub wallpaper_elem: Option<PixelShaderElement>,
+    pub wallpaper_buf: Option<MemoryRenderBuffer>,
+    pub wallpaper_loaded_key: (String, Size<i32, Logical>, bool, u8, u16, bool, bool),
+    pub topbar_scrim_buf: Option<MemoryRenderBuffer>,
+    pub topbar_ui_buf: Option<MemoryRenderBuffer>,
+    pub topbar_pixels: Vec<u8>,
+    pub topbar_elem: Option<PixelShaderElement>,
+    pub lock_elem: Option<PixelShaderElement>,
+    pub night_color_elem: Option<PixelShaderElement>,
+    pub topbar_dirty: bool,
+    pub backdrop_dirty: bool,
+    pub backdrop_content_dirty: bool,
+    pub backdrop_stale: bool,
+    pub backdrop_tiers_valid: bool,
+    pub last_backdrop_update: Instant,
+    pub backdrop_overlay_active: bool,
+    pub backdrop_dock_was_hidden: bool,
+    pub topbar_id: Id,
+    pub lock_id: Id,
+}
+
+impl OutputShellView {
+    fn empty(
+        name: impl Into<String>,
+        size: Size<i32, Logical>,
+        scale: f64,
+        is_primary: bool,
+        gpu_id: u64,
+        theme: &RageTheme,
+        dock_count: usize,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            size,
+            scale,
+            is_primary,
+            gpu_id,
+            layout: ShellLayout::compute(theme, size, dock_count),
+            shaders: None,
+            blur_pipeline: BlurPipeline::default(),
+            blur_tex: None,
+            blur_commit: CommitCounter::default(),
+            wallpaper_elem: None,
+            wallpaper_buf: None,
+            wallpaper_loaded_key: (String::new(), Size::from((0, 0)), false, 0, 100, false, true),
+            topbar_scrim_buf: None,
+            topbar_ui_buf: None,
+            topbar_pixels: Vec::new(),
+            topbar_elem: None,
+            lock_elem: None,
+            night_color_elem: None,
+            topbar_dirty: true,
+            backdrop_dirty: true,
+            backdrop_content_dirty: false,
+            backdrop_stale: false,
+            backdrop_tiers_valid: false,
+            last_backdrop_update: Instant::now() - Duration::from_secs(10),
+            backdrop_overlay_active: false,
+            backdrop_dock_was_hidden: false,
+            topbar_id: Id::new(),
+            lock_id: Id::new(),
+        }
+    }
+}
+
 /// Compositor-integrated desktop shell state.
 pub struct ShellState {
     pub overlay: ActiveOverlay,
     pub cc_subpanel: ControlCenterSubpanel,
     pub output_size: Size<i32, Logical>,
+    pub active_output: String,
+    pub outputs: HashMap<String, OutputShellView>,
+    active_gpu_id: u64,
+    active_output_scale: f64,
     pub layout: ShellLayout,
     pub model: ShellModel,
     pub apps: Vec<DesktopEntry>,
@@ -278,7 +360,7 @@ pub struct ShellState {
     last_wifi_caret_visible: bool,
     pub power_splash: Option<PowerSplashState>,
     last_power_splash_frame: u64,
-    pub pending_focus_window_key: Option<u32>,
+    pub pending_focus_window_key: Option<u64>,
     pub pending_clipboard_select: Option<String>,
     pub pending_hot_corner: Option<HotCorner>,
     hot_corner_enter: Option<(HotCorner, Instant)>,
@@ -461,6 +543,10 @@ impl ShellState {
             overlay: ActiveOverlay::None,
             cc_subpanel: ControlCenterSubpanel::Main,
             output_size,
+            active_output: String::new(),
+            outputs: HashMap::new(),
+            active_gpu_id: 0,
+            active_output_scale: (theme.prefs.display_scale_pct.clamp(100, 200) as f64) / 100.0,
             layout,
             model,
             apps,
@@ -665,7 +751,7 @@ impl ShellState {
         state
     }
 
-    pub fn init_shaders(&mut self, shaders: ShellShaders, theme: &RageTheme) {
+    fn init_output_shader_elements(&mut self, shaders: &ShellShaders) {
         self.wallpaper_elem = Some(PixelShaderElement::new(
             shaders.wallpaper.clone(),
             self.layout.fullscreen,
@@ -674,6 +760,51 @@ impl ShellState {
             vec![],
             Kind::Unspecified,
         ));
+        self.topbar_elem = Some(PixelShaderElement::new(
+            shaders.rounded_glass.clone(),
+            self.layout.topbar,
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.lock_elem = Some(PixelShaderElement::new(
+            shaders.rounded_glass.clone(),
+            self.layout.fullscreen,
+            None,
+            1.0,
+            vec![],
+            Kind::Unspecified,
+        ));
+        self.night_color_elem = Some(PixelShaderElement::new(
+            shaders.night_color.clone(),
+            self.layout.fullscreen,
+            None,
+            1.0,
+            vec![Uniform::new(
+                "u_strength",
+                if self.model.night_color { 1.0_f32 } else { 0.0_f32 },
+            )],
+            Kind::Unspecified,
+        ));
+    }
+
+    fn rebuild_overlay_shader_elements(&mut self, shaders: &ShellShaders, theme: &RageTheme) {
+        self.window_shadows.clear();
+        self.osd_shadow_elem = None;
+        self.toast_shadow_elems.clear();
+        self.screenshot_preview_shadow_elem = None;
+        self.screenshot_bar_shadow_elem = None;
+        self.screenshot_close_shadow_elem = None;
+        self.screenshot_options_shadow_elem = None;
+        self.switcher_shadow_elem = None;
+        self.clipboard_shadow_elem = None;
+        self.not_resp_shadow_elem = None;
+        self.confirm_shadow_elem = None;
+        self.wifi_modal_shadow_elem = None;
+        self.folder_shadow_elem = None;
+        self.dock_icon_tex_cache.clear();
+
         self.dock_shadow_elem = Some(PixelShaderElement::new(
             shaders.drop_shadow.clone(),
             expand_rect(self.layout.dock, 16, 6),
@@ -715,14 +846,6 @@ impl ShellState {
             Kind::Unspecified,
         ));
         let prog = &shaders.rounded_glass;
-        self.topbar_elem = Some(PixelShaderElement::new(
-            prog.clone(),
-            self.layout.topbar,
-            None,
-            1.0,
-            vec![],
-            Kind::Unspecified,
-        ));
         self.dock_elem = Some(PixelShaderElement::new(
             prog.clone(),
             self.layout.dock,
@@ -771,25 +894,6 @@ impl ShellState {
             vec![],
             Kind::Unspecified,
         ));
-        self.lock_elem = Some(PixelShaderElement::new(
-            prog.clone(),
-            self.layout.fullscreen,
-            None,
-            1.0,
-            vec![],
-            Kind::Unspecified,
-        ));
-        self.night_color_elem = Some(PixelShaderElement::new(
-            shaders.night_color.clone(),
-            self.layout.fullscreen,
-            None,
-            1.0,
-            vec![Uniform::new(
-                "u_strength",
-                if self.model.night_color { 1.0_f32 } else { 0.0_f32 },
-            )],
-            Kind::Unspecified,
-        ));
         self.screenshot_veil_elem = Some(PixelShaderElement::new(
             shaders.screenshot_veil.clone(),
             self.layout.fullscreen,
@@ -803,6 +907,11 @@ impl ShellState {
             ],
             Kind::Unspecified,
         ));
+    }
+
+    pub fn init_shaders(&mut self, shaders: ShellShaders, theme: &RageTheme) {
+        self.init_output_shader_elements(&shaders);
+        self.rebuild_overlay_shader_elements(&shaders, theme);
         self.shaders = Some(shaders);
         self.sync_theme_and_size(theme, self.output_size);
     }
@@ -2122,7 +2231,7 @@ impl ShellState {
         self.overlay_dirty = true;
     }
 
-    pub fn take_switcher_commit(&mut self) -> Option<u32> {
+    pub fn take_switcher_commit(&mut self) -> Option<u64> {
         if self.overlay != ActiveOverlay::WindowSwitcher {
             return None;
         }
@@ -2172,7 +2281,7 @@ impl ShellState {
         self.ui_dirty = true;
     }
 
-    pub fn dismiss_not_responding_for(&mut self, window_key: u32) {
+    pub fn dismiss_not_responding_for(&mut self, window_key: u64) {
         if self
             .not_responding
             .as_ref()
@@ -3259,6 +3368,247 @@ impl ShellState {
         main_apps
     }
 
+    fn swap_with_output_view(&mut self, view: &mut OutputShellView) {
+        std::mem::swap(&mut self.output_size, &mut view.size);
+        std::mem::swap(&mut self.active_output_scale, &mut view.scale);
+        std::mem::swap(&mut self.active_gpu_id, &mut view.gpu_id);
+        std::mem::swap(&mut self.layout, &mut view.layout);
+        std::mem::swap(&mut self.shaders, &mut view.shaders);
+        std::mem::swap(&mut self.blur_pipeline, &mut view.blur_pipeline);
+        std::mem::swap(&mut self.blur_tex, &mut view.blur_tex);
+        std::mem::swap(&mut self.blur_commit, &mut view.blur_commit);
+        std::mem::swap(&mut self.wallpaper_elem, &mut view.wallpaper_elem);
+        std::mem::swap(&mut self.wallpaper_buf, &mut view.wallpaper_buf);
+        std::mem::swap(&mut self.wallpaper_loaded_key, &mut view.wallpaper_loaded_key);
+        std::mem::swap(&mut self.topbar_scrim_buf, &mut view.topbar_scrim_buf);
+        std::mem::swap(&mut self.topbar_ui_buf, &mut view.topbar_ui_buf);
+        std::mem::swap(&mut self.topbar_pixels, &mut view.topbar_pixels);
+        std::mem::swap(&mut self.topbar_elem, &mut view.topbar_elem);
+        std::mem::swap(&mut self.lock_elem, &mut view.lock_elem);
+        std::mem::swap(&mut self.night_color_elem, &mut view.night_color_elem);
+        std::mem::swap(&mut self.topbar_dirty, &mut view.topbar_dirty);
+        std::mem::swap(&mut self.backdrop_dirty, &mut view.backdrop_dirty);
+        std::mem::swap(&mut self.backdrop_content_dirty, &mut view.backdrop_content_dirty);
+        std::mem::swap(&mut self.backdrop_stale, &mut view.backdrop_stale);
+        std::mem::swap(&mut self.backdrop_tiers_valid, &mut view.backdrop_tiers_valid);
+        std::mem::swap(&mut self.last_backdrop_update, &mut view.last_backdrop_update);
+        std::mem::swap(&mut self.backdrop_overlay_active, &mut view.backdrop_overlay_active);
+        std::mem::swap(&mut self.backdrop_dock_was_hidden, &mut view.backdrop_dock_was_hidden);
+        std::mem::swap(&mut self.topbar_id, &mut view.topbar_id);
+        std::mem::swap(&mut self.lock_id, &mut view.lock_id);
+    }
+
+    pub(super) fn with_output_view<R>(
+        &mut self,
+        output_name: &str,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        if output_name.is_empty()
+            || output_name == self.active_output
+            || !self.outputs.contains_key(output_name)
+        {
+            return f(self);
+        }
+        let Some(mut view) = self.outputs.remove(output_name) else {
+            return f(self);
+        };
+        self.swap_with_output_view(&mut view);
+        let res = f(self);
+        self.swap_with_output_view(&mut view);
+        self.outputs.insert(output_name.to_string(), view);
+        res
+    }
+
+    fn sync_output_uniforms(&mut self, theme: &RageTheme) {
+        let palette = theme.palette();
+        let glass = palette.shell_glass_bg.to_array();
+        let is_dark = if matches!(theme.mode, ThemeMode::Dark) { 1.0_f32 } else { 0.0_f32 };
+        if let Some(wp) = &mut self.wallpaper_elem {
+            wp.resize(self.layout.fullscreen, None);
+            wp.update_uniforms(vec![
+                Uniform::new("u_dark", is_dark),
+                Uniform::new("u_preset", 0.0_f32),
+            ]);
+        }
+        if let Some(elem) = &mut self.topbar_elem {
+            elem.resize(self.layout.topbar, None);
+            elem.update_uniforms(vec![
+                Uniform::new("u_bg_color", glass),
+                Uniform::new("u_border_color", palette.header_separator.to_array()),
+                Uniform::new("u_radius", 0.0_f32),
+                Uniform::new("u_border_width", 0.5_f32),
+            ]);
+        }
+        if let Some(elem) = &mut self.lock_elem {
+            let lock_bg = palette.window_bg.with_alpha(0.84).to_array();
+            elem.resize(self.layout.fullscreen, None);
+            elem.update_uniforms(vec![
+                Uniform::new("u_bg_color", lock_bg),
+                Uniform::new("u_border_color", [0.0, 0.0, 0.0, 0.0]),
+                Uniform::new("u_radius", 0.0_f32),
+                Uniform::new("u_border_width", 0.0_f32),
+            ]);
+        }
+        if let Some(elem) = &mut self.night_color_elem {
+            elem.resize(self.layout.fullscreen, None);
+            elem.update_uniforms(vec![Uniform::new(
+                "u_strength",
+                if self.model.night_color { 1.0_f32 } else { 0.0_f32 },
+            )]);
+        }
+    }
+
+    /// Registers or updates a physical/virtual output's shell view and GPU shaders without overwriting other GPUs.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync_output(
+        &mut self,
+        name: &str,
+        size: Size<i32, Logical>,
+        scale: f64,
+        is_primary: bool,
+        gpu_id: u64,
+        shaders: Option<&ShellShaders>,
+        theme: &RageTheme,
+    ) {
+        let eff_scale = scale.max(0.5);
+        let dock_count = self.dock_slots.len().max(DEFAULT_DOCK_ICON_COUNT);
+        if self.active_output.is_empty() {
+            self.active_output = name.to_string();
+            self.outputs.insert(
+                name.to_string(),
+                OutputShellView::empty(name, size, eff_scale, is_primary, gpu_id, theme, dock_count),
+            );
+            self.active_output_scale = eff_scale;
+            self.active_gpu_id = gpu_id;
+            if let Some(sh) = shaders {
+                self.output_size = size;
+                self.init_shaders(sh.clone(), theme);
+            } else {
+                self.sync_theme_and_size(theme, size);
+            }
+            return;
+        }
+
+        if let Some(meta) = self.outputs.get_mut(name) {
+            meta.size = size;
+            meta.scale = eff_scale;
+            meta.is_primary = is_primary;
+            meta.gpu_id = gpu_id;
+            meta.layout = ShellLayout::compute(theme, size, dock_count);
+        } else {
+            self.outputs.insert(
+                name.to_string(),
+                OutputShellView::empty(name, size, eff_scale, is_primary, gpu_id, theme, dock_count),
+            );
+        }
+
+        if self.active_output == name {
+            let gpu_changed = self.active_gpu_id != gpu_id;
+            self.active_output_scale = eff_scale;
+            self.active_gpu_id = gpu_id;
+            if let Some(sh) = shaders {
+                if self.shaders.is_none() || gpu_changed {
+                    self.output_size = size;
+                    self.init_shaders(sh.clone(), theme);
+                    return;
+                }
+            }
+            self.sync_theme_and_size(theme, size);
+        } else {
+            self.with_output_view(name, |s| {
+                let gpu_changed = s.active_gpu_id != gpu_id;
+                s.output_size = size;
+                s.active_output_scale = eff_scale;
+                s.active_gpu_id = gpu_id;
+                s.layout = ShellLayout::compute(theme, size, dock_count);
+                if let Some(sh) = shaders {
+                    if s.shaders.is_none() || gpu_changed {
+                        s.init_output_shader_elements(sh);
+                        s.shaders = Some(sh.clone());
+                    }
+                }
+                s.ensure_wallpaper_loaded(theme);
+                s.sync_output_uniforms(theme);
+                s.topbar_dirty = true;
+                s.backdrop_dirty = true;
+                s.blur_commit.increment();
+            });
+        }
+    }
+
+    /// Switches the active interactive shell output (hosting dock, launcher, and panels).
+    pub fn set_active_output(&mut self, name: &str, theme: &RageTheme) -> bool {
+        if name.is_empty() || self.active_output == name || !self.outputs.contains_key(name) {
+            return false;
+        }
+        let prev_gpu_id = self.active_gpu_id;
+        let old_active = self.active_output.clone();
+        let dock_count = self.dock_slots.len().max(DEFAULT_DOCK_ICON_COUNT);
+        if let Some(mut next_view) = self.outputs.remove(name) {
+            let next_meta_size = next_view.size;
+            let next_meta_scale = next_view.scale;
+            let next_meta_primary = next_view.is_primary;
+            let next_meta_gpu = next_view.gpu_id;
+            if !old_active.is_empty() {
+                let mut old_view = self.outputs.remove(&old_active).unwrap_or_else(|| {
+                    OutputShellView::empty(
+                        &old_active,
+                        self.output_size,
+                        self.active_output_scale,
+                        false,
+                        self.active_gpu_id,
+                        theme,
+                        dock_count,
+                    )
+                });
+                let old_is_primary = old_view.is_primary;
+                self.swap_with_output_view(&mut old_view);
+                old_view.is_primary = old_is_primary;
+                self.outputs.insert(old_active, old_view);
+            }
+            self.swap_with_output_view(&mut next_view);
+            self.active_output = name.to_string();
+            self.outputs.insert(
+                name.to_string(),
+                OutputShellView::empty(
+                    name,
+                    next_meta_size,
+                    next_meta_scale,
+                    next_meta_primary,
+                    next_meta_gpu,
+                    theme,
+                    dock_count,
+                ),
+            );
+            if prev_gpu_id != self.active_gpu_id {
+                if let Some(sh) = self.shaders.clone() {
+                    self.rebuild_overlay_shader_elements(&sh, theme);
+                }
+            }
+            self.sync_theme_and_size(theme, self.output_size);
+            return true;
+        }
+        false
+    }
+
+    /// Removes a disconnected output's resources, migrating `active_output` if needed.
+    pub fn remove_output(&mut self, name: &str, theme: &RageTheme) {
+        if name == self.active_output {
+            let replacement = self
+                .outputs
+                .iter()
+                .filter(|(k, _)| k.as_str() != name)
+                .max_by_key(|(_, v)| v.is_primary)
+                .map(|(k, _)| k.clone());
+            if let Some(next) = replacement {
+                let _ = self.set_active_output(&next, theme);
+            } else {
+                self.active_output.clear();
+            }
+        }
+        self.outputs.remove(name);
+    }
+
     pub fn sync_theme_and_size(&mut self, theme: &RageTheme, output_size: Size<i32, Logical>) {
         self.output_size = output_size;
         self.dock_auto_hide = theme.shell.dock_auto_hide;
@@ -3273,6 +3623,11 @@ impl ShellState {
         let running = self.last_running_app_ids.clone();
         self.rebuild_dock_slots(theme, &running);
         self.ensure_wallpaper_loaded(theme);
+        if let Some(meta) = self.outputs.get_mut(&self.active_output) {
+            meta.size = output_size;
+            meta.scale = self.active_output_scale;
+            meta.layout = self.layout.clone();
+        }
 
         let palette = theme.palette();
         let glass = palette.shell_glass_bg.to_array();
@@ -3415,6 +3770,24 @@ impl ShellState {
         self.osd_dirty = true;
         self.backdrop_dirty = true;
         self.blur_commit.increment();
+
+        let other_names: Vec<String> = self
+            .outputs
+            .keys()
+            .filter(|k| k.as_str() != self.active_output)
+            .cloned()
+            .collect();
+        let slot_count = self.dock_slots.len().max(DEFAULT_DOCK_ICON_COUNT);
+        for other_name in other_names {
+            self.with_output_view(&other_name, |s| {
+                s.layout = ShellLayout::compute(theme, s.output_size, slot_count);
+                s.ensure_wallpaper_loaded(theme);
+                s.sync_output_uniforms(theme);
+                s.topbar_dirty = true;
+                s.backdrop_dirty = true;
+                s.blur_commit.increment();
+            });
+        }
     }
 
     /// Returns a fullscreen warm amber Night Color veil element when enabled in preferences.
@@ -3423,6 +3796,153 @@ impl ShellState {
             return None;
         }
         self.night_color_elem.clone().map(ShellRenderElement::Glass)
+    }
+
+    /// Returns the Night Color veil element sized for `output_name`.
+    pub fn night_color_element_for_output(&self, output_name: &str) -> Option<ShellRenderElement> {
+        if !self.model.night_color {
+            return None;
+        }
+        if output_name != self.active_output {
+            if let Some(view) = self.outputs.get(output_name) {
+                return view.night_color_elem.clone().map(ShellRenderElement::Glass);
+            }
+        }
+        self.night_color_elem.clone().map(ShellRenderElement::Glass)
+    }
+
+    /// Returns the lockscreen blur/dim backdrop element for `output_name`.
+    pub fn lock_backdrop_element_for_output(&self, output_name: &str) -> Option<ShellRenderElement> {
+        if output_name != self.active_output {
+            if let Some(view) = self.outputs.get(output_name) {
+                if let (Some(backdrops), Some(shaders)) = (&view.blur_tex, &view.shaders) {
+                    return Some(ShellRenderElement::Frosted(BlurredGlassElement {
+                        id: view.lock_id.clone(),
+                        commit: view.blur_commit,
+                        area: view.layout.fullscreen,
+                        output_size: view.size,
+                        tex: backdrops.deep.clone(),
+                        program: shaders.frosted_panel.clone(),
+                        bg_color: [0.06, 0.08, 0.12, 0.44],
+                        border_color: [0.0; 4],
+                        radius: 0.0,
+                        border_width: 0.0,
+                        glass_params: [0.0, 0.0, 1.15, 0.0],
+                        lens_params: [1.0, 1.0, 1.0, 0.0],
+                        pointer_local: [0.0; 4],
+                    }));
+                }
+                return view.lock_elem.clone().map(ShellRenderElement::Glass);
+            }
+        }
+        if let (Some(backdrops), Some(shaders)) = (&self.blur_tex, &self.shaders) {
+            return Some(ShellRenderElement::Frosted(BlurredGlassElement {
+                id: self.lock_id.clone(),
+                commit: self.blur_commit,
+                area: self.layout.fullscreen,
+                output_size: self.output_size,
+                tex: backdrops.deep.clone(),
+                program: shaders.frosted_panel.clone(),
+                bg_color: [0.06, 0.08, 0.12, 0.44],
+                border_color: [0.0; 4],
+                radius: 0.0,
+                border_width: 0.0,
+                glass_params: [0.0, 0.0, 1.15, 0.0],
+                lens_params: [1.0, 1.0, 1.0, 0.0],
+                pointer_local: [0.0; 4],
+            }));
+        }
+        self.lock_elem.clone().map(ShellRenderElement::Glass)
+    }
+
+    /// Renders shell chrome elements scoped to `output_name`: full interactive UI on `active_output`,
+    /// or TopBar + frosted scrim on secondary outputs.
+    pub fn render_elements_for_output(
+        &mut self,
+        output_name: &str,
+        renderer: &mut GlesRenderer,
+        theme: &RageTheme,
+        output_scale: f64,
+        hide_chrome: bool,
+    ) -> Vec<ShellRenderElement> {
+        if output_name.is_empty()
+            || output_name == self.active_output
+            || !self.outputs.contains_key(output_name)
+        {
+            return if hide_chrome {
+                Vec::new()
+            } else {
+                self.render_elements(renderer, theme, output_scale)
+            };
+        }
+        if hide_chrome {
+            return Vec::new();
+        }
+        self.with_output_view(output_name, |s| {
+            s.tick_clock();
+            if s.topbar_dirty || s.topbar_ui_buf.is_none() {
+                let (tb_buf, _) = render_topbar_buffer_into(
+                    &s.layout,
+                    theme,
+                    &mut s.fonts,
+                    &s.model,
+                    ActiveOverlay::None,
+                    None,
+                    s.user_avatar.as_ref(),
+                    -1.0,
+                    -1.0,
+                    &mut s.topbar_pixels,
+                );
+                s.topbar_ui_buf = Some(tb_buf);
+                s.topbar_dirty = false;
+            }
+            let palette = theme.palette();
+            let is_dark = matches!(theme.mode, ThemeMode::Dark);
+            let topbar_tint = if is_dark { [0.14, 0.16, 0.19, 0.30] } else { [0.80, 0.84, 0.88, 0.18] };
+            let flat_blur_optics = [0.0_f32, 0.0, 1.15, 0.0];
+            let flat_lens = [1.0_f32, 1.0, 1.0, 0.0];
+            let mut out = Vec::with_capacity(4);
+            if let Some(buf) = &s.topbar_ui_buf {
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::from((0.0, 0.0)),
+                    buf,
+                    None,
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(ShellRenderElement::Ui(elem));
+                }
+            }
+            if let Some(scrim) = &s.topbar_scrim_buf {
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    Point::from((0.0, 0.0)),
+                    scrim,
+                    None,
+                    None,
+                    Some(Size::from((s.output_size.w.max(1), 96))),
+                    Kind::Unspecified,
+                ) {
+                    out.push(ShellRenderElement::Ui(elem));
+                }
+            } else if let Some(el) = s.make_frosted_panel(
+                s.topbar_id.clone(),
+                s.layout.topbar,
+                topbar_tint,
+                palette.separator.to_array(),
+                0.0,
+                0.5,
+                flat_blur_optics,
+                flat_lens,
+                BackdropTier::Crisp,
+                s.topbar_elem.as_ref(),
+            ) {
+                out.push(el);
+            }
+            out
+        })
     }
 
     /// Generates 3-lobe Gaussian-style GPU drop-shadow elements behind each mapped Wayland window,

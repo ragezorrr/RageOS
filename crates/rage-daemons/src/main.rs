@@ -21,7 +21,7 @@ use zbus::connection::Builder;
 
 use notifications::NotificationsService;
 use polkit_agent::{PolkitBridge, PolkitUiBridge};
-use portal::{PortalFileChooser, PortalScreenshot, PortalSettings, PORTAL_PATH};
+use portal::{PortalFileChooser, PortalScreenCast, PortalScreenshot, PortalSettings, PORTAL_PATH};
 use theme_service::{load_or_default_theme, ThemeService};
 use tray_watcher::StatusNotifierWatcher;
 
@@ -52,8 +52,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .serve_at("/org/freedesktop/Notifications", NotificationsService::default())?
             .serve_at("/StatusNotifierWatcher", watcher)?
             .serve_at(PORTAL_PATH, PortalSettings::new(shared_theme))?
-            .serve_at(PORTAL_PATH, PortalFileChooser)?
+            .serve_at(PORTAL_PATH, PortalFileChooser::new(portal_conn_slot.clone()))?
             .serve_at(PORTAL_PATH, PortalScreenshot::new(portal_conn_slot.clone()))?
+            .serve_at(PORTAL_PATH, PortalScreenCast::new(portal_conn_slot.clone()))?
             .build()
             .await?;
 

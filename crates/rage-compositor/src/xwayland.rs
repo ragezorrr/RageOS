@@ -30,6 +30,34 @@ use crate::{
     state::RageState,
 };
 
+/// Updates X11 `RESOURCE_MANAGER` `Xft.dpi` asynchronously for XWayland clients matching compositor DPI.
+pub fn sync_xwayland_dpi_async(display_number: u32, scale: f64) {
+    let dpi = (96.0 * scale.clamp(1.0, 4.0)).round() as i32;
+    std::thread::spawn(move || {
+        use smithay::reexports::x11rb::{
+            connection::Connection,
+            protocol::xproto::{AtomEnum, ConnectionExt, PropMode},
+            rust_connection::RustConnection,
+        };
+        let disp_str = format!(":{display_number}");
+        if let Ok((conn, screen_num)) = RustConnection::connect(Some(&disp_str)) {
+            if let Some(screen) = conn.setup().roots.get(screen_num) {
+                let res = format!("Xft.dpi:\t{dpi}\n");
+                let _ = conn.change_property(
+                    PropMode::REPLACE,
+                    screen.root,
+                    AtomEnum::RESOURCE_MANAGER,
+                    AtomEnum::STRING,
+                    8,
+                    res.len() as u32,
+                    res.as_bytes(),
+                );
+                let _ = conn.flush();
+            }
+        }
+    });
+}
+
 /// Owns the dedicated `calloop::EventLoop<RageState>` driving XWayland & X11Wm sources.
 pub struct XWaylandRuntime {
     event_loop: EventLoop<'static, RageState>,
@@ -73,15 +101,25 @@ impl XWaylandRuntime {
                 Ok(wm) => {
                     info!(display = display_number, "XWayland X11Wm started");
                     state.xwm = Some(wm);
+                    state.xwayland_dead = false;
                     state.xwayland_display = Some(display_number);
-                    std::env::set_var("DISPLAY", format!(":{display_number}"));
+                    if let Ok(mut g) = state.xwayland_display_shared.lock() {
+                        *g = Some(display_number);
+                    }
+                    crate::shell::set_worker_xwayland_display(Some(display_number));
+                    let dpi_scale = state.display_scale();
+                    sync_xwayland_dpi_async(display_number, dpi_scale);
                 }
                 Err(err) => warn!(?err, "Failed to start XWayland X11Wm"),
             },
             XWaylandEvent::Error => {
                 warn!("XWayland server reported error and stopped");
-                state.xwm = None;
+                state.xwayland_dead = true;
                 state.xwayland_display = None;
+                if let Ok(mut g) = state.xwayland_display_shared.lock() {
+                    *g = None;
+                }
+                crate::shell::set_worker_xwayland_display(None);
             }
         }) {
             warn!(?err, "Failed to register XWayland event source");
@@ -93,7 +131,13 @@ impl XWaylandRuntime {
 
     /// Dispatches pending XWayland and X11 WM events without blocking.
     pub fn dispatch(&mut self, state: &mut RageState) {
+        if state.xwayland_dead {
+            return;
+        }
         let _ = self.event_loop.dispatch(Some(Duration::ZERO), state);
+        if state.xwayland_dead {
+            state.teardown_xwayland();
+        }
     }
 
     /// Clones the epoll file descriptor so DRM backends wake immediately on X11 events.
@@ -127,7 +171,13 @@ impl XwmHandler for RageState {
             return;
         }
         let mut rect = window.geometry();
-        let work = self.work_area();
+        let target_out = self
+            .output_at_point(self.pointer_location)
+            .or_else(|| self.primary_output());
+        let work = target_out
+            .as_ref()
+            .map(|o| self.work_area_for_output(o))
+            .unwrap_or_else(|| self.work_area());
         let tb_h = if !window.is_override_redirect() && window.is_decorated() {
             crate::ssd::SSD_TITLEBAR_H
         } else {
@@ -142,7 +192,11 @@ impl XwmHandler for RageState {
         }
         if rect.loc.x == 0 && rect.loc.y == 0 {
             let idx = self.space.elements().count() as i32;
-            rect.loc = (48 + (idx % 6) * 28, work.loc.y + tb_h + 24 + (idx % 6) * 26).into();
+            rect.loc = (
+                work.loc.x + 48 + (idx % 6) * 28,
+                work.loc.y + tb_h + 24 + (idx % 6) * 26,
+            )
+                .into();
         } else {
             rect.loc.y = rect.loc.y.max(work.loc.y + tb_h);
         }
@@ -200,7 +254,15 @@ impl XwmHandler for RageState {
             geo.size.h = (nh as i32).max(64);
         }
         let _ = window.configure(Some(geo));
-        if let Some(win) = self.find_x11_window(&window) {
+        if window.is_override_redirect() {
+            if let Some((_, loc)) = self
+                .override_redirect_windows
+                .iter_mut()
+                .find(|(w, _)| w.x11_surface() == Some(&window))
+            {
+                *loc = geo.loc;
+            }
+        } else if let Some(win) = self.find_x11_window(&window) {
             self.space.map_element(win, geo.loc, false);
             self.shell.mark_backdrop_dirty();
         }
@@ -213,7 +275,15 @@ impl XwmHandler for RageState {
         geometry: Rectangle<i32, Logical>,
         _above: Option<X11Window>,
     ) {
-        if let Some(win) = self.find_x11_window(&window) {
+        if window.is_override_redirect() {
+            if let Some((_, loc)) = self
+                .override_redirect_windows
+                .iter_mut()
+                .find(|(w, _)| w.x11_surface() == Some(&window))
+            {
+                *loc = geometry.loc;
+            }
+        } else if let Some(win) = self.find_x11_window(&window) {
             let moved = self.space.element_location(&win) != Some(geometry.loc);
             self.space.map_element(win, geometry.loc, false);
             if moved && !self.has_fullscreen_window() {
@@ -231,7 +301,12 @@ impl XwmHandler for RageState {
     }
 
     fn maximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let work = self.work_area();
+        let found = self.find_x11_window(&window);
+        let work = found
+            .as_ref()
+            .and_then(|w| self.output_for_window(w))
+            .map(|o| self.work_area_for_output(&o))
+            .unwrap_or_else(|| self.work_area());
         let tb_h = if !window.is_override_redirect() && window.is_decorated() {
             crate::ssd::SSD_TITLEBAR_H
         } else {
@@ -241,8 +316,8 @@ impl XwmHandler for RageState {
             (work.loc.x, work.loc.y + tb_h).into(),
             (work.size.w, (work.size.h - tb_h).max(160)).into(),
         );
-        if let Some(win) = self.find_x11_window(&window) {
-            let sid = window.window_id();
+        if let Some(win) = found {
+            let sid = crate::state::x11_window_id(&window);
             let cur_loc = self.space.element_location(&win).unwrap_or(max_rect.loc);
             let cur_sz = window.geometry().size;
             if cur_sz.w > 0 && cur_sz.h > 0 {
@@ -260,11 +335,19 @@ impl XwmHandler for RageState {
     }
 
     fn unmaximize_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let restored = self.pre_maximize_geom.remove(&window.window_id());
+        let restored = self
+            .pre_maximize_geom
+            .remove(&crate::state::x11_window_id(&window));
+        let found = self.find_x11_window(&window);
+        let work = found
+            .as_ref()
+            .and_then(|w| self.output_for_window(w))
+            .map(|o| self.work_area_for_output(&o))
+            .unwrap_or_else(|| self.work_area());
         let rect = restored
             .map(|(loc, sz)| Rectangle::new(loc, sz))
-            .unwrap_or_else(|| Rectangle::new((72, self.theme.shell.topbar_height + 24).into(), (760, 500).into()));
-        if let Some(win) = self.find_x11_window(&window) {
+            .unwrap_or_else(|| Rectangle::new((work.loc.x + 72, work.loc.y + 24).into(), (760, 500).into()));
+        if let Some(win) = found {
             if let Some(from_geo) = self.window_client_visual_geometry(&win) {
                 self.queue_window_geom_anim(&win, from_geo, rect);
             }
@@ -276,13 +359,30 @@ impl XwmHandler for RageState {
     }
 
     fn fullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let out_size = self.shell.output_size;
-        let full = Rectangle::from_size(out_size);
-        if let Some(win) = self.find_x11_window(&window) {
-            let loc = self.space.element_location(&win).unwrap_or((72, 64).into());
+        let found = self.find_x11_window(&window);
+        let target_out = found
+            .as_ref()
+            .and_then(|w| self.output_for_window(w))
+            .or_else(|| self.output_at_point(self.pointer_location))
+            .or_else(|| self.primary_output());
+        let (out_name, full) = match target_out {
+            Some(ref o) => {
+                let geom = self
+                    .space
+                    .output_geometry(o)
+                    .unwrap_or_else(|| Rectangle::from_size(self.shell.output_size));
+                (o.name(), geom)
+            }
+            None => (
+                "default".to_string(),
+                Rectangle::from_size(self.shell.output_size),
+            ),
+        };
+        if let Some(win) = found {
+            let loc = self.space.element_location(&win).unwrap_or((full.loc.x + 72, full.loc.y + 64).into());
             let sz = window.geometry().size;
-            self.fullscreen_window = Some((win.clone(), loc, sz));
-            self.space.map_element(win, (0, 0), true);
+            self.fullscreen_windows.insert(out_name, (win.clone(), loc, sz));
+            self.space.map_element(win, full.loc, true);
         }
         let _ = window.set_fullscreen(true);
         let _ = window.configure(Some(full));
@@ -290,15 +390,14 @@ impl XwmHandler for RageState {
     }
 
     fn unfullscreen_request(&mut self, _xwm: XwmId, window: X11Surface) {
-        let restored = if self
-            .fullscreen_window
-            .as_ref()
-            .is_some_and(|(w, _, _)| w.x11_surface() == Some(&window))
-        {
-            self.fullscreen_window.take().map(|(_, loc, sz)| (loc, sz))
-        } else {
-            None
-        };
+        let matched_key = self
+            .fullscreen_windows
+            .iter()
+            .find(|(_, (w, _, _))| w.x11_surface() == Some(&window))
+            .map(|(k, _)| k.clone());
+        let restored = matched_key
+            .and_then(|k| self.fullscreen_windows.remove(&k))
+            .map(|(_, loc, sz)| (loc, sz));
         let rect = restored
             .map(|(loc, sz)| Rectangle::new(loc, sz))
             .unwrap_or_else(|| Rectangle::new((72, self.theme.shell.topbar_height + 24).into(), (820, 560).into()));
@@ -329,7 +428,7 @@ impl XwmHandler for RageState {
             let top = self.theme.shell.topbar_height + 24;
             let restore_loc = self
                 .pre_minimize_loc
-                .remove(&window.window_id())
+                .remove(&crate::state::x11_window_id(&window))
                 .unwrap_or_else(|| {
                     if window.is_maximized() {
                         self.work_area().loc
@@ -425,6 +524,12 @@ impl XwmHandler for RageState {
             }
         }
     }
+
+    fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        if selection == SelectionTarget::Clipboard {
+            self.compositor_clipboard_payload = None;
+        }
+    }
 }
 
 impl RageState {
@@ -435,8 +540,11 @@ impl RageState {
             .cloned()
     }
 
-    /// Computes the usable desktop work area excluding TopBar and bottom Dock.
+    /// Computes the usable desktop work area for the active/primary output excluding TopBar and Dock.
     pub fn work_area(&self) -> Rectangle<i32, Logical> {
+        if let Some(out) = self.primary_output() {
+            return self.work_area_for_output(&out);
+        }
         let out_w = self.shell.output_size.w.max(640);
         let out_h = self.shell.output_size.h.max(480);
         let top = self.theme.shell.topbar_height;
@@ -454,49 +562,75 @@ impl RageState {
         if (!x11.is_mapped() && !x11.is_override_redirect()) || x11.wl_surface().is_none() {
             return;
         }
+        let loc: Point<i32, Logical> = x11.geometry().loc;
+        if x11.is_override_redirect() {
+            if let Some((_, existing_loc)) = self
+                .override_redirect_windows
+                .iter_mut()
+                .find(|(w, _)| w.x11_surface() == Some(x11))
+            {
+                *existing_loc = loc;
+                return;
+            }
+            let window = Window::new_x11_window(x11.clone());
+            self.override_redirect_windows.push((window, loc));
+            return;
+        }
         if self.find_x11_window(x11).is_some() {
             return;
         }
         let window = Window::new_x11_window(x11.clone());
-        let loc: Point<i32, Logical> = x11.geometry().loc;
-        let map_loc = if x11.is_override_redirect() {
-            loc
-        } else {
-            (loc.x, loc.y.max(self.theme.shell.topbar_height)).into()
-        };
+        let map_loc: Point<i32, Logical> = (loc.x, loc.y.max(self.theme.shell.topbar_height)).into();
         self.space.map_element(window.clone(), map_loc, false);
-        if !x11.is_override_redirect() {
-            self.queue_window_open_anim(&window, map_loc);
-            if !self.session_locked {
-                self.activate_window(&window, SERIAL_COUNTER.next_serial());
-            }
+        self.window_workspaces
+            .insert(crate::state::x11_window_id(x11), self.active_workspace);
+        self.queue_window_open_anim(&window, map_loc);
+        if !self.session_locked
+            && !matches!(
+                self.shell.overlay,
+                crate::shell::ActiveOverlay::Launcher
+                    | crate::shell::ActiveOverlay::PolkitAuth
+                    | crate::shell::ActiveOverlay::ConfirmDialog
+                    | crate::shell::ActiveOverlay::WifiPassword
+                    | crate::shell::ActiveOverlay::PowerSplash
+                    | crate::shell::ActiveOverlay::LockScreen
+                    | crate::shell::ActiveOverlay::ScreenshotSelect
+            )
+        {
+            self.activate_window(&window, SERIAL_COUNTER.next_serial());
         }
         self.sync_shell_windows();
     }
 
     fn unmap_x11_surface(&mut self, x11: &X11Surface, add_to_minimized: bool, destroyed: bool) {
+        if x11.is_override_redirect() {
+            let before = self.override_redirect_windows.len();
+            self.override_redirect_windows
+                .retain(|(w, _)| w.x11_surface() != Some(x11));
+            if self.override_redirect_windows.len() != before {
+                self.surface_committed = true;
+            }
+            return;
+        }
+        let key = crate::state::x11_window_id(x11);
         let found = self.find_x11_window(x11);
         let before_min = self.minimized_windows.len();
         if destroyed {
-            self.pre_maximize_geom.remove(&x11.window_id());
-            self.pre_minimize_loc.remove(&x11.window_id());
+            self.pre_maximize_geom.remove(&key);
+            self.pre_minimize_loc.remove(&key);
+            self.window_workspaces.remove(&key);
             self.minimized_windows
                 .retain(|w| w.x11_surface() != Some(x11));
         }
-        if self
-            .fullscreen_window
-            .as_ref()
-            .is_some_and(|(w, _, _)| w.x11_surface() == Some(x11))
-        {
-            self.fullscreen_window = None;
-        }
+        self.fullscreen_windows
+            .retain(|_, (w, _, _)| w.x11_surface() != Some(x11));
         if let Some(win) = found {
             self.window_open_anims.retain(|a| a.window != win);
             self.geom_anims.retain(|a| a.window != win);
             if add_to_minimized && !destroyed && !x11.is_override_redirect() {
                 let from_geo = self.window_client_visual_geometry(&win);
                 if let Some(loc) = self.space.element_location(&win) {
-                    self.pre_minimize_loc.insert(x11.window_id(), loc);
+                    self.pre_minimize_loc.insert(key, loc);
                 }
                 if !self.minimized_windows.contains(&win) {
                     self.minimized_windows.push(win.clone());

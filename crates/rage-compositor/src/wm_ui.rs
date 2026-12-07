@@ -16,7 +16,7 @@ use smithay::{
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwitcherEntry {
-    pub window_key: u32,
+    pub window_key: u64,
     pub title: String,
     pub app_id: Option<String>,
     pub icon: Option<String>,
@@ -25,7 +25,7 @@ pub struct SwitcherEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewCard {
-    pub window_key: u32,
+    pub window_key: u64,
     pub title: String,
     pub app_name: String,
     pub app_id: Option<String>,
@@ -42,7 +42,7 @@ pub struct ClipboardEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NotRespondingState {
-    pub window_key: u32,
+    pub window_key: u64,
     pub pid: Option<i32>,
     pub title: String,
 }

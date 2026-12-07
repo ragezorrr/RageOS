@@ -572,6 +572,9 @@ impl InstallerApp {
             )
             .to_string();
         }
+        if !self.password.is_empty() && self.password.chars().count() < 6 {
+            return "Password must be at least 6 characters long.".to_string();
+        }
         if !self.confirm_password.is_empty()
             && self.confirm_password != self.password
             && !self.password.starts_with(&self.confirm_password)
@@ -585,7 +588,7 @@ impl InstallerApp {
         !self.full_name.trim().is_empty()
             && !self.user_name.is_empty()
             && !self.host_name.is_empty()
-            && !self.password.is_empty()
+            && self.password.chars().count() >= 6
             && self.password == self.confirm_password
             && self.account_problem().is_empty()
     }
@@ -803,6 +806,7 @@ impl InstallerApp {
             full_name: self.full_name.trim().to_string(),
             user_name: self.user_name.clone(),
             password: self.password.clone(),
+            root_password: None,
             host_name: self.host_name.clone(),
             time_zone: zone.id,
             locale: LANGUAGES[self.lang_idx].locale.to_string(),

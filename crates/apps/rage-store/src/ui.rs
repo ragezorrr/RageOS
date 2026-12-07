@@ -66,6 +66,18 @@ pub enum HitAction {
     ToggleLog,
     DismissTask,
     QuickSearch(String),
+    ConfirmPendingTask,
+    CancelPendingTask,
+}
+
+#[derive(Debug, Clone)]
+pub struct PendingConfirmView<'a> {
+    pub title: &'a str,
+    pub message: &'a str,
+    pub confirm_label: &'a str,
+    pub destructive: bool,
+    pub preview_lines: &'a [String],
+    pub loading_preview: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -100,6 +112,7 @@ pub struct StoreViewModel<'a> {
     pub detail_data: Option<&'a PackageDetails>,
     pub detail_loading: bool,
     pub active_task: Option<&'a ActiveTaskUi>,
+    pub confirm_modal: Option<PendingConfirmView<'a>>,
     pub scroll_y: f32,
     pub anim_phase: f32,
 }
@@ -248,6 +261,98 @@ pub fn render_store(
             vm.anim_phase,
             &mut hits,
         );
+    }
+
+    if let Some(ref modal) = vm.confirm_modal {
+        hits.clear();
+        canvas.fill_rounded_rect(0.0, 0.0, width, height, 0.0, Color::from_rgba8(0, 0, 0, 128));
+        let has_preview = modal.loading_preview || !modal.preview_lines.is_empty();
+        let mw = (if has_preview { 540.0_f32 } else { 420.0_f32 }).min((width - 40.0).max(260.0));
+        let mh = (if has_preview { 340.0_f32 } else { 184.0_f32 }).min((height - 40.0).max(160.0));
+        let mrect = Rect::new((width - mw) * 0.5, (height - mh) * 0.5, mw, mh);
+        canvas.fill_continuous_rect(mrect.x, mrect.y, mrect.w, mrect.h, 16.0, pal.card_bg);
+        canvas.stroke_continuous_rect(mrect.x, mrect.y, mrect.w, mrect.h, 16.0, 1.0, pal.card_border);
+
+        canvas.draw_text_bold(
+            fonts,
+            modal.title,
+            mrect.x + 22.0,
+            line_baseline(mrect.y + 20.0, 16.0),
+            16.0,
+            pal.text,
+        );
+        let msg_elided = fonts.elide_text(modal.message, mrect.w - 44.0, 13.0, false);
+        canvas.draw_text(
+            fonts,
+            &msg_elided,
+            mrect.x + 22.0,
+            line_baseline(mrect.y + 48.0, 13.0),
+            13.0,
+            pal.text_sec,
+        );
+
+        if has_preview {
+            let box_r = Rect::new(mrect.x + 20.0, mrect.y + 78.0, mrect.w - 40.0, (mh - 144.0).max(60.0));
+            canvas.fill_continuous_rect(box_r.x, box_r.y, box_r.w, box_r.h, 10.0, pal.log_bg);
+            if modal.loading_preview {
+                canvas.draw_text(
+                    fonts,
+                    "Loading PKGBUILD...",
+                    box_r.x + 12.0,
+                    line_baseline(box_r.y + 12.0, 12.0),
+                    12.0,
+                    Color::from_rgb_hex(0x9BA4B5),
+                );
+            } else {
+                let prev = canvas.push_clip(box_r.x + 8.0, box_r.y + 6.0, box_r.w - 16.0, box_r.h - 12.0);
+                let mut ly = box_r.y + 10.0;
+                for line in modal.preview_lines.iter().take(12) {
+                    let s = fonts.elide_text(line, box_r.w - 22.0, 11.5, false);
+                    canvas.draw_text_mono(
+                        fonts,
+                        &s,
+                        box_r.x + 10.0,
+                        line_baseline(ly, 11.5),
+                        11.5,
+                        Color::from_rgb_hex(0xD4DAE6),
+                    );
+                    ly += 16.0;
+                }
+                canvas.restore_clip(prev);
+            }
+        }
+
+        let by = mrect.y + mrect.h - 52.0;
+        let cancel_r = Rect::new(mrect.x + mrect.w - 224.0, by, 96.0, 32.0);
+        let ok_r = Rect::new(mrect.x + mrect.w - 118.0, by, 98.0, 32.0);
+        draw_pill_button(
+            canvas,
+            fonts,
+            cancel_r,
+            "Cancel",
+            false,
+            false,
+            &pal,
+            cancel_r.contains(ptr.0, ptr.1),
+        );
+        draw_pill_button(
+            canvas,
+            fonts,
+            ok_r,
+            modal.confirm_label,
+            !modal.destructive,
+            modal.destructive,
+            &pal,
+            ok_r.contains(ptr.0, ptr.1),
+        );
+        hits.push(HitRegion {
+            rect: cancel_r,
+            action: HitAction::CancelPendingTask,
+        });
+        hits.push(HitRegion {
+            rect: ok_r,
+            action: HitAction::ConfirmPendingTask,
+        });
     }
 
     RenderOutput { hits, max_scroll }

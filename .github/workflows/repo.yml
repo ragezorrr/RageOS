@@ -137,7 +137,7 @@ jobs:
             bash -euo pipefail -c '
               pacman -Syu --noconfirm --needed \
                 rust pkgconf libdrm mesa libinput seatd systemd-libs \
-                libxkbcommon glib2 wayland noto-fonts
+                libxkbcommon glib2 wayland libpipewire clang noto-fonts
               HOST_UID="$(stat -c %u /work)"
               HOST_GID="$(stat -c %g /work)"
               useradd -m builder

@@ -49,11 +49,23 @@ struct RageStoreApp {
     detail_rx: Option<mpsc::Receiver<Option<PackageDetails>>>,
     active_task: Option<ActiveTaskUi>,
     task_rx: Option<mpsc::Receiver<TaskMessage>>,
+    pending_confirm: Option<PendingConfirmState>,
+    pkgbuild_rx: Option<mpsc::Receiver<Vec<String>>>,
     scroll_y: f32,
     max_scroll: f32,
     hits: Vec<HitRegion>,
     focus_request: Option<String>,
     anim_start: Instant,
+}
+
+struct PendingConfirmState {
+    kind: TaskKind,
+    title: String,
+    message: String,
+    confirm_label: String,
+    destructive: bool,
+    preview_lines: Vec<String>,
+    loading_preview: bool,
 }
 
 impl RageStoreApp {
@@ -84,6 +96,8 @@ impl RageStoreApp {
             detail_rx: None,
             active_task: None,
             task_rx: None,
+            pending_confirm: None,
+            pkgbuild_rx: None,
             scroll_y: 0.0,
             max_scroll: 0.0,
             hits: Vec::new(),
@@ -199,6 +213,16 @@ impl RageStoreApp {
 
     fn poll_background(&mut self) -> bool {
         let mut changed = false;
+        if let Some(rx) = &self.pkgbuild_rx {
+            if let Ok(lines) = rx.try_recv() {
+                if let Some(c) = self.pending_confirm.as_mut() {
+                    c.preview_lines = lines;
+                    c.loading_preview = false;
+                }
+                self.pkgbuild_rx = None;
+                changed = true;
+            }
+        }
         if let Some(rx) = &self.installed_rx {
             if let Ok((snap, list)) = rx.try_recv() {
                 self.installed_snap = snap;
@@ -322,10 +346,69 @@ impl RageStoreApp {
                 self.scroll_y = 0.0;
             }
             HitAction::InstallPkg { name, source } => {
-                self.start_task(TaskKind::Install { name, source });
+                if source.is_aur() {
+                    let pkg = name.clone();
+                    let (tx, rx) = mpsc::channel();
+                    self.pkgbuild_rx = Some(rx);
+                    self.pending_confirm = Some(PendingConfirmState {
+                        kind: TaskKind::Install {
+                            name: name.clone(),
+                            source,
+                        },
+                        title: format!("Build & Install AUR Package \"{name}\"?"),
+                        message: "AUR PKGBUILDs are community-maintained. Review before building:"
+                            .into(),
+                        confirm_label: "Build & Install".into(),
+                        destructive: false,
+                        preview_lines: Vec::new(),
+                        loading_preview: true,
+                    });
+                    std::thread::spawn(move || {
+                        let url = format!(
+                            "https://aur.archlinux.org/cgit/aur.git/plain/PKGBUILD?h={pkg}"
+                        );
+                        let lines = std::process::Command::new("curl")
+                            .args(["-fsSL", "--max-time", "5", &url])
+                            .output()
+                            .ok()
+                            .filter(|o| o.status.success())
+                            .map(|o| {
+                                String::from_utf8_lossy(&o.stdout)
+                                    .lines()
+                                    .take(40)
+                                    .map(str::to_string)
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_else(|| {
+                                vec!["(Could not fetch PKGBUILD preview)".to_string()]
+                            });
+                        let _ = tx.send(lines);
+                    });
+                } else {
+                    self.start_task(TaskKind::Install { name, source });
+                }
             }
             HitAction::RemovePkg { name } => {
-                self.start_task(TaskKind::Remove { name });
+                self.pkgbuild_rx = None;
+                self.pending_confirm = Some(PendingConfirmState {
+                    kind: TaskKind::Remove { name: name.clone() },
+                    title: format!("Remove Package \"{name}\"?"),
+                    message: format!("This runs pacman -Rns on \"{name}\" and unused dependencies."),
+                    confirm_label: "Remove".into(),
+                    destructive: true,
+                    preview_lines: Vec::new(),
+                    loading_preview: false,
+                });
+            }
+            HitAction::ConfirmPendingTask => {
+                self.pkgbuild_rx = None;
+                if let Some(conf) = self.pending_confirm.take() {
+                    self.start_task(conf.kind);
+                }
+            }
+            HitAction::CancelPendingTask => {
+                self.pkgbuild_rx = None;
+                self.pending_confirm = None;
             }
             HitAction::UpdatePkg { name, source } => {
                 self.start_task(TaskKind::UpdateOne { name, source });
@@ -381,6 +464,14 @@ impl RageStoreApp {
             detail_data: self.detail_data.as_ref(),
             detail_loading: self.detail_loading,
             active_task: self.active_task.as_ref(),
+            confirm_modal: self.pending_confirm.as_ref().map(|c| ui::PendingConfirmView {
+                title: &c.title,
+                message: &c.message,
+                confirm_label: &c.confirm_label,
+                destructive: c.destructive,
+                preview_lines: &c.preview_lines,
+                loading_preview: c.loading_preview,
+            }),
             scroll_y: self.scroll_y,
             anim_phase: (self.anim_start.elapsed().as_secs_f32() * 0.65) % 1.0,
         }
@@ -459,6 +550,7 @@ impl RageApp for RageStoreApp {
             || self.checking_updates
             || self.detail_loading
             || self.installed_rx.is_some()
+            || self.pkgbuild_rx.is_some()
             || self.active_task.as_ref().is_some_and(|t| t.running)
     }
 
@@ -503,6 +595,10 @@ impl RageApp for RageStoreApp {
     }
 
     fn on_shortcut_key(&mut self, sym: Keysym, ctrl: bool) -> bool {
+        if sym == Keysym::Escape && self.pending_confirm.take().is_some() {
+            self.pkgbuild_rx = None;
+            return true;
+        }
         if ctrl && (sym == Keysym::f || sym == Keysym::F) {
             self.focus_request = Some("store_search".into());
             return true;
@@ -610,6 +706,8 @@ fn render_offscreen_png(path: &str, view_name: &str, dark: bool) {
         detail_rx: None,
         active_task: None,
         task_rx: None,
+        pending_confirm: None,
+        pkgbuild_rx: None,
         scroll_y: 0.0,
         max_scroll: 0.0,
         hits: Vec::new(),

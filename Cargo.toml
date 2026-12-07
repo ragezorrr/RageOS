@@ -59,7 +59,9 @@ smithay = { version = "0.7.0", default-features = false, features = [
     "xwayland",
 ] }
 wayland-server = "0.31.14"
-wayland-protocols = "0.32.13"
+wayland-protocols = { version = "0.32.13", features = ["staging", "unstable"] }
+wayland-protocols-wlr = "0.3.12"
+pipewire = "0.10"
 calloop = "0.14.5"
 drm = "0.14.1"
 drm-fourcc = "2.2.0"

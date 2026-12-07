@@ -3,6 +3,8 @@ mod backend_winit;
 mod cursor;
 mod grabs;
 mod handlers;
+mod protocols;
+mod screencast;
 mod shaders;
 mod shell;
 mod shell_ui;

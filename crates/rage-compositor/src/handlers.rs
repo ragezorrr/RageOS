@@ -61,7 +61,7 @@ use smithay::{
         },
         session_lock::{LockSurface, SessionLockHandler, SessionLockManagerState, SessionLocker},
         shell::{
-            wlr_layer::{Layer, WlrLayerShellHandler, WlrLayerShellState},
+            wlr_layer::{KeyboardInteractivity, Layer, WlrLayerShellHandler, WlrLayerShellState},
             xdg::{
                 decoration::XdgDecorationHandler, PopupSurface, PositionerState, ShellClient,
                 ToplevelSurface, XdgShellHandler, XdgShellState, XdgToplevelSurfaceData,
@@ -102,7 +102,10 @@ impl CompositorHandler for RageState {
         if let Some(xs) = client.get_data::<smithay::xwayland::XWaylandClientData>() {
             return &xs.compositor_state;
         }
-        panic!("client must have ClientState or XWaylandClientData");
+        tracing::error!("Wayland client missing ClientState/XWaylandClientData; using fallback");
+        static FALLBACK_CLIENT_STATE: std::sync::OnceLock<CompositorClientState> =
+            std::sync::OnceLock::new();
+        FALLBACK_CLIENT_STATE.get_or_init(CompositorClientState::default)
     }
 
     fn new_surface(&mut self, surface: &WlSurface) {
@@ -134,6 +137,30 @@ impl CompositorHandler for RageState {
             return;
         }
 
+        let mut hit_layer_surface = false;
+        for out in self.space.outputs() {
+            let mut map = layer_map_for_output(out);
+            if let Some(layer) = map
+                .layer_for_surface(surface, WindowSurfaceType::TOPLEVEL)
+                .cloned()
+            {
+                let needs_init = layer
+                    .layer_surface()
+                    .with_pending_state(|s| s.size.is_none());
+                let arranged = map.arrange();
+                if needs_init || arranged {
+                    layer.layer_surface().send_configure();
+                }
+                hit_layer_surface = true;
+                break;
+            }
+        }
+        if hit_layer_surface {
+            self.sync_layer_keyboard_focus(smithay::utils::SERIAL_COUNTER.next_serial());
+            self.shell.mark_backdrop_dirty();
+            return;
+        }
+
         let panels_hidden = self.has_fullscreen_window();
         let direct_window = self
             .space
@@ -159,6 +186,8 @@ impl CompositorHandler for RageState {
             window.on_commit();
             if direct_window.is_some() {
                 self.sync_shell_window_on_commit(&window);
+                let pref_scale = self.surface_preferred_scale(surface);
+                self.apply_scale_to_surface_tree(surface, pref_scale);
                 let has_buffer = smithay::backend::renderer::utils::with_renderer_surface_state(
                     surface,
                     |rs| rs.buffer().is_some(),
@@ -256,22 +285,43 @@ fn constrain_popup_geometry(
 
 impl RageState {
     fn popup_constraint_rect(&self, popup_kind: &PopupKind) -> Rectangle<i32, Logical> {
-        let win_loc = find_popup_root_surface(popup_kind)
-            .ok()
-            .and_then(|root| {
-                self.space
-                    .elements()
-                    .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &root))
-                    .and_then(|w| self.space.element_location(w))
-            })
-            .unwrap_or_default();
+        let root_win = find_popup_root_surface(popup_kind).ok().and_then(|root| {
+            self.space
+                .elements()
+                .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &root))
+                .cloned()
+        });
+        let target_out = root_win
+            .as_ref()
+            .and_then(|w| self.output_for_window(w))
+            .or_else(|| self.primary_output());
+        let out_geo = target_out
+            .as_ref()
+            .and_then(|o| self.space.output_geometry(o))
+            .unwrap_or_else(|| Rectangle::from_size(self.shell.output_size));
+        let win_loc = root_win
+            .as_ref()
+            .and_then(|w| self.space.element_location(w))
+            .unwrap_or(out_geo.loc);
+        let rel_win_loc = Point::from((win_loc.x - out_geo.loc.x, win_loc.y - out_geo.loc.y));
+        let out_name = target_out
+            .as_ref()
+            .map(|o| o.name())
+            .unwrap_or_else(|| "default".to_string());
+        let dock_y = if self.shell.active_output.is_empty() || out_name == self.shell.active_output {
+            self.shell.layout.dock.loc.y
+        } else {
+            out_geo.size.h
+        };
+        let dock_hidden = self.shell.dock_is_hidden()
+            || (!self.shell.active_output.is_empty() && out_name != self.shell.active_output);
         compute_popup_constraint_rect(
-            win_loc,
-            self.shell.output_size,
+            rel_win_loc,
+            out_geo.size,
             self.shell.layout.topbar.size.h,
-            self.shell.layout.dock.loc.y,
-            self.has_fullscreen_window(),
-            self.shell.dock_is_hidden(),
+            dock_y,
+            self.has_fullscreen_window_on(&out_name),
+            dock_hidden,
         )
     }
 }
@@ -283,11 +333,23 @@ impl XdgShellHandler for RageState {
 
     fn new_toplevel(&mut self, surface: ToplevelSurface) {
         let window = Window::new_wayland_window(surface.clone());
+        let target_out = self
+            .output_at_point(self.pointer_location)
+            .or_else(|| self.primary_output());
+        let out_geo = target_out
+            .as_ref()
+            .and_then(|o| self.space.output_geometry(o))
+            .unwrap_or_else(|| Rectangle::from_size(self.shell.output_size));
+        let out_name = target_out
+            .as_ref()
+            .map(|o| o.name())
+            .unwrap_or_else(|| "default".to_string());
         if self.greeter_mode {
-            let out_sz = self.shell.output_size;
+            let out_sz = out_geo.size;
             self.window_open_anims.clear();
-            self.space.map_element(window.clone(), (0, 0), false);
-            self.fullscreen_window = Some((window.clone(), (0, 0).into(), out_sz));
+            self.space.map_element(window.clone(), out_geo.loc, false);
+            self.fullscreen_windows
+                .insert(out_name, (window.clone(), out_geo.loc, out_sz));
             surface.with_pending_state(|state| {
                 state.states.set(xdg_toplevel::State::Fullscreen);
                 state.size = Some(out_sz);
@@ -296,9 +358,13 @@ impl XdgShellHandler for RageState {
             self.sync_shell_windows();
             return;
         }
+        let work = target_out
+            .as_ref()
+            .map(|o| self.work_area_for_output(o))
+            .unwrap_or_else(|| self.work_area());
         let idx = self.space.elements().count() as i32;
-        let top_offset = self.theme.shell.topbar_height + 24 + (idx % 6) * 26;
-        let left_offset = 48 + (idx % 6) * 28;
+        let top_offset = work.loc.y + 24 + (idx % 6) * 26;
+        let left_offset = work.loc.x + 48 + (idx % 6) * 28;
         let target: Point<i32, Logical> = (left_offset, top_offset).into();
         self.space.map_element(window.clone(), target, false);
         if let Some(key) = window_key(&window) {
@@ -307,7 +373,18 @@ impl XdgShellHandler for RageState {
         self.show_desktop_saved.clear();
         self.queue_window_open_anim(&window, target);
 
-        if !self.session_locked {
+        if !self.session_locked
+            && !matches!(
+                self.shell.overlay,
+                ActiveOverlay::Launcher
+                    | ActiveOverlay::PolkitAuth
+                    | ActiveOverlay::ConfirmDialog
+                    | ActiveOverlay::WifiPassword
+                    | ActiveOverlay::PowerSplash
+                    | ActiveOverlay::LockScreen
+                    | ActiveOverlay::ScreenshotSelect
+            )
+        {
             self.activate_window(&window, smithay::utils::SERIAL_COUNTER.next_serial());
         } else {
             surface.send_configure();
@@ -316,7 +393,7 @@ impl XdgShellHandler for RageState {
     }
 
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
-        let sid = surface.wl_surface().id().protocol_id();
+        let sid = crate::state::surface_window_id(surface.wl_surface());
         self.ssd_wayland_windows.remove(&sid);
         self.pre_maximize_geom.remove(&sid);
         self.pre_minimize_loc.remove(&sid);
@@ -345,13 +422,8 @@ impl XdgShellHandler for RageState {
         if let Some(snap_key) = found.as_ref().and_then(crate::shell::shadow_window_key) {
             self.queue_window_close_by_shadow_key(snap_key);
         }
-        if self
-            .fullscreen_window
-            .as_ref()
-            .is_some_and(|(w, _, _)| w.toplevel().is_some_and(|t| t == &surface))
-        {
-            self.fullscreen_window = None;
-        }
+        self.fullscreen_windows
+            .retain(|_, (w, _, _)| !w.toplevel().is_some_and(|t| t == &surface));
         if let Some(window) = found {
             self.space.unmap_elem(&window);
             self.focus_top_window(smithay::utils::SERIAL_COUNTER.next_serial());
@@ -527,55 +599,54 @@ impl XdgShellHandler for RageState {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
-        let out_size = self.shell.output_size;
-        let top = self.theme.shell.topbar_height;
-        let bottom = if self.shell.dock_auto_hide {
-            0
-        } else {
-            self.theme.shell.dock_height + self.theme.shell.dock_bottom_margin + 8
-        };
-        let max_h = (out_size.h - top - bottom).max(200);
         let found = self
             .space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t == &surface))
             .cloned();
+        let work = found
+            .as_ref()
+            .and_then(|w| self.output_for_window(w))
+            .map(|o| self.work_area_for_output(&o))
+            .unwrap_or_else(|| self.work_area());
         let tb_h = found.as_ref().map_or(0, |w| self.ssd_titlebar_height(w));
+        let max_loc: Point<i32, Logical> = (work.loc.x, work.loc.y + tb_h).into();
+        let max_size: Size<i32, Logical> = (work.size.w, (work.size.h - tb_h).max(160)).into();
         if let Some(window) = found {
             self.window_open_anims.retain(|a| a.window != window);
-            let sid = surface.wl_surface().id().protocol_id();
+            let sid = crate::state::surface_window_id(surface.wl_surface());
             let cur_loc = self
                 .space
                 .element_location(&window)
-                .unwrap_or((72, top + tb_h + 24).into());
+                .unwrap_or((work.loc.x + 72, work.loc.y + tb_h + 24).into());
             let cur_sz = window.geometry().size;
             if cur_sz.w > 0 && cur_sz.h > 0 {
                 self.pre_maximize_geom.entry(sid).or_insert((cur_loc, cur_sz));
                 let from_geo = self
                     .window_client_visual_geometry(&window)
                     .unwrap_or_else(|| Rectangle::new(cur_loc, cur_sz));
-                let to_geo = Rectangle::new((0, top + tb_h).into(), (out_size.w, (max_h - tb_h).max(160)).into());
+                let to_geo = Rectangle::new(max_loc, max_size);
                 self.queue_window_geom_anim(&window, from_geo, to_geo);
             }
-            self.space.map_element(window, (0, top + tb_h), false);
+            self.space.map_element(window, max_loc, false);
         }
         surface.with_pending_state(|state| {
             state.states.set(xdg_toplevel::State::Maximized);
-            state.size = Some((out_size.w, (max_h - tb_h).max(160)).into());
+            state.size = Some(max_size);
         });
         surface.send_configure();
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
-        let sid = surface.wl_surface().id().protocol_id();
+        let sid = crate::state::surface_window_id(surface.wl_surface());
         let restored = self.pre_maximize_geom.remove(&sid);
+        let found = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t == &surface))
+            .cloned();
         let target_size = restored.map(|(_, s)| s).unwrap_or((760, 500).into());
         if let Some((loc, _)) = restored {
-            let found = self
-                .space
-                .elements()
-                .find(|w| w.toplevel().is_some_and(|t| t == &surface))
-                .cloned();
             if let Some(window) = found {
                 if let Some(from_geo) = self.window_client_visual_geometry(&window) {
                     self.queue_window_geom_anim(
@@ -599,23 +670,35 @@ impl XdgShellHandler for RageState {
         surface: ToplevelSurface,
         output: Option<WlOutput>,
     ) {
-        let out_geom = output
-            .as_ref()
-            .and_then(Output::from_resource)
-            .and_then(|o| self.space.output_geometry(&o))
-            .unwrap_or_else(|| {
-                smithay::utils::Rectangle::new((0, 0).into(), self.shell.output_size)
-            });
         let found = self
             .space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t == &surface))
             .cloned();
+        let target_out = output
+            .as_ref()
+            .and_then(Output::from_resource)
+            .or_else(|| found.as_ref().and_then(|w| self.output_for_window(w)))
+            .or_else(|| self.primary_output());
+        let out_geom = target_out
+            .as_ref()
+            .and_then(|o| self.space.output_geometry(o))
+            .unwrap_or_else(|| {
+                smithay::utils::Rectangle::new((0, 0).into(), self.shell.output_size)
+            });
+        let out_name = target_out
+            .as_ref()
+            .map(|o| o.name())
+            .unwrap_or_else(|| "default".to_string());
         if let Some(window) = found {
             self.window_open_anims.retain(|a| a.window != window);
-            let prev_loc = self.space.element_location(&window).unwrap_or((72, 56).into());
+            let prev_loc = self
+                .space
+                .element_location(&window)
+                .unwrap_or((out_geom.loc.x + 72, out_geom.loc.y + 56).into());
             let prev_sz = window.geometry().size;
-            self.fullscreen_window = Some((window.clone(), prev_loc, prev_sz));
+            self.fullscreen_windows
+                .insert(out_name, (window.clone(), prev_loc, prev_sz));
             self.space.map_element(window, out_geom.loc, false);
         }
         surface.with_pending_state(|state| {
@@ -627,10 +710,12 @@ impl XdgShellHandler for RageState {
     }
 
     fn unfullscreen_request(&mut self, surface: ToplevelSurface) {
-        let prev = self
-            .fullscreen_window
-            .take()
-            .filter(|(w, _, _)| w.toplevel().is_some_and(|t| t == &surface));
+        let matched_key = self
+            .fullscreen_windows
+            .iter()
+            .find(|(_, (w, _, _))| w.toplevel().is_some_and(|t| t == &surface))
+            .map(|(k, _)| k.clone());
+        let prev = matched_key.and_then(|k| self.fullscreen_windows.remove(&k));
         let restore_size = if let Some((window, loc, sz)) = prev {
             self.space.map_element(window, loc, false);
             if sz.w > 100 && sz.h > 100 {
@@ -656,17 +741,11 @@ impl XdgShellHandler for RageState {
             .find(|w| w.toplevel().is_some_and(|t| t == &surface))
             .cloned();
         if let Some(window) = found {
-            if self
-                .fullscreen_window
-                .as_ref()
-                .is_some_and(|(w, _, _)| w == &window)
-            {
-                self.fullscreen_window = None;
-            }
+            self.fullscreen_windows.retain(|_, (w, _, _)| w != &window);
             let from_geo = self.window_client_visual_geometry(&window);
             if let Some(loc) = self.space.element_location(&window) {
                 self.pre_minimize_loc
-                    .insert(surface.wl_surface().id().protocol_id(), loc);
+                    .insert(crate::state::surface_window_id(surface.wl_surface()), loc);
             }
             window.set_activated(false);
             surface.send_configure();
@@ -707,7 +786,7 @@ impl RageState {
         requested: Option<zxdg_toplevel_decoration_v1::Mode>,
     ) {
         let mode = resolve_xdg_decoration_mode(requested, self.greeter_mode);
-        let sid = toplevel.wl_surface().id().protocol_id();
+        let sid = crate::state::surface_window_id(toplevel.wl_surface());
         if mode == zxdg_toplevel_decoration_v1::Mode::ServerSide {
             self.ssd_wayland_windows.insert(sid);
         } else {
@@ -766,11 +845,17 @@ impl WlrLayerShellHandler for RageState {
         let output = output
             .as_ref()
             .and_then(Output::from_resource)
-            .or_else(|| self.space.outputs().next().cloned());
+            .or_else(|| self.primary_output());
 
         if let Some(output) = output {
-            let mut map = layer_map_for_output(&output);
-            map.map_layer(&LayerSurface::new(surface, namespace)).ok();
+            {
+                let mut map = layer_map_for_output(&output);
+                let _ = map.map_layer(&LayerSurface::new(surface.clone(), namespace));
+                map.arrange();
+            }
+            surface.send_configure();
+            self.sync_layer_keyboard_focus(smithay::utils::SERIAL_COUNTER.next_serial());
+            self.shell.mark_backdrop_dirty();
         }
     }
 
@@ -783,14 +868,17 @@ impl WlrLayerShellHandler for RageState {
                 .cloned();
             if let Some(layer) = found {
                 map.unmap_layer(&layer);
+                map.arrange();
             }
         }
+        self.focus_top_window(smithay::utils::SERIAL_COUNTER.next_serial());
+        self.shell.mark_backdrop_dirty();
     }
 }
 
 impl FractionalScaleHandler for RageState {
     fn new_fractional_scale(&mut self, surface: WlSurface) {
-        let scale = self.display_scale();
+        let scale = self.surface_preferred_scale(&surface);
         with_states(&surface, |states| {
             fractional_scale::with_fractional_scale(states, |fs| {
                 fs.set_preferred_scale(scale);
@@ -800,12 +888,33 @@ impl FractionalScaleHandler for RageState {
 }
 
 impl RageState {
-    /// Propagates the active display fractional scale to all mapped toplevels, subsurfaces, and popups.
-    pub fn sync_fractional_scales(&self) {
-        let scale = self.display_scale();
-        let update_tree = |root: &WlSurface| {
+    /// Computes the maximum fractional scale factor among outputs intersected by `surface`.
+    pub fn surface_preferred_scale(&self, surface: &WlSurface) -> f64 {
+        if let Some(win) = self
+            .space
+            .elements()
+            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == surface))
+        {
+            let max_s = self
+                .space
+                .outputs_for_element(win)
+                .into_iter()
+                .map(|o| o.current_scale().fractional_scale())
+                .fold(0.0_f64, f64::max);
+            if max_s > 0.0 {
+                return max_s;
+            }
+        }
+        self.output_for_surface(surface)
+            .map(|o| o.current_scale().fractional_scale())
+            .unwrap_or_else(|| self.display_scale())
+    }
+
+    /// Applies fractional preferred scale to `root` and all subsurfaces/popups.
+    pub fn apply_scale_to_surface_tree(&self, root: &WlSurface, scale: f64) {
+        let update_tree = |node: &WlSurface| {
             with_surface_tree_downward(
-                root,
+                node,
                 (),
                 |_, _, _| TraversalAction::DoChildren(()),
                 |_, states, _| {
@@ -816,13 +925,22 @@ impl RageState {
                 |_, _, _| true,
             );
         };
+        update_tree(root);
+        for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(root) {
+            update_tree(popup.wl_surface());
+        }
+    }
+
+    /// Propagates each window's output fractional scale across all mapped toplevels, subsurfaces, and popups.
+    pub fn sync_fractional_scales(&self) {
         for w in self.space.elements() {
             if let Some(surf) = w.wl_surface() {
-                update_tree(&surf);
-                for (popup, _) in smithay::desktop::PopupManager::popups_for_surface(&surf) {
-                    update_tree(popup.wl_surface());
-                }
+                let scale = self.surface_preferred_scale(&surf);
+                self.apply_scale_to_surface_tree(&surf, scale);
             }
+        }
+        if let Some(disp) = self.xwayland_display {
+            crate::xwayland::sync_xwayland_dpi_async(disp, self.display_scale());
         }
     }
 }
@@ -833,22 +951,30 @@ impl SessionLockHandler for RageState {
     }
 
     fn lock(&mut self, confirmation: SessionLocker) {
+        self.ext_lock_active = true;
         self.set_session_locked(true);
+        self.pending_sleep_lock_ack = true;
         confirmation.lock();
     }
 
     fn unlock(&mut self) {
-        self.set_session_locked(false);
+        self.ext_lock_active = false;
+        self.lock_surfaces.clear();
+        if self.shell.overlay != ActiveOverlay::LockScreen {
+            self.set_session_locked(false);
+        }
     }
 
     fn new_surface(&mut self, surface: LockSurface, output: WlOutput) {
         if let Some(out) = Output::from_resource(&output) {
             if let Some(mode) = out.current_mode() {
-                let logical = mode.size.to_logical(1);
+                let scale = out.current_scale().fractional_scale();
+                let logical = crate::state::scaled_logical_size(mode.size.w, mode.size.h, scale);
                 surface.with_pending_state(|state| {
-                    state.size = Some((logical.w.max(0) as u32, logical.h.max(0) as u32).into());
+                    state.size = Some((logical.w.max(1) as u32, logical.h.max(1) as u32).into());
                 });
                 surface.send_configure();
+                self.lock_surfaces.insert(out.name(), surface);
             }
         }
     }
@@ -870,10 +996,19 @@ impl SeatHandler for RageState {
     }
 
     fn focus_changed(&mut self, seat: &Seat<Self>, focused: Option<&WlSurface>) {
+        use smithay::wayland::text_input::TextInputSeat;
+
         let dh = &self.display_handle;
         let client = focused.and_then(|s| dh.get_client(s.id()).ok());
         smithay::wayland::selection::data_device::set_data_device_focus(dh, seat, client.clone());
         smithay::wayland::selection::primary_selection::set_primary_focus(dh, seat, client);
+
+        let ti = seat.text_input();
+        ti.leave();
+        ti.set_focus(focused.cloned());
+        if focused.is_some() {
+            ti.enter();
+        }
     }
 
     fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
@@ -901,7 +1036,7 @@ impl SelectionHandler for RageState {
                 };
                 if let Some(mime) = preferred {
                     let mut fds = [0i32; 2];
-                    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0 {
+                    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC | libc::O_NONBLOCK) } == 0 {
                         let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
                         let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
                         if request_data_device_client_selection(&seat, mime, write_fd).is_ok() {
@@ -909,16 +1044,34 @@ impl SelectionHandler for RageState {
                             let wake = self.wake.clone();
                             std::thread::spawn(move || {
                                 use std::io::Read;
+                                use std::os::fd::AsRawFd;
                                 let mut file = std::fs::File::from(read_fd);
+                                let raw_fd = file.as_raw_fd();
                                 let mut buf = Vec::with_capacity(1024);
                                 let mut chunk = [0u8; 4096];
+                                let deadline = Instant::now() + Duration::from_millis(2000);
                                 while buf.len() < 65536 {
+                                    let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                                        break;
+                                    };
+                                    let mut pfd = libc::pollfd {
+                                        fd: raw_fd,
+                                        events: libc::POLLIN | libc::POLLHUP,
+                                        revents: 0,
+                                    };
+                                    let timeout_ms = (rem.as_millis() as i32).max(1);
+                                    let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                                    if ready <= 0 {
+                                        break;
+                                    }
                                     match file.read(&mut chunk) {
-                                        Ok(0) | Err(_) => break,
+                                        Ok(0) => break,
                                         Ok(n) => {
                                             let take = n.min(65536 - buf.len());
                                             buf.extend_from_slice(&chunk[..take]);
                                         }
+                                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                                        Err(_) => break,
                                     }
                                 }
                                 if let Ok(text) = String::from_utf8(buf) {
@@ -945,7 +1098,12 @@ impl SelectionHandler for RageState {
         _seat: Seat<Self>,
         _user_data: &Self::SelectionUserData,
     ) {
-        if ty == SelectionTarget::Clipboard {
+        if ty == SelectionTarget::Clipboard
+            && (mime_type.starts_with("text/plain")
+                || mime_type == "UTF8_STRING"
+                || mime_type == "STRING"
+                || mime_type == "TEXT")
+        {
             if let Some(payload) = self.compositor_clipboard_payload.clone() {
                 std::thread::spawn(move || {
                     use std::io::Write;
@@ -1125,6 +1283,14 @@ impl RageState {
                 }
             }
         }
+        if self.shell.overlay == ActiveOverlay::None && !self.shell.outputs.is_empty() {
+            if let Some(out) = self.output_for_window(window) {
+                let name = out.name();
+                if self.shell.active_output != name {
+                    let _ = self.shell.set_active_output(&name, &self.theme);
+                }
+            }
+        }
         if let Some(surface) = window.wl_surface().map(|s| s.into_owned()) {
             if let Some(kbd) = self.seat.get_keyboard() {
                 if kbd.current_focus().as_ref() != Some(&surface) {
@@ -1138,16 +1304,20 @@ impl RageState {
         }
     }
 
-    /// Focuses and raises the top-most window under the current pointer location.
-    pub fn focus_window_at_pointer(&mut self, serial: Serial) {
+    /// Focuses and raises the top-most window under `loc`.
+    pub fn focus_window_at(&mut self, loc: Point<f64, Logical>, serial: Serial) {
         if self.session_locked {
             return;
         }
-        let loc = self.pointer_location;
         if let Some((window, _)) = self.space.element_under(loc).map(|(w, p)| (w.clone(), p)) {
             self.activate_window(&window, serial);
             self.sync_shell_windows();
         }
+    }
+
+    /// Focuses and raises the top-most window under the current pointer location.
+    pub fn focus_window_at_pointer(&mut self, serial: Serial) {
+        self.focus_window_at(self.pointer_location, serial);
     }
 
     fn sync_shell_window_on_commit(&mut self, window: &Window) {
@@ -1204,6 +1374,7 @@ impl RageState {
             .set_focused_app_info(top_title.as_deref().unwrap_or("RageOS"), top_app_id.as_deref());
         self.shell.set_dock_windows(dock_windows);
         let dock_changed = self.shell.sync_dock_running_apps(&self.theme, &running_ids);
+        self.sync_foreign_toplevels();
         if dock_changed && !self.has_fullscreen_window() {
             self.shell.mark_backdrop_dirty();
         }
@@ -1549,7 +1720,46 @@ impl RageState {
         click.consumed
     }
 
-    fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<i32, Logical>)> {
+    fn layer_surface_under(
+        &self,
+        pos: Point<f64, Logical>,
+        layers: &[Layer],
+    ) -> Option<(WlSurface, Point<i32, Logical>, KeyboardInteractivity)> {
+        let out = self.output_at_point(pos)?;
+        let out_geo = self.space.output_geometry(&out).unwrap_or_default();
+        let rel = Point::from((pos.x - out_geo.loc.x as f64, pos.y - out_geo.loc.y as f64));
+        let map = layer_map_for_output(&out);
+        for &layer_kind in layers {
+            if let Some(layer) = map.layer_under(layer_kind, rel) {
+                if let Some(geo) = map.layer_geometry(layer) {
+                    if let Some((surf, s_loc)) =
+                        layer.surface_under(rel - geo.loc.to_f64(), WindowSurfaceType::ALL)
+                    {
+                        let ki = layer.cached_state().keyboard_interactivity;
+                        return Some((surf, s_loc + out_geo.loc + geo.loc, ki));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    pub(crate) fn surface_under(&self, pos: Point<f64, Logical>) -> Option<(WlSurface, Point<i32, Logical>)> {
+        if let Some((surf, loc, _)) =
+            self.layer_surface_under(pos, &[Layer::Overlay, Layer::Top])
+        {
+            return Some((surf, loc));
+        }
+        if !self.session_locked {
+            for (or_win, loc) in self.override_redirect_windows.iter().rev() {
+                let render_loc = *loc - or_win.geometry().loc;
+                if let Some((surf, s_loc)) =
+                    or_win.surface_under(pos - render_loc.to_f64(), WindowSurfaceType::ALL)
+                {
+                    return Some((surf, s_loc + render_loc));
+                }
+            }
+        }
         for w in self.space.elements().rev() {
             let Some(loc) = self.space.element_location(w) else {
                 continue;
@@ -1561,6 +1771,11 @@ impl RageState {
             {
                 return Some((surf, s_loc + render_loc));
             }
+        }
+        if let Some((surf, loc, _)) =
+            self.layer_surface_under(pos, &[Layer::Bottom, Layer::Background])
+        {
+            return Some((surf, loc));
         }
         None
     }
@@ -1677,6 +1892,177 @@ impl RageState {
         pointer.frame(self);
     }
 
+    /// Resolves a surface's global logical origin, walking parent subsurfaces up to its toplevel or layer root.
+    pub fn surface_global_origin(&self, surface: &WlSurface) -> Option<(Point<i32, Logical>, Size<i32, Logical>)> {
+        let mut offset: Point<i32, Logical> = Point::from((0, 0));
+        let mut cur = surface.clone();
+        while let Some(parent) = smithay::wayland::compositor::get_parent(&cur) {
+            let step = with_states(&cur, |states| {
+                states
+                    .cached_state
+                    .get::<smithay::wayland::compositor::SubsurfaceCachedState>()
+                    .current()
+                    .location
+            });
+            offset += step;
+            cur = parent;
+        }
+        let sub_size = with_states(surface, |states| {
+            states
+                .data_map
+                .get::<smithay::backend::renderer::utils::RendererSurfaceStateUserData>()
+                .and_then(|u| u.lock().ok().and_then(|g| g.surface_size()))
+        });
+        if let Some(geo) = self
+            .space
+            .elements()
+            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &cur))
+            .and_then(|w| self.space.element_geometry(w))
+        {
+            return Some((geo.loc + offset, sub_size.unwrap_or(geo.size)));
+        }
+        for out in self.space.outputs() {
+            let out_loc = self.space.output_geometry(out).map(|g| g.loc).unwrap_or_default();
+            let map = smithay::desktop::layer_map_for_output(out);
+            for layer in map.layers() {
+                if layer.wl_surface() == &cur {
+                    if let Some(lg) = map.layer_geometry(layer) {
+                        return Some((out_loc + lg.loc + offset, sub_size.unwrap_or(lg.size)));
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    fn apply_pointer_constraint(
+        &self,
+        pointer: &PointerHandle<Self>,
+        pos: Point<f64, Logical>,
+    ) -> (bool, Point<f64, Logical>) {
+        if pointer.is_grabbed() || self.shell.overlay != ActiveOverlay::None || self.session_locked {
+            return (false, pos);
+        }
+        let Some(focus) = pointer.current_focus() else {
+            return (false, pos);
+        };
+        enum ConstraintEffect {
+            None,
+            Locked,
+            Confined(Option<smithay::wayland::compositor::RegionAttributes>),
+        }
+        let effect = with_pointer_constraint(&focus, pointer, |constraint| match constraint {
+            Some(c) => {
+                if !c.is_active() {
+                    c.activate();
+                }
+                match &*c {
+                    PointerConstraint::Locked(_) => ConstraintEffect::Locked,
+                    PointerConstraint::Confined(conf) => {
+                        ConstraintEffect::Confined(conf.region().cloned())
+                    }
+                }
+            }
+            None => ConstraintEffect::None,
+        });
+        match effect {
+            ConstraintEffect::Locked => (true, self.pointer_location),
+            ConstraintEffect::Confined(region) => {
+                if let Some((origin, size)) = self.surface_global_origin(&focus) {
+                    (
+                        false,
+                        clamp_point_to_constraint_region(pos, origin, size, region.as_ref()),
+                    )
+                } else {
+                    (false, pos)
+                }
+            }
+            ConstraintEffect::None => (false, pos),
+        }
+    }
+
+    /// Routes touch down events into active output focus, gating overlays/LockScreen.
+    pub fn dispatch_touch_down(
+        &mut self,
+        touch: &smithay::input::touch::TouchHandle<Self>,
+        slot: smithay::backend::input::TouchSlot,
+        pos: Point<f64, Logical>,
+        time: u32,
+        serial: Serial,
+    ) {
+        self.note_user_activity();
+        self.maybe_switch_active_output_at(
+            pos,
+            !self.session_locked && self.shell.overlay == ActiveOverlay::None,
+        );
+        if self.session_locked || self.shell.overlay != ActiveOverlay::None {
+            return;
+        }
+        self.focus_window_at(pos, serial);
+        let under = self.surface_under(pos).map(|(s, l)| (s, l.to_f64()));
+        touch.down(
+            self,
+            under,
+            &smithay::input::touch::DownEvent {
+                slot,
+                location: pos,
+                serial,
+                time,
+            },
+        );
+    }
+
+    /// Routes touch motion events cleanly in compositor space.
+    pub fn dispatch_touch_motion(
+        &mut self,
+        touch: &smithay::input::touch::TouchHandle<Self>,
+        slot: smithay::backend::input::TouchSlot,
+        pos: Point<f64, Logical>,
+        time: u32,
+    ) {
+        if self.session_locked || self.shell.overlay != ActiveOverlay::None {
+            return;
+        }
+        let under = self.surface_under(pos).map(|(s, l)| (s, l.to_f64()));
+        touch.motion(
+            self,
+            under,
+            &smithay::input::touch::MotionEvent {
+                slot,
+                location: pos,
+                time,
+            },
+        );
+    }
+
+    /// Routes touch release events cleanly.
+    pub fn dispatch_touch_up(
+        &mut self,
+        touch: &smithay::input::touch::TouchHandle<Self>,
+        slot: smithay::backend::input::TouchSlot,
+        time: u32,
+        serial: Serial,
+    ) {
+        touch.up(
+            self,
+            &smithay::input::touch::UpEvent {
+                slot,
+                serial,
+                time,
+            },
+        );
+    }
+
+    /// Routes touch sequence cancellation cleanly.
+    pub fn dispatch_touch_cancel(&mut self, touch: &smithay::input::touch::TouchHandle<Self>) {
+        touch.cancel(self);
+    }
+
+    /// Commits pending touch frame events cleanly.
+    pub fn dispatch_touch_frame(&mut self, touch: &smithay::input::touch::TouchHandle<Self>) {
+        touch.frame(self);
+    }
+
     /// Routes pointer motion uniformly across backends while isolating overlays, panels, and LockScreen.
     pub fn dispatch_pointer_motion(
         &mut self,
@@ -1685,16 +2071,26 @@ impl RageState {
         time: u32,
         serial: Serial,
     ) {
-        self.pointer_location = pos;
+        let (locked, effective_pos) = self.apply_pointer_constraint(pointer, pos);
+        if locked {
+            return;
+        }
+        self.pointer_location = effective_pos;
+        self.maybe_switch_active_output_at(
+            effective_pos,
+            !pointer.is_grabbed() && self.shell.overlay == ActiveOverlay::None && !self.session_locked,
+        );
+        let local_pos = self.shell_local_point(effective_pos);
+        let origin = self.active_output_origin();
         if self.shell.overlay == crate::shell::ActiveOverlay::ScreenshotSelect {
-            let hovered = self.space.element_under(pos).and_then(|(w, _)| {
+            let hovered = self.space.element_under(effective_pos).and_then(|(w, _)| {
                 let geo = self.window_frame_geometry(w)?;
                 let wkey = crate::shell::shadow_window_key(w);
                 let (title, app_id) = window_title_and_app_id(w);
                 Some((
                     rage_ui::Rect::new(
-                        geo.loc.x as f32,
-                        geo.loc.y as f32,
+                        (geo.loc.x - origin.x) as f32,
+                        (geo.loc.y - origin.y) as f32,
                         geo.size.w as f32,
                         geo.size.h as f32,
                     ),
@@ -1710,17 +2106,20 @@ impl RageState {
             }
         }
         if self.shell.is_screenshot_dnd_active() {
-            self.shell.update_screenshot_dnd_pos(pos.x as f32, pos.y as f32);
+            self.shell
+                .update_screenshot_dnd_pos(local_pos.x as f32, local_pos.y as f32);
         }
         let panels_hidden = self.has_fullscreen_window();
         let captured = !pointer.is_grabbed()
-            && (self
-                .shell
-                .handle_pointer_motion(pos.x as f32, pos.y as f32, &self.theme, panels_hidden)
-                || self.session_locked);
+            && (self.shell.handle_pointer_motion(
+                local_pos.x as f32,
+                local_pos.y as f32,
+                &self.theme,
+                panels_hidden,
+            ) || self.session_locked);
         if captured {
             if let Some(req) = self.shell.take_pending_screenshot_dnd() {
-                self.start_screenshot_preview_dnd(pointer, req.path, pos, time, serial);
+                self.start_screenshot_preview_dnd(pointer, req.path, effective_pos, time, serial);
                 return;
             }
             self.clear_ssd_hover();
@@ -1728,7 +2127,7 @@ impl RageState {
                 self,
                 None,
                 &MotionEvent {
-                    location: pos,
+                    location: effective_pos,
                     serial,
                     time,
                 },
@@ -1736,12 +2135,12 @@ impl RageState {
             pointer.frame(self);
             return;
         }
-        if !pointer.is_grabbed() && self.update_ssd_hover(pos, panels_hidden) {
+        if !pointer.is_grabbed() && self.update_ssd_hover(effective_pos, panels_hidden) {
             pointer.motion(
                 self,
                 None,
                 &MotionEvent {
-                    location: pos,
+                    location: effective_pos,
                     serial,
                     time,
                 },
@@ -1749,12 +2148,12 @@ impl RageState {
             pointer.frame(self);
             return;
         }
-        let under = self.surface_under(pos);
+        let under = self.surface_under(effective_pos);
         pointer.motion(
             self,
             under.map(|(s, l)| (s, l.to_f64())),
             &MotionEvent {
-                location: pos,
+                location: effective_pos,
                 serial,
                 time,
             },
@@ -1795,75 +2194,44 @@ impl RageState {
             return;
         }
 
-        let mut effective_pos = pos;
-        if !pointer.is_grabbed() {
+        let (locked, effective_pos) = self.apply_pointer_constraint(pointer, pos);
+        if locked {
             if let Some(focus) = pointer.current_focus() {
-                enum ConstraintMode {
-                    None,
-                    Locked,
-                    Confined,
-                }
-                let mode = with_pointer_constraint(&focus, pointer, |constraint| match constraint {
-                    Some(c) => {
-                        if !c.is_active() {
-                            c.activate();
-                        }
-                        match &*c {
-                            PointerConstraint::Locked(_) => ConstraintMode::Locked,
-                            PointerConstraint::Confined(_) => ConstraintMode::Confined,
-                        }
-                    }
-                    None => ConstraintMode::None,
-                });
-                match mode {
-                    ConstraintMode::Locked => {
-                        let focus_loc = self
-                            .space
-                            .elements()
-                            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &focus))
-                            .and_then(|w| self.space.element_location(w))
-                            .map(|p| p.to_f64())
-                            .unwrap_or_default();
-                        pointer.relative_motion(
-                            self,
-                            Some((focus, focus_loc)),
-                            &RelativeMotionEvent {
-                                delta,
-                                delta_unaccel,
-                                utime,
-                            },
-                        );
-                        pointer.frame(self);
-                        return;
-                    }
-                    ConstraintMode::Confined => {
-                        if let Some(geo) = self
-                            .space
-                            .elements()
-                            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == &focus))
-                            .and_then(|w| self.space.element_geometry(w))
-                        {
-                            let rect = Rectangle::new(
-                                Point::from((geo.loc.x as f64, geo.loc.y as f64)),
-                                Size::from((geo.size.w as f64, geo.size.h as f64)),
-                            );
-                            effective_pos = clamp_point_to_rect(pos, rect);
-                        }
-                    }
-                    ConstraintMode::None => {}
-                }
+                let focus_loc = self
+                    .surface_global_origin(&focus)
+                    .map(|(o, _)| o.to_f64())
+                    .unwrap_or_default();
+                pointer.relative_motion(
+                    self,
+                    Some((focus, focus_loc)),
+                    &RelativeMotionEvent {
+                        delta,
+                        delta_unaccel,
+                        utime,
+                    },
+                );
+                pointer.frame(self);
+                return;
             }
         }
 
+        self.maybe_switch_active_output_at(
+            effective_pos,
+            !pointer.is_grabbed() && self.shell.overlay == ActiveOverlay::None && !self.session_locked,
+        );
+        let local_pos = self.shell_local_point(effective_pos);
         if self.shell.is_screenshot_dnd_active() {
             self.shell
-                .update_screenshot_dnd_pos(effective_pos.x as f32, effective_pos.y as f32);
+                .update_screenshot_dnd_pos(local_pos.x as f32, local_pos.y as f32);
         }
         let panels_hidden = self.has_fullscreen_window();
         let captured = !pointer.is_grabbed()
-            && self
-                .shell
-                .handle_pointer_motion(effective_pos.x as f32, effective_pos.y as f32, &self.theme, panels_hidden);
+            && self.shell.handle_pointer_motion(
+                local_pos.x as f32,
+                local_pos.y as f32,
+                &self.theme,
+                panels_hidden,
+            );
         if captured {
             if let Some(req) = self.shell.take_pending_screenshot_dnd() {
                 self.start_screenshot_preview_dnd(pointer, req.path, effective_pos, time, serial);
@@ -1923,10 +2291,11 @@ impl RageState {
         socket_name: &str,
     ) {
         if state == ButtonState::Pressed && !pointer.is_grabbed() {
+            let local_pos = self.shell_local_point(self.pointer_location);
             if self.greeter_mode
                 && button == 0x110
                 && rage_ui::AuthHitRegions::layout_pill_rect(self.shell.output_size.w as f32)
-                    .contains(self.pointer_location.x as f32, self.pointer_location.y as f32)
+                    .contains(local_pos.x as f32, local_pos.y as f32)
             {
                 self.cycle_keyboard_layout();
                 self.shell_pointer_capture = true;
@@ -1935,8 +2304,8 @@ impl RageState {
             let is_right = button == 0x111;
             let panels_hidden = self.has_fullscreen_window();
             let click = self.shell.handle_pointer_press_masked(
-                self.pointer_location.x as f32,
-                self.pointer_location.y as f32,
+                local_pos.x as f32,
+                local_pos.y as f32,
                 is_right,
                 &mut self.theme,
                 panels_hidden,
@@ -2051,8 +2420,8 @@ impl RageState {
                 && self.surface_under(self.pointer_location).is_none()
             {
                 self.shell.open_desktop_context_menu(
-                    self.pointer_location.x as f32,
-                    self.pointer_location.y as f32,
+                    local_pos.x as f32,
+                    local_pos.y as f32,
                 );
                 self.shell_pointer_capture = true;
                 return;
@@ -2060,6 +2429,16 @@ impl RageState {
             self.shell_pointer_capture = false;
             self.focus_window_at_pointer(serial);
             if !pointer.is_grabbed() {
+                if let Some((ls_surf, _, ki)) = self.layer_surface_under(
+                    self.pointer_location,
+                    &[Layer::Overlay, Layer::Top, Layer::Bottom, Layer::Background],
+                ) {
+                    if ki != KeyboardInteractivity::None {
+                        if let Some(kbd) = self.seat.get_keyboard() {
+                            kbd.set_focus(self, Some(ls_surf), serial);
+                        }
+                    }
+                }
                 let under = self.surface_under(self.pointer_location);
                 if under.as_ref().map(|(s, _)| s) != pointer.current_focus().as_ref() {
                     pointer.motion(
@@ -2316,9 +2695,45 @@ impl RageState {
         true
     }
 
+    /// Grants keyboard focus to the top-most `KeyboardInteractivity::Exclusive` layer surface, if any.
+    pub fn sync_layer_keyboard_focus(&mut self, serial: Serial) -> bool {
+        if self.session_locked {
+            return false;
+        }
+        let mut target = None;
+        for out in self.space.outputs() {
+            let map = layer_map_for_output(out);
+            for layer_kind in [Layer::Overlay, Layer::Top] {
+                if let Some(layer) = map
+                    .layers_on(layer_kind)
+                    .rev()
+                    .find(|l| l.cached_state().keyboard_interactivity == KeyboardInteractivity::Exclusive)
+                {
+                    target = Some(layer.wl_surface().clone());
+                    break;
+                }
+            }
+            if target.is_some() {
+                break;
+            }
+        }
+        if let Some(surf) = target {
+            if let Some(kbd) = self.seat.get_keyboard() {
+                if kbd.current_focus().as_ref() != Some(&surf) {
+                    kbd.set_focus(self, Some(surf), serial);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
     /// Focuses the top-most remaining mapped window (if any) when another window closes or minimizes.
     pub fn focus_top_window(&mut self, serial: Serial) {
         if self.session_locked {
+            return;
+        }
+        if self.sync_layer_keyboard_focus(serial) {
             return;
         }
         if let Some(top) = self.space.elements().last().cloned() {
@@ -2336,36 +2751,70 @@ impl RageState {
         self.snap_window(&window, snap);
     }
 
-    /// Snaps `window` to left half, right half, full work area, or centered restore.
+    /// Snaps `window` to left half, right half, full work area, or centered restore on its output.
     pub fn snap_window(&mut self, window: &Window, snap: WindowSnap) {
         self.window_open_anims.retain(|a| &a.window != window);
         let from_geo = self.window_client_visual_geometry(window);
-        let work = self.work_area();
+        let work = self
+            .output_for_window(window)
+            .map(|o| self.work_area_for_output(&o))
+            .unwrap_or_else(|| self.work_area());
+        let left_x = work.loc.x;
         let top = work.loc.y;
         let out_w = work.size.w;
         let work_h = work.size.h;
         let half_w = (out_w / 2).max(320);
         let tb_h = self.ssd_titlebar_height(window);
         let snap_h = (work_h - tb_h).max(160);
+        let wkey = window_key(window);
+
+        if snap == WindowSnap::Maximize {
+            if let Some(key) = wkey {
+                let cur_loc = self
+                    .space
+                    .element_location(window)
+                    .unwrap_or((left_x + 72, top + tb_h + 24).into());
+                let cur_sz = window.geometry().size;
+                if cur_sz.w > 0 && cur_sz.h > 0 {
+                    self.pre_maximize_geom.entry(key).or_insert((cur_loc, cur_sz));
+                }
+            }
+        }
 
         let (loc, size, max_flag, osd_label) = match snap {
-            WindowSnap::Left => ((0, top + tb_h), (half_w, snap_h), false, "Snap Left"),
+            WindowSnap::Left => ((left_x, top + tb_h), (half_w, snap_h), false, "Snap Left"),
             WindowSnap::Right => (
-                (half_w, top + tb_h),
+                (left_x + half_w, top + tb_h),
                 (out_w - half_w, snap_h),
                 false,
                 "Snap Right",
             ),
-            WindowSnap::Maximize => ((0, top + tb_h), (out_w, snap_h), true, "Maximize"),
+            WindowSnap::Maximize => ((left_x, top + tb_h), (out_w, snap_h), true, "Maximize"),
             WindowSnap::Restore => {
-                let rw = (out_w * 2 / 3).clamp(520, out_w - 64);
-                let rh = (snap_h * 4 / 5).clamp(360, snap_h - 32);
-                (
-                    ((out_w - rw) / 2, top + tb_h + (snap_h - rh) / 2),
-                    (rw, rh),
-                    false,
-                    "Restore",
-                )
+                if let Some((rloc, rsz)) = wkey.and_then(|k| self.pre_maximize_geom.remove(&k)) {
+                    let rw = rsz.w.clamp(320, out_w);
+                    let rh = rsz.h.clamp(240, snap_h);
+                    let max_rx = (left_x + out_w - rw).max(left_x);
+                    let max_ry = (top + tb_h + snap_h - rh).max(top + tb_h);
+                    (
+                        (
+                            rloc.x.clamp(left_x, max_rx),
+                            rloc.y.clamp(top + tb_h, max_ry),
+                        ),
+                        (rw, rh),
+                        false,
+                        "Restore",
+                    )
+                } else {
+                    let rw = (out_w * 2 / 3).clamp(520, (out_w - 64).max(520));
+                    let rh = (snap_h * 4 / 5).clamp(360, (snap_h - 32).max(360));
+                    (
+                        (left_x + (out_w - rw) / 2, top + tb_h + (snap_h - rh) / 2),
+                        (rw, rh),
+                        false,
+                        "Restore",
+                    )
+                }
             }
         };
 
@@ -2676,7 +3125,7 @@ impl RageState {
     }
 
     /// Focuses/unminimizes any window matching `key`, switching workspaces if needed.
-    pub fn focus_window_by_key(&mut self, key: u32, serial: Serial) {
+    pub fn focus_window_by_key(&mut self, key: u64, serial: Serial) {
         if self.session_locked {
             return;
         }
@@ -2716,7 +3165,7 @@ impl RageState {
         }
     }
 
-    pub fn close_window_by_key(&mut self, key: u32) {
+    pub fn close_window_by_key(&mut self, key: u64) {
         let target = self
             .space
             .elements()
@@ -3018,7 +3467,7 @@ impl RageState {
         }
     }
 
-    pub fn force_quit_window_by_key(&mut self, key: u32) {
+    pub fn force_quit_window_by_key(&mut self, key: u64) {
         if let Some(pos) = self.pending_pings.iter().position(|(_, k, _, _, _)| *k == key) {
             let (client, _, pid_opt, _, _) = self.pending_pings.remove(pos);
             let _ = client.unresponsive();
@@ -3113,6 +3562,60 @@ pub fn clamp_point_to_rect(
     Point::from((pos.x.clamp(rect.loc.x, max_x), pos.y.clamp(rect.loc.y, max_y)))
 }
 
+/// Clamps pointer coordinates to a surface's `zwp_confined_pointer_v1` region (or fallback bounds)
+/// accounting for subsurface origin offsets.
+pub(crate) fn clamp_point_to_constraint_region(
+    point: Point<f64, Logical>,
+    origin: Point<i32, Logical>,
+    fallback_size: Size<i32, Logical>,
+    region: Option<&smithay::wayland::compositor::RegionAttributes>,
+) -> Point<f64, Logical> {
+    use smithay::wayland::compositor::RectangleKind;
+
+    let local = Point::from((point.x - origin.x as f64, point.y - origin.y as f64));
+    if let Some(r) = region {
+        let add_rects: Vec<&Rectangle<i32, Logical>> = r
+            .rects
+            .iter()
+            .filter_map(|(kind, rect)| matches!(kind, RectangleKind::Add).then_some(rect))
+            .collect();
+        if !add_rects.is_empty() {
+            if r.contains((local.x.floor() as i32, local.y.floor() as i32)) {
+                return point;
+            }
+            let mut best_local = local;
+            let mut best_dist = f64::INFINITY;
+            for rect in add_rects {
+                let candidate = clamp_point_to_rect(
+                    local,
+                    Rectangle::new(
+                        Point::from((rect.loc.x as f64, rect.loc.y as f64)),
+                        Size::from((rect.size.w as f64, rect.size.h as f64)),
+                    ),
+                );
+                let dx = candidate.x - local.x;
+                let dy = candidate.y - local.y;
+                let dist = dx * dx + dy * dy;
+                if dist < best_dist {
+                    best_dist = dist;
+                    best_local = candidate;
+                }
+            }
+            return Point::from((
+                best_local.x + origin.x as f64,
+                best_local.y + origin.y as f64,
+            ));
+        }
+    }
+    clamp_point_to_rect(
+        point,
+        Rectangle::new(
+            Point::from((origin.x as f64, origin.y as f64)),
+            Size::from((fallback_size.w as f64, fallback_size.h as f64)),
+        ),
+    )
+}
+
 fn close_window(w: &Window) {
     if let Some(tl) = w.toplevel() {
         tl.send_close();
@@ -3147,12 +3650,8 @@ pub(crate) fn window_title_and_app_id(w: &Window) -> (Option<String>, Option<Str
     out
 }
 
-fn window_key(w: &Window) -> Option<u32> {
-    if let Some(tl) = w.toplevel() {
-        Some(tl.wl_surface().id().protocol_id())
-    } else {
-        w.x11_surface().map(|x| x.window_id())
-    }
+pub(crate) fn window_key(w: &Window) -> Option<u64> {
+    crate::state::window_key(w)
 }
 
 pub(crate) fn canonical_app_token(s: &str) -> String {
@@ -3410,10 +3909,10 @@ impl smithay::wayland::dmabuf::DmabufHandler for RageState {
     fn dmabuf_imported(
         &mut self,
         _global: &smithay::wayland::dmabuf::DmabufGlobal,
-        _dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
+        dmabuf: smithay::backend::allocator::dmabuf::Dmabuf,
         notifier: smithay::wayland::dmabuf::ImportNotifier,
     ) {
-        let _ = notifier.successful::<Self>();
+        self.pending_dmabuf_imports.push((dmabuf, notifier));
     }
 }
 
@@ -3447,15 +3946,26 @@ impl PointerConstraintsHandler for RageState {
         if !active {
             return;
         }
-        if let Some(geo) = self
-            .space
-            .elements()
-            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == surface))
-            .and_then(|w| self.space.element_geometry(w))
-        {
+        if let Some((origin, _)) = self.surface_global_origin(surface) {
             self.pointer_location =
-                Point::from((geo.loc.x as f64 + location.x, geo.loc.y as f64 + location.y));
+                Point::from((origin.x as f64 + location.x, origin.y as f64 + location.y));
         }
+    }
+}
+
+impl smithay::wayland::input_method::InputMethodHandler for RageState {
+    fn new_popup(&mut self, _surface: smithay::wayland::input_method::PopupSurface) {}
+
+    fn dismiss_popup(&mut self, _surface: smithay::wayland::input_method::PopupSurface) {}
+
+    fn popup_repositioned(&mut self, _surface: smithay::wayland::input_method::PopupSurface) {}
+
+    fn parent_geometry(&self, parent: &WlSurface) -> Rectangle<i32, Logical> {
+        self.space
+            .elements()
+            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == parent))
+            .and_then(|w| self.space.element_geometry(w))
+            .unwrap_or_default()
     }
 }
 
@@ -3479,6 +3989,11 @@ delegate_primary_selection!(RageState);
 delegate_cursor_shape!(RageState);
 delegate_idle_inhibit!(RageState);
 delegate_output!(RageState);
+smithay::delegate_tablet_manager!(RageState);
+smithay::delegate_pointer_gestures!(RageState);
+smithay::delegate_text_input_manager!(RageState);
+smithay::delegate_input_method_manager!(RageState);
+smithay::delegate_virtual_keyboard_manager!(RageState);
 
 #[cfg(test)]
 mod tests {
@@ -4001,5 +4516,121 @@ mod tests {
         assert!(state.tick_window_animations());
         assert!(state.workspace_slide.is_none());
         assert!(!state.tick_window_animations());
+    }
+
+    #[test]
+    fn multi_output_work_area_popup_bounds_and_shell_view_switching() {
+        use smithay::{
+            output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+            reexports::wayland_server::Display,
+        };
+
+        let display: Display<RageState> = Display::new().unwrap();
+        let mut state = RageState::new(display.handle(), "rage-test-multi");
+
+        let out1 = Output::new(
+            "DP-1".to_string(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "RageOS".into(),
+                model: "Monitor 1".into(),
+            },
+        );
+        out1.change_current_state(
+            Some(Mode { size: (1920, 1080).into(), refresh: 60_000 }),
+            None,
+            Some(Scale::Fractional(1.0)),
+            Some((0, 0).into()),
+        );
+        state.space.map_output(&out1, (0, 0));
+
+        let out2 = Output::new(
+            "HDMI-A-1".to_string(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "RageOS".into(),
+                model: "Monitor 2".into(),
+            },
+        );
+        out2.change_current_state(
+            Some(Mode { size: (2560, 1440).into(), refresh: 60_000 }),
+            None,
+            Some(Scale::Fractional(1.0)),
+            Some((1920, 0).into()),
+        );
+        state.space.map_output(&out2, (1920, 0));
+
+        state.shell.sync_output("DP-1", (1920, 1080).into(), 1.0, true, 1, None, &state.theme);
+        state.shell.sync_output("HDMI-A-1", (2560, 1440).into(), 1.0, false, 1, None, &state.theme);
+        assert_eq!(state.shell.active_output, "DP-1");
+        assert_eq!(state.shell.output_size, Size::from((1920, 1080)));
+
+        let w1 = state.work_area_for_output(&out1);
+        let w2 = state.work_area_for_output(&out2);
+        assert_eq!(w1.loc.x, 0);
+        assert_eq!(w1.size.w, 1920);
+        assert_eq!(w2.loc.x, 1920);
+        assert_eq!(w2.size.w, 2560);
+        assert!(w2.size.h > w1.size.h);
+
+        // Switching pointer/active output moves ShellState layout to HDMI-A-1 while preserving DP-1 view.
+        assert!(state.shell.set_active_output("HDMI-A-1", &state.theme));
+        assert_eq!(state.shell.output_size, Size::from((2560, 1440)));
+        assert_eq!(state.shell.outputs.get("DP-1").map(|v| v.size), Some(Size::from((1920, 1080))));
+
+        // Popup constraint for window on monitor 2 stays local to (0..2560) even when global win_loc >= 1920.
+        let win_global_x = 1970;
+        let rel_win_loc = Point::from((win_global_x - 1920, 80));
+        let popup_rect = compute_popup_constraint_rect(
+            rel_win_loc,
+            (2560, 1440).into(),
+            state.theme.shell.topbar_height,
+            1440,
+            false,
+            true,
+        );
+        assert_eq!(popup_rect.size.w, 2560);
+        assert_eq!(popup_rect.loc.x, -50);
+
+        // Removing active HDMI-A-1 migrates active_output cleanly back to DP-1.
+        state.shell.remove_output("HDMI-A-1", &state.theme);
+        assert_eq!(state.shell.active_output, "DP-1");
+        assert_eq!(state.shell.output_size, Size::from((1920, 1080)));
+    }
+
+    #[test]
+    fn clamp_point_to_constraint_region_respects_custom_region_and_subsurface_origin() {
+        use smithay::wayland::compositor::{RectangleKind, RegionAttributes};
+
+        let origin = Point::from((200, 100));
+        let fallback_size = Size::from((800, 600));
+        let region = RegionAttributes {
+            rects: vec![
+                (RectangleKind::Add, Rectangle::new((50, 40).into(), (100, 80).into())),
+                (RectangleKind::Add, Rectangle::new((300, 200).into(), (120, 90).into())),
+            ],
+        };
+
+        // Inside first region rect in global coords (200 + 80 = 280, 100 + 60 = 160).
+        let inside = Point::from((280.0, 160.0));
+        assert_eq!(
+            clamp_point_to_constraint_region(inside, origin, fallback_size, Some(&region)),
+            inside
+        );
+
+        // Near second region rect -> clamps to nearest Add rect rather than outer window bounds.
+        let outside_near_second = Point::from((490.0, 290.0));
+        assert_eq!(
+            clamp_point_to_constraint_region(outside_near_second, origin, fallback_size, Some(&region)),
+            Point::from((500.0, 300.0))
+        );
+
+        // Empty region falls back to surface origin + size.
+        assert_eq!(
+            clamp_point_to_constraint_region(Point::from((10.0, 20.0)), origin, fallback_size, None),
+            Point::from((200.0, 100.0))
+        );
     }
 }

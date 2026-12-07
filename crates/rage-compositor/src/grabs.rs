@@ -12,7 +12,7 @@ use smithay::{
         MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
     },
     utils::{Logical, Point, Size},
-    wayland::{compositor::with_states, shell::xdg::SurfaceCachedState},
+    wayland::{compositor::with_states, seat::WaylandFocus, shell::xdg::SurfaceCachedState},
 };
 use wayland_protocols::xdg::shell::server::xdg_toplevel;
 
@@ -25,6 +25,7 @@ pub struct MoveSurfaceGrab {
     snap_zone: Option<crate::handlers::WindowSnap>,
     drag_threshold: f64,
     dragging: bool,
+    unmax_checked: bool,
 }
 
 impl MoveSurfaceGrab {
@@ -49,6 +50,7 @@ impl MoveSurfaceGrab {
             snap_zone: None,
             drag_threshold,
             dragging: drag_threshold <= 0.0,
+            unmax_checked: false,
         }
     }
 }
@@ -63,48 +65,127 @@ impl PointerGrab<RageState> for MoveSurfaceGrab {
     ) {
         handle.motion(data, None, event);
         let delta = event.location - self.start_data.location;
+        let dist = delta.x.hypot(delta.y);
         if !self.dragging {
-            if delta.x.hypot(delta.y) < self.drag_threshold {
+            if dist < self.drag_threshold {
                 return;
             }
             self.dragging = true;
         }
+        if !self.unmax_checked && dist >= self.drag_threshold.max(6.0) {
+            self.unmax_checked = true;
+            let is_wl_max = self
+                .window
+                .toplevel()
+                .is_some_and(|tl| tl.current_state().states.contains(xdg_toplevel::State::Maximized));
+            let is_x11_max = self
+                .window
+                .x11_surface()
+                .is_some_and(|x11| x11.is_maximized());
+            if is_wl_max || is_x11_max {
+                let start_work = data
+                    .output_at_point(self.start_data.location)
+                    .map(|o| data.work_area_for_output(&o))
+                    .unwrap_or_else(|| data.work_area());
+                let restored_sz = crate::handlers::window_key(&self.window)
+                    .and_then(|k| data.pre_maximize_geom.remove(&k))
+                    .map(|(_, s)| s)
+                    .unwrap_or_else(|| {
+                        Size::from((
+                            (start_work.size.w * 2 / 3).clamp(520, (start_work.size.w - 64).max(520)),
+                            (start_work.size.h * 4 / 5).clamp(360, (start_work.size.h - 32).max(360)),
+                        ))
+                    });
+                let cur_geo = data
+                    .space
+                    .element_geometry(&self.window)
+                    .unwrap_or_else(|| {
+                        smithay::utils::Rectangle::new(self.initial_window_loc, start_work.size)
+                    });
+                let frac_x = ((self.start_data.location.x - cur_geo.loc.x as f64)
+                    / cur_geo.size.w.max(1) as f64)
+                    .clamp(0.15, 0.85);
+                let new_w = restored_sz.w.max(320);
+                self.initial_window_loc.x =
+                    (self.start_data.location.x - frac_x * new_w as f64).round() as i32;
+                self.initial_window_loc.y = self
+                    .initial_window_loc
+                    .y
+                    .max(start_work.loc.y + data.ssd_top_inset(&self.window));
+                if let Some(tl) = self.window.toplevel() {
+                    tl.with_pending_state(|s| {
+                        s.states.unset(xdg_toplevel::State::Maximized);
+                        s.size = Some(restored_sz);
+                    });
+                    tl.send_configure();
+                } else if let Some(x11) = self.window.x11_surface() {
+                    let _ = x11.set_maximized(false);
+                    let _ = x11.configure(Some(smithay::utils::Rectangle::new(
+                        self.initial_window_loc,
+                        restored_sz,
+                    )));
+                }
+            }
+        }
+
+        let target_out = data.output_at_point(event.location);
+        if let Some(out) = &target_out {
+            let name = out.name();
+            if !data.shell.active_output.is_empty() && data.shell.active_output != name {
+                let _ = data.shell.set_active_output(&name, &data.theme);
+            }
+        }
+        if let Some(surf) = self.window.wl_surface() {
+            let pref = data.surface_preferred_scale(&surf);
+            data.apply_scale_to_surface_tree(&surf, pref);
+        }
+        let work = target_out
+            .as_ref()
+            .map(|o| data.work_area_for_output(o))
+            .unwrap_or_else(|| data.work_area());
+        let out_origin = target_out
+            .as_ref()
+            .and_then(|o| data.space.output_geometry(o))
+            .map(|g| g.loc)
+            .unwrap_or_default();
+
+        let min_y = work.loc.y + data.ssd_top_inset(&self.window);
         let new_loc = (
             self.initial_window_loc.x + delta.x.round() as i32,
-            (self.initial_window_loc.y + delta.y.round() as i32)
-                .max(data.theme.shell.topbar_height + data.ssd_top_inset(&self.window)),
+            (self.initial_window_loc.y + delta.y.round() as i32).max(min_y),
         );
         data.space.map_element(self.window.clone(), new_loc, false);
         data.shell.mark_backdrop_dirty();
 
-        let work = data.work_area();
         let px = event.location.x as f32;
         let py = event.location.y as f32;
-        let out_w = data.shell.output_size.w.max(1) as f32;
-        let top = work.loc.y as f32;
+        let gx0 = work.loc.x as f32;
+        let gx1 = (work.loc.x + work.size.w) as f32;
+        let lx = (work.loc.x - out_origin.x) as f32;
+        let ly = (work.loc.y - out_origin.y) as f32;
         let work_h = work.size.h.max(1) as f32;
         let half_w = (work.size.w / 2).max(320) as f32;
         let margin = 8.0_f32;
 
-        let preview = if px <= 14.0 {
+        let preview = if px <= gx0 + 14.0 {
             Some((
                 crate::handlers::WindowSnap::Left,
-                rage_ui::Rect::new(margin, top + margin, half_w - margin * 1.5, work_h - margin * 2.0),
+                rage_ui::Rect::new(lx + margin, ly + margin, half_w - margin * 1.5, work_h - margin * 2.0),
             ))
-        } else if px >= out_w - 14.0 {
+        } else if px >= gx1 - 14.0 {
             Some((
                 crate::handlers::WindowSnap::Right,
                 rage_ui::Rect::new(
-                    half_w + margin * 0.5,
-                    top + margin,
+                    lx + half_w + margin * 0.5,
+                    ly + margin,
                     (work.size.w as f32 - half_w) - margin * 1.5,
                     work_h - margin * 2.0,
                 ),
             ))
-        } else if py <= top + 8.0 {
+        } else if py <= work.loc.y as f32 + 8.0 {
             Some((
                 crate::handlers::WindowSnap::Maximize,
-                rage_ui::Rect::new(margin, top + margin, work.size.w as f32 - margin * 2.0, work_h - margin * 2.0),
+                rage_ui::Rect::new(lx + margin, ly + margin, work.size.w as f32 - margin * 2.0, work_h - margin * 2.0),
             ))
         } else {
             None

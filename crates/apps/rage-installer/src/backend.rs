@@ -29,6 +29,7 @@ pub struct InstallOptions {
     pub full_name: String,
     pub user_name: String,
     pub password: String,
+    pub root_password: Option<String>,
     pub host_name: String,
     pub time_zone: String,
     pub locale: String,
@@ -305,12 +306,18 @@ emit_stage configure 0.70
 
     script.push_str("genfstab -U /mnt >> /mnt/etc/fstab\n");
     script.push_str("if [[ ! -s /mnt/etc/pacman.d/mirrorlist && -s /etc/pacman.d/mirrorlist ]]; then cp -f /etc/pacman.d/mirrorlist /mnt/etc/pacman.d/mirrorlist; fi\n");
+    script.push_str("arch-chroot /mnt pacman-key --init || true\n");
+    script.push_str("arch-chroot /mnt pacman-key --populate archlinux || true\n");
     script.push_str(&format!(
         r#"if ! grep -q '^\[rageos\]' /mnt/etc/pacman.conf; then
-  printf '\n[rageos]\nSigLevel = Optional TrustAll\nServer = %s\n' {} >> /mnt/etc/pacman.conf
+  if [[ -f /mnt/usr/share/pacman/keyrings/rageos.gpg ]]; then
+    printf '\n[rageos]\nSigLevel = Required DatabaseOptional\nServer = %s\n' {url} >> /mnt/etc/pacman.conf
+  else
+    printf '\n[rageos]\nSigLevel = Optional TrustAll\nServer = %s\n' {url} >> /mnt/etc/pacman.conf
+  fi
 fi
 "#,
-        shell_quote(ONLINE_REPO_URL)
+        url = shell_quote(ONLINE_REPO_URL)
     ));
 
     let gecos = sanitize_gecos(opts.full_name.trim());
@@ -362,10 +369,15 @@ done
         shell_quote(&opts.user_name),
         shell_quote(&opts.password)
     ));
-    script.push_str(&format!(
-        "printf 'root:%s\\n' {} | arch-chroot /mnt chpasswd\n",
-        shell_quote(&opts.password)
-    ));
+    if let Some(root_pw) = &opts.root_password {
+        script.push_str(&format!(
+            "printf 'root:%s\\n' {} | arch-chroot /mnt chpasswd\n",
+            shell_quote(root_pw)
+        ));
+    } else {
+        // Lock direct root password login by default; wheel users administer via sudo.
+        script.push_str("arch-chroot /mnt passwd -l root || true\n");
+    }
     script.push_str("printf '%%wheel ALL=(ALL:ALL) ALL\\n' > /mnt/etc/sudoers.d/10-wheel\n");
     script.push_str("chmod 440 /mnt/etc/sudoers.d/10-wheel\n");
 
@@ -552,6 +564,7 @@ mod tests {
             full_name: "Alex User".into(),
             user_name: "alex".into(),
             password: "secret".into(),
+            root_password: None,
             host_name: "alex-pc".into(),
             time_zone: "Europe/Kyiv".into(),
             locale: "ru_RU.UTF-8".into(),
@@ -566,6 +579,8 @@ mod tests {
         assert!(script.contains("mount -o umask=0077 \"$PART_"));
         assert!(script.contains("pacstrap -K /mnt base linux-zen "));
         assert!(script.contains("archlinux-keyring"));
+        assert!(script.contains("arch-chroot /mnt pacman-key --populate archlinux"));
+        assert!(script.contains("arch-chroot /mnt passwd -l root"));
         assert!(script.contains(ONLINE_REPO_URL));
         assert!(script.contains("--efi-directory=/boot/efi --bootloader-id=RageOS"));
         assert!(script.contains("useradd -m -G \"$USER_GROUPS\" -c 'Alex User' 'alex'"));

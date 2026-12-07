@@ -1,7 +1,9 @@
 //! FreeDesktop Trash specification implementation (`$XDG_DATA_HOME/Trash`).
 
 use std::{
+    collections::HashSet,
     fs, io,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -13,6 +15,66 @@ pub struct TrashEntry {
     pub deletion_date: String,
     pub file_path: PathBuf,
     pub info_path: PathBuf,
+}
+
+/// Percent-encodes a path according to RFC 3986 / XDG Trash rules (preserving `/`).
+pub fn encode_trash_path(path: &Path) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let raw = path.as_os_str().as_encoded_bytes();
+    let mut out = String::with_capacity(raw.len() + 16);
+    for &b in raw {
+        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Decodes a percent-encoded `.trashinfo` `Path=` value back into a `PathBuf`.
+pub fn decode_trash_path(encoded: &str) -> PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    let bytes = encoded.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    PathBuf::from(std::ffi::OsString::from_vec(out))
+}
+
+/// Formats a Unix timestamp as ISO-8601 local time `YYYY-MM-DDThh:mm:ss` per XDG Trash spec.
+pub fn format_deletion_date(unix_secs: u64) -> String {
+    let time = unix_secs as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let ok = unsafe { !libc::localtime_r(&time, &mut tm).is_null() };
+    if ok {
+        format!(
+            "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec
+        )
+    } else {
+        "1970-01-01T00:00:00".to_string()
+    }
 }
 
 /// Resolves `(trash_files_dir, trash_info_dir)` according to the XDG Trash specification.
@@ -31,11 +93,87 @@ pub fn trash_dirs() -> io::Result<(PathBuf, PathBuf)> {
     Ok((trash.join("files"), trash.join("info")))
 }
 
-/// Formats `.trashinfo` metadata content.
+fn find_mountpoint_for(path: &Path) -> Option<PathBuf> {
+    let mounts = fs::read_to_string("/proc/mounts").ok()?;
+    let mut best: Option<PathBuf> = None;
+    let mut best_len = 0usize;
+    for line in mounts.lines() {
+        let mut parts = line.split_whitespace();
+        let _dev = parts.next()?;
+        let raw_mp = parts.next()?;
+        let mp_decoded = raw_mp
+            .replace("\\040", " ")
+            .replace("\\011", "\t")
+            .replace("\\012", "\n")
+            .replace("\\134", "\\");
+        let mp = PathBuf::from(&mp_decoded);
+        if mp == Path::new("/") {
+            continue;
+        }
+        if path.starts_with(&mp) && mp_decoded.len() > best_len {
+            best_len = mp_decoded.len();
+            best = Some(mp);
+        }
+    }
+    best
+}
+
+fn resolve_trash_dirs_for_target(target_abs: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    let home_trash = trash_dirs()?;
+    if let Ok(home_parent_meta) = fs::metadata(home_trash.0.parent().unwrap_or(&home_trash.0))
+        .or_else(|_| fs::metadata(home_trash.0.parent().and_then(|p| p.parent()).unwrap_or(Path::new("/"))))
+    {
+        if let Ok(target_meta) = fs::symlink_metadata(target_abs) {
+            if home_parent_meta.dev() != target_meta.dev() {
+                if let Some(mp) = find_mountpoint_for(target_abs) {
+                    let uid = unsafe { libc::getuid() };
+                    let top_trash = mp.join(format!(".Trash-{uid}"));
+                    let files_dir = top_trash.join("files");
+                    let info_dir = top_trash.join("info");
+                    if fs::create_dir_all(&files_dir).is_ok() && fs::create_dir_all(&info_dir).is_ok() {
+                        let _ = fs::set_permissions(&top_trash, fs::Permissions::from_mode(0o700));
+                        return Ok((files_dir, info_dir));
+                    }
+                }
+            }
+        }
+    }
+    Ok(home_trash)
+}
+
+fn all_trash_roots() -> io::Result<Vec<(PathBuf, PathBuf)>> {
+    let mut roots = vec![trash_dirs()?];
+    let mut seen = HashSet::new();
+    if let Ok(c) = fs::canonicalize(&roots[0].1) {
+        seen.insert(c);
+    }
+    if let Ok(mounts) = fs::read_to_string("/proc/mounts") {
+        let uid = unsafe { libc::getuid() };
+        let suffix = format!(".Trash-{uid}");
+        for line in mounts.lines() {
+            let Some(raw_mp) = line.split_whitespace().nth(1) else {
+                continue;
+            };
+            let mp = PathBuf::from(raw_mp.replace("\\040", " "));
+            let top = mp.join(&suffix);
+            let files = top.join("files");
+            let info = top.join("info");
+            if info.is_dir() {
+                let canon = fs::canonicalize(&info).unwrap_or_else(|_| info.clone());
+                if seen.insert(canon) {
+                    roots.push((files, info));
+                }
+            }
+        }
+    }
+    Ok(roots)
+}
+
+/// Formats `.trashinfo` metadata content using percent-encoded paths.
 pub fn format_trashinfo(original_path: &Path, deletion_date: &str) -> String {
     format!(
         "[Trash Info]\nPath={}\nDeletionDate={}\n",
-        original_path.display(),
+        encode_trash_path(original_path),
         deletion_date
     )
 }
@@ -47,7 +185,7 @@ pub fn parse_trashinfo(content: &str) -> Option<(PathBuf, String)> {
     for line in content.lines() {
         let t = line.trim();
         if let Some(v) = t.strip_prefix("Path=") {
-            path = Some(PathBuf::from(v));
+            path = Some(decode_trash_path(v));
         } else if let Some(v) = t.strip_prefix("DeletionDate=") {
             date = Some(v.to_string());
         }
@@ -90,12 +228,8 @@ fn move_path(src: &Path, dst: &Path) -> io::Result<()> {
     }
 }
 
-/// Moves a file or directory to the user's Trash.
+/// Moves a file or directory to the user's Trash (`<mount>/.Trash-$UID` when on a different filesystem and writable, else `$XDG_DATA_HOME/Trash`).
 pub fn move_to_trash(target: &Path) -> io::Result<TrashEntry> {
-    let (files_dir, info_dir) = trash_dirs()?;
-    fs::create_dir_all(&files_dir)?;
-    fs::create_dir_all(&info_dir)?;
-
     let meta = fs::symlink_metadata(target)?;
     let abs = if meta.file_type().is_symlink() {
         if target.is_absolute() {
@@ -106,6 +240,10 @@ pub fn move_to_trash(target: &Path) -> io::Result<TrashEntry> {
     } else {
         fs::canonicalize(target)?
     };
+    let (files_dir, info_dir) = resolve_trash_dirs_for_target(&abs)?;
+    fs::create_dir_all(&files_dir)?;
+    fs::create_dir_all(&info_dir)?;
+
     let base_name = abs
         .file_name()
         .and_then(|n| n.to_str())
@@ -125,7 +263,7 @@ pub fn move_to_trash(target: &Path) -> io::Result<TrashEntry> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let deletion_date = format!("unix:{secs}");
+    let deletion_date = format_deletion_date(secs);
 
     fs::write(&dest_info, format_trashinfo(&abs, &deletion_date))?;
     if let Err(err) = move_path(&abs, &dest_file) {
@@ -183,35 +321,39 @@ pub fn restore_from_trash(entry: &TrashEntry) -> io::Result<PathBuf> {
     Ok(target)
 }
 
-/// Lists all entries currently inside the user's Trash.
+/// Lists all entries currently inside the user's Trash roots.
 pub fn list_trash() -> io::Result<Vec<TrashEntry>> {
-    let (files_dir, info_dir) = trash_dirs()?;
-    if !info_dir.exists() {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
-    for entry in fs::read_dir(&info_dir)?.flatten() {
-        let info_path = entry.path();
-        if info_path.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
+    for (files_dir, info_dir) in all_trash_roots()? {
+        if !info_dir.exists() {
             continue;
         }
-        let Some(name) = info_path.file_stem().and_then(|s| s.to_str()) else {
+        let Ok(read_dir) = fs::read_dir(&info_dir) else {
             continue;
         };
-        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
-            continue;
-        }
-        let Ok(content) = fs::read_to_string(&info_path) else {
-            continue;
-        };
-        if let Some((original_path, deletion_date)) = parse_trashinfo(&content) {
-            out.push(TrashEntry {
-                name: name.to_string(),
-                original_path,
-                deletion_date,
-                file_path: files_dir.join(name),
-                info_path,
-            });
+        for entry in read_dir.flatten() {
+            let info_path = entry.path();
+            if info_path.extension().and_then(|e| e.to_str()) != Some("trashinfo") {
+                continue;
+            }
+            let Some(name) = info_path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+                continue;
+            }
+            let Ok(content) = fs::read_to_string(&info_path) else {
+                continue;
+            };
+            if let Some((original_path, deletion_date)) = parse_trashinfo(&content) {
+                out.push(TrashEntry {
+                    name: name.to_string(),
+                    original_path,
+                    deletion_date,
+                    file_path: files_dir.join(name),
+                    info_path,
+                });
+            }
         }
     }
     Ok(out)
@@ -241,11 +383,26 @@ mod tests {
     use super::*;
 
     #[test]
-    fn roundtrips_trashinfo() {
-        let raw = format_trashinfo(Path::new("/home/anc/notes.txt"), "2026-11-26T09:45:00");
+    fn roundtrips_trashinfo_and_percent_encodes_spaces_and_unicode() {
+        let orig = Path::new("/home/anc/My Docs/отчёт 100%.txt");
+        let raw = format_trashinfo(orig, "2026-11-26T09:45:00");
+        assert!(raw.contains("Path=/home/anc/My%20Docs/"));
+        assert!(raw.contains("100%25.txt"));
+        assert!(!raw.contains("My Docs"));
         let (path, date) = parse_trashinfo(&raw).expect("valid trashinfo");
-        assert_eq!(path, PathBuf::from("/home/anc/notes.txt"));
+        assert_eq!(path, orig);
         assert_eq!(date, "2026-11-26T09:45:00");
+    }
+
+    #[test]
+    fn formats_iso8601_deletion_date() {
+        let formatted = format_deletion_date(1_700_000_000);
+        assert_eq!(formatted.len(), 19);
+        assert_eq!(formatted.as_bytes()[4], b'-');
+        assert_eq!(formatted.as_bytes()[7], b'-');
+        assert_eq!(formatted.as_bytes()[10], b'T');
+        assert_eq!(formatted.as_bytes()[13], b':');
+        assert_eq!(formatted.as_bytes()[16], b':');
     }
 
     #[test]

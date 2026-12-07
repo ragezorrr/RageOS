@@ -214,9 +214,10 @@ impl RageApp for ScreenshotEditorApp {
         let bar_y = ctx.titlebar_height + 8.0;
         let right_x = ctx.width - pad;
 
+        let (out_w, out_h) = self.doc.output_dimensions();
         let mut widgets = vec![Widget::TitleBar {
             rect: Rect::new(0.0, 0.0, ctx.width, ctx.titlebar_height),
-            title: tr(self.lang, "app_title").into(),
+            title: format!("{} — {}×{}", tr(self.lang, "app_title"), out_w, out_h),
             split_sidebar: None,
         }];
 
@@ -224,9 +225,9 @@ impl RageApp for ScreenshotEditorApp {
             .iter()
             .map(|t| tr(self.lang, t.i18n_key()).to_string())
             .collect();
-        let right_w = 248.0_f32;
+        let right_w = 326.0_f32;
         let swatches_w = SWATCH_COLORS.len() as f32 * 28.0 + 8.0;
-        let seg_w = (right_x - right_w - swatches_w - pad - 16.0).clamp(260.0, 420.0);
+        let seg_w = (right_x - right_w - swatches_w - pad - 16.0).clamp(240.0, 400.0);
         widgets.push(Widget::SegmentedControl {
             rect: Rect::new(pad, bar_y, seg_w, 32.0),
             id: "tool".into(),
@@ -246,9 +247,15 @@ impl RageApp for ScreenshotEditorApp {
         }
 
         widgets.push(Widget::Button {
-            rect: Rect::new(right_x - 244.0, bar_y, 76.0, 32.0),
+            rect: Rect::new(right_x - 322.0, bar_y, 74.0, 32.0),
             id: "undo".into(),
             label: tr(self.lang, "undo").into(),
+            primary: false,
+        });
+        widgets.push(Widget::Button {
+            rect: Rect::new(right_x - 242.0, bar_y, 74.0, 32.0),
+            id: "redo".into(),
+            label: tr(self.lang, "redo").into(),
             primary: false,
         });
         widgets.push(Widget::Button {
@@ -326,6 +333,9 @@ impl RageApp for ScreenshotEditorApp {
             ("undo", _) => {
                 self.doc.undo();
             }
+            ("redo", _) => {
+                self.doc.redo();
+            }
             ("copy", _) => self.pending_clip_copy = true,
             ("save", _) => self.pending_save = true,
             ("crop_apply", _) => self.commit_pending_crop(),
@@ -356,7 +366,7 @@ impl RageApp for ScreenshotEditorApp {
         &mut self,
         sym: Keysym,
         ctrl: bool,
-        _shift: bool,
+        shift: bool,
         focused_input: Option<&str>,
     ) -> bool {
         let raw = sym.raw();
@@ -391,7 +401,14 @@ impl RageApp for ScreenshotEditorApp {
                     self.pending_save = true;
                     return true;
                 }
-                0x7a | 0x5a => return self.doc.undo(),
+                0x79 | 0x59 => return self.doc.redo(),
+                0x7a | 0x5a => {
+                    return if shift {
+                        self.doc.redo()
+                    } else {
+                        self.doc.undo()
+                    };
+                }
                 _ => {}
             }
         }

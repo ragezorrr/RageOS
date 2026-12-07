@@ -29,12 +29,16 @@ use smithay::{
         egl::{EGLContext, EGLDevice, EGLDisplay},
         input::{
             AbsolutePositionEvent, Event, GestureBeginEvent, GestureEndEvent,
-            GestureSwipeUpdateEvent, InputEvent, KeyboardKeyEvent, PointerButtonEvent,
-            PointerMotionEvent,
+            GesturePinchUpdateEvent, GestureSwipeUpdateEvent, InputEvent, KeyboardKeyEvent,
+            PointerButtonEvent, PointerMotionEvent, ProximityState, TabletToolEvent,
+            TabletToolProximityEvent, TouchEvent,
         },
         libinput::{LibinputInputBackend, LibinputSessionInterface},
         renderer::{
-            element::{surface::WaylandSurfaceRenderElement, AsRenderElements},
+            element::{
+                surface::{render_elements_from_surface_tree, WaylandSurfaceRenderElement},
+                AsRenderElements, Kind,
+            },
             gles::GlesRenderer,
             ImportDma,
         },
@@ -52,7 +56,7 @@ use smithay::{
             linux_dmabuf::zv1::server::zwp_linux_dmabuf_feedback_v1::TrancheFlags,
             presentation_time::server::wp_presentation_feedback,
         },
-        wayland_server::{Display, ListeningSocket, Resource},
+        wayland_server::{backend::GlobalId, Display, ListeningSocket, Resource},
     },
     render_elements,
     utils::{DeviceFd, Monotonic, Size, Time, Transform, SERIAL_COUNTER},
@@ -81,6 +85,7 @@ type RageDrmCompositor = DrmCompositor<
 struct OutputSurface {
     conn: connector::Handle,
     output: Output,
+    global_id: GlobalId,
     compositor: RageDrmCompositor,
     is_primary: bool,
     vblank_pending: bool,
@@ -90,6 +95,8 @@ struct OutputSurface {
     render_time_ewma_us: u64,
     safety_margin_us: u64,
     next_render_at: Option<Instant>,
+    traced_queue_at: Option<Instant>,
+    traced_present_at: Option<Duration>,
 }
 
 /// Updates exponential weighted moving average of GPU frame render+queue time in microseconds.
@@ -144,10 +151,305 @@ fn should_enable_vrr(vrr_supported: bool, fullscreen_direct: bool) -> bool {
 }
 
 struct GpuDevice {
+    dev_id: u64,
     drm: DrmDevice,
     gbm: GbmDevice<DrmDeviceFd>,
     renderer: GlesRenderer,
+    shaders: ShellShaders,
     surfaces: HashMap<crtc::Handle, OutputSurface>,
+}
+
+fn space_right_edge(rt: &DrmRuntime) -> i32 {
+    rt.state
+        .space
+        .outputs()
+        .filter_map(|o| rt.state.space.output_geometry(o))
+        .map(|g| g.loc.x + g.size.w)
+        .max()
+        .unwrap_or(0)
+}
+
+fn any_primary_output_exists(rt: &DrmRuntime) -> bool {
+    rt.gpus
+        .values()
+        .any(|g| g.surfaces.values().any(|s| s.is_primary))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_connector_surface(
+    rt: &mut DrmRuntime,
+    dev_id: u64,
+    drm: &mut DrmDevice,
+    gbm: &GbmDevice<DrmDeviceFd>,
+    shaders: &ShellShaders,
+    renderer_formats: &FormatSet,
+    res_handles: &drm::control::ResourceHandles,
+    conn_handle: connector::Handle,
+    existing_surfaces: &HashMap<crtc::Handle, OutputSurface>,
+) -> Result<Option<(crtc::Handle, OutputSurface)>, Box<dyn std::error::Error>> {
+    let conn = drm.get_connector(conn_handle, true)?;
+    if conn.state() != connector::State::Connected {
+        return Ok(None);
+    }
+    let Some(mode) = select_best_drm_mode(conn.modes()) else {
+        return Ok(None);
+    };
+    let Some(enc_handle) = conn
+        .current_encoder()
+        .or_else(|| conn.encoders().first().copied())
+    else {
+        return Ok(None);
+    };
+    let enc = drm.get_encoder(enc_handle)?;
+    let Some(crtc_handle) = enc.crtc().or_else(|| {
+        res_handles
+            .crtcs()
+            .iter()
+            .find(|c| !existing_surfaces.contains_key(*c))
+            .copied()
+    }) else {
+        return Ok(None);
+    };
+    if existing_surfaces.contains_key(&crtc_handle) {
+        return Ok(None);
+    }
+
+    let surface = drm.create_surface(crtc_handle, mode, &[conn_handle])?;
+    let name = format!("{:?}-{}", conn.interface(), conn.interface_id());
+    let phys = conn.size().unwrap_or((0, 0));
+    let output = Output::new(
+        name,
+        PhysicalProperties {
+            size: (phys.0 as i32, phys.1 as i32).into(),
+            subpixel: Subpixel::Unknown,
+            make: "RageOS".into(),
+            model: "DRM Output".into(),
+        },
+    );
+    let global_id = output.create_global::<RageState>(&rt.display.handle());
+    let sm_mode = Mode::from(mode);
+    let scale = rt.state.display_scale();
+    let logical = crate::state::scaled_logical_size(sm_mode.size.w, sm_mode.size.h, scale);
+    let out_loc = (space_right_edge(rt), 0);
+    output.change_current_state(
+        Some(sm_mode),
+        Some(Transform::Normal),
+        Some(Scale::Fractional(scale)),
+        Some(out_loc.into()),
+    );
+    output.set_preferred(sm_mode);
+    rt.state.space.map_output(&output, out_loc);
+
+    let allocator = GbmAllocator::new(
+        gbm.clone(),
+        GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
+    );
+    let exporter = GbmFramebufferExporter::new(gbm.clone(), None);
+    let drm_comp = DrmCompositor::new(
+        &output,
+        surface,
+        None,
+        allocator,
+        exporter,
+        [DrmFourcc::Argb8888, DrmFourcc::Xrgb8888],
+        renderer_formats.clone(),
+        drm.cursor_size(),
+        Some(gbm.clone()),
+    )?;
+
+    let vrr_supported = matches!(drm_comp.vrr_supported(conn_handle), Ok(VrrSupport::Supported));
+    let is_primary =
+        !any_primary_output_exists(rt) && !existing_surfaces.values().any(|s| s.is_primary);
+    rt.state.shell.sync_output(
+        &output.name(),
+        logical,
+        scale,
+        is_primary,
+        dev_id,
+        Some(shaders),
+        &rt.state.theme,
+    );
+    if is_primary {
+        rt.state.sync_fullscreen_windows();
+    }
+
+    Ok(Some((
+        crtc_handle,
+        OutputSurface {
+            conn: conn_handle,
+            output,
+            global_id,
+            compositor: drm_comp,
+            is_primary,
+            vblank_pending: false,
+            vrr_supported,
+            last_vblank: None,
+            last_vblank_seq: 0,
+            render_time_ewma_us: 2_000,
+            safety_margin_us: 1_500,
+            next_render_at: None,
+            traced_queue_at: None,
+            traced_present_at: None,
+        },
+    )))
+}
+
+fn reflow_outputs_and_relocate_windows(rt: &mut DrmRuntime) {
+    let mut has_primary = any_primary_output_exists(rt);
+    if !has_primary {
+        if let Some(first_gpu) = rt.gpus.values_mut().find(|g| !g.surfaces.is_empty()) {
+            if let Some(first_surf) = first_gpu.surfaces.values_mut().next() {
+                first_surf.is_primary = true;
+                has_primary = true;
+            }
+        }
+    }
+    if !has_primary {
+        return;
+    }
+
+    let mut ordered: Vec<(u64, crtc::Handle, bool, i32)> = Vec::new();
+    for (&dev_id, gpu) in &rt.gpus {
+        for (&crtc, surf) in &gpu.surfaces {
+            let x = rt
+                .state
+                .space
+                .output_geometry(&surf.output)
+                .map(|g| g.loc.x)
+                .unwrap_or(i32::MAX);
+            ordered.push((dev_id, crtc, surf.is_primary, x));
+        }
+    }
+    ordered.sort_by_key(|&(_, _, is_primary, x)| (!is_primary, x));
+
+    let mut next_x = 0_i32;
+    let mut primary_work_area = None;
+    let mut out_rects = Vec::with_capacity(ordered.len());
+    for (dev_id, crtc, _, _) in ordered {
+        let Some(gpu) = rt.gpus.get_mut(&dev_id) else {
+            continue;
+        };
+        let Some(surf) = gpu.surfaces.get(&crtc) else {
+            continue;
+        };
+        let scale = surf.output.current_scale().fractional_scale();
+        let phys = surf
+            .output
+            .current_mode()
+            .map(|m| m.size)
+            .unwrap_or_else(|| (1280, 800).into());
+        let logical = crate::state::scaled_logical_size(phys.w, phys.h, scale);
+        surf.output
+            .change_current_state(None, None, None, Some((next_x, 0).into()));
+        rt.state.space.map_output(&surf.output, (next_x, 0));
+        rt.state.shell.sync_output(
+            &surf.output.name(),
+            logical,
+            scale,
+            surf.is_primary,
+            gpu.dev_id,
+            Some(&gpu.shaders),
+            &rt.state.theme,
+        );
+        let rect = smithay::utils::Rectangle::new((next_x, 0).into(), logical);
+        if surf.is_primary || primary_work_area.is_none() {
+            primary_work_area = Some(rt.state.work_area_for_output(&surf.output));
+        }
+        out_rects.push(rect);
+        next_x += logical.w;
+    }
+
+    if let Some(target_work) = primary_work_area {
+        let windows: Vec<_> = rt.state.space.elements().cloned().collect();
+        for win in windows {
+            let Some(geo) = rt.state.space.element_geometry(&win) else {
+                continue;
+            };
+            let cx = geo.loc.x + geo.size.w / 2;
+            let cy = geo.loc.y + geo.size.h / 2;
+            let on_any = out_rects
+                .iter()
+                .any(|r| cx >= r.loc.x && cx < r.loc.x + r.size.w && cy >= r.loc.y && cy < r.loc.y + r.size.h);
+            if !on_any {
+                let max_x = (target_work.loc.x + target_work.size.w - geo.size.w).max(target_work.loc.x);
+                let max_y = (target_work.loc.y + target_work.size.h - geo.size.h).max(target_work.loc.y);
+                let nx = geo.loc.x.clamp(target_work.loc.x, max_x);
+                let ny = geo.loc.y.clamp(target_work.loc.y, max_y);
+                rt.state.space.map_element(win, (nx, ny), false);
+            }
+        }
+    }
+    rt.state.sync_fullscreen_windows();
+    rt.state.sync_fractional_scales();
+    rt.state.broadcast_wlr_output_state();
+    rt.state.shell.mark_backdrop_dirty();
+}
+
+fn handle_drm_changed(rt: &mut DrmRuntime, device_id: u64) {
+    let Some(mut gpu) = rt.gpus.remove(&device_id) else {
+        return;
+    };
+    let Ok(res_handles) = gpu.drm.resource_handles() else {
+        rt.gpus.insert(device_id, gpu);
+        return;
+    };
+
+    let mut connected_conns = Vec::new();
+    for &conn_h in res_handles.connectors() {
+        if let Ok(conn) = gpu.drm.get_connector(conn_h, true) {
+            if conn.state() == connector::State::Connected {
+                connected_conns.push(conn_h);
+            }
+        }
+    }
+
+    let dh = rt.display.handle();
+    let stale_crtcs: Vec<_> = gpu
+        .surfaces
+        .iter()
+        .filter(|(_, s)| !connected_conns.contains(&s.conn))
+        .map(|(&c, _)| c)
+        .collect();
+    let mut topology_changed = !stale_crtcs.is_empty();
+    for crtc in stale_crtcs {
+        if let Some(surf) = gpu.surfaces.remove(&crtc) {
+            let out_name = surf.output.name();
+            rt.state.fullscreen_windows.remove(&out_name);
+            rt.state.space.unmap_output(&surf.output);
+            dh.remove_global::<RageState>(surf.global_id);
+            rt.state.shell.remove_output(&out_name, &rt.state.theme);
+        }
+    }
+
+    let renderer_formats = gpu.renderer.dmabuf_formats();
+    for conn_h in connected_conns {
+        if gpu.surfaces.values().any(|s| s.conn == conn_h) {
+            continue;
+        }
+        match attach_connector_surface(
+            rt,
+            device_id,
+            &mut gpu.drm,
+            &gpu.gbm,
+            &gpu.shaders,
+            &renderer_formats,
+            &res_handles,
+            conn_h,
+            &gpu.surfaces,
+        ) {
+            Ok(Some((crtc, surf))) => {
+                gpu.surfaces.insert(crtc, surf);
+                topology_changed = true;
+            }
+            Ok(None) => {}
+            Err(err) => warn!(?err, "Failed to initialize hotplugged connector"),
+        }
+    }
+
+    rt.gpus.insert(device_id, gpu);
+    if topology_changed {
+        reflow_outputs_and_relocate_windows(rt);
+    }
 }
 
 struct DrmRuntime {
@@ -241,6 +543,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let (session, notifier) = LibSeatSession::new()?;
     let seat_name = session.seat();
 
+    let listener = ListeningSocket::bind_auto("wayland-rage", 0..32)?;
+    let socket_name = listener
+        .socket_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wayland-rage-0")
+        .to_string();
+    info!(%socket_name, %seat_name, "DRM compositor listening on Wayland socket");
+    // Export WAYLAND_DISPLAY before RageState::new spawns background threads.
+    std::env::set_var("WAYLAND_DISPLAY", &socket_name);
+
     let mut state = RageState::new(dh.clone(), &seat_name);
     let xkb_cfg = smithay::input::keyboard::XkbConfig {
         layout: "us,ru",
@@ -251,15 +563,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         .add_keyboard(xkb_cfg, 200, 25)
         .or_else(|_| state.seat.add_keyboard(Default::default(), 200, 25))?;
     let pointer = state.seat.add_pointer();
+    let touch = state.seat.add_touch();
 
-    let listener = ListeningSocket::bind_auto("wayland-rage", 0..32)?;
-    let socket_name = listener
-        .socket_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("wayland-rage-0")
-        .to_string();
-    info!(%socket_name, %seat_name, "DRM compositor listening on Wayland socket");
-    std::env::set_var("WAYLAND_DISPLAY", &socket_name);
     let xwayland = if state.greeter_mode {
         None
     } else {
@@ -355,6 +660,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                     let _ = surf.compositor.reset_state();
                     surf.vblank_pending = false;
                     surf.next_render_at = None;
+                    surf.traced_queue_at = None;
+                    surf.traced_present_at = None;
                     rt.state.send_frame_callbacks(&surf.output, elapsed_ms);
                 }
             }
@@ -384,6 +691,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             &rt.socket_name,
             &keyboard,
             &pointer,
+            &touch,
             event,
         );
     })?;
@@ -398,12 +706,20 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         UdevEvent::Removed { device_id } => {
             if let Some(gpu) = rt.gpus.remove(&device_id) {
+                let dh = rt.display.handle();
                 for surf in gpu.surfaces.into_values() {
+                    let out_name = surf.output.name();
+                    rt.state.fullscreen_windows.remove(&out_name);
                     rt.state.space.unmap_output(&surf.output);
+                    dh.remove_global::<RageState>(surf.global_id);
+                    rt.state.shell.remove_output(&out_name, &rt.state.theme);
                 }
+                reflow_outputs_and_relocate_windows(rt);
             }
         }
-        UdevEvent::Changed { .. } => {}
+        UdevEvent::Changed { device_id } => {
+            handle_drm_changed(rt, device_id);
+        }
     })?;
 
     let mut force_render = true;
@@ -456,6 +772,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         let _ = runtime.display.dispatch_clients(&mut runtime.state);
+        if let Some(gpu) = runtime.gpus.values_mut().next() {
+            runtime.state.flush_pending_dmabuf_imports(&mut gpu.renderer);
+        }
         for (sync_surface, sync_source) in runtime.state.pending_syncobj_sources.drain(..) {
             let _ = loop_handle.insert_source(sync_source, move |(), _, rt| -> Result<(), std::io::Error> {
                 if let Some(client) = sync_surface.client() {
@@ -490,6 +809,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
         let animated =
             runtime.state.shell.tick_animations() | runtime.state.tick_window_animations();
         if runtime.state.session_locked
+            && !runtime.state.ext_lock_active
             && runtime.state.shell.overlay != ActiveOverlay::LockScreen
         {
             runtime.state.set_session_locked(false);
@@ -558,7 +878,6 @@ fn init_gpu(
     let mut renderer = unsafe { GlesRenderer::new(egl_ctx)? };
 
     let shaders = ShellShaders::compile(&mut renderer)?;
-    rt.state.shell.init_shaders(shaders, &rt.state.theme);
 
     let renderer_formats = renderer.dmabuf_formats();
     let egl_render_node = EGLDevice::device_for_display(&egl_display)
@@ -567,98 +886,27 @@ fn init_gpu(
     let drm_dev_id = drm.device_fd().dev_id().ok();
     let res_handles = drm.resource_handles()?;
     let mut surfaces = HashMap::new();
-    let mut next_output_x: i32 = 0;
 
     for conn_handle in res_handles.connectors() {
-        let conn = drm.get_connector(*conn_handle, true)?;
-        if conn.state() != connector::State::Connected {
-            continue;
+        match attach_connector_surface(
+            rt,
+            dev_id,
+            &mut drm,
+            &gbm,
+            &shaders,
+            &renderer_formats,
+            &res_handles,
+            *conn_handle,
+            &surfaces,
+        ) {
+            Ok(Some((crtc_handle, surf))) => {
+                surfaces.insert(crtc_handle, surf);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                warn!(?err, "Skipping DRM connector initialization");
+            }
         }
-        let Some(mode) = select_best_drm_mode(conn.modes()) else {
-            continue;
-        };
-        let Some(enc_handle) = conn.current_encoder().or_else(|| conn.encoders().first().copied()) else {
-            continue;
-        };
-        let enc = drm.get_encoder(enc_handle)?;
-        let Some(crtc_handle) = enc.crtc().or_else(|| {
-            res_handles
-                .crtcs()
-                .iter()
-                .find(|c| !surfaces.contains_key(*c))
-                .copied()
-        }) else {
-            continue;
-        };
-
-        let surface = drm.create_surface(crtc_handle, mode, &[*conn_handle])?;
-        let name = format!("{:?}-{}", conn.interface(), conn.interface_id());
-        let phys = conn.size().unwrap_or((0, 0));
-        let output = Output::new(
-            name,
-            PhysicalProperties {
-                size: (phys.0 as i32, phys.1 as i32).into(),
-                subpixel: Subpixel::Unknown,
-                make: "RageOS".into(),
-                model: "DRM Output".into(),
-            },
-        );
-        let _global = output.create_global::<RageState>(&rt.display.handle());
-        let sm_mode = Mode::from(mode);
-        let scale = rt.state.display_scale();
-        let logical = crate::state::scaled_logical_size(sm_mode.size.w, sm_mode.size.h, scale);
-        let out_loc = (next_output_x, 0);
-        output.change_current_state(
-            Some(sm_mode),
-            Some(Transform::Normal),
-            Some(Scale::Fractional(scale)),
-            Some(out_loc.into()),
-        );
-        output.set_preferred(sm_mode);
-        rt.state.space.map_output(&output, out_loc);
-        if next_output_x == 0 {
-            rt.state
-                .shell
-                .sync_theme_and_size(&rt.state.theme, logical);
-            rt.state.sync_fullscreen_window_to_primary();
-        }
-        next_output_x += logical.w;
-
-        let allocator = GbmAllocator::new(
-            gbm.clone(),
-            GbmBufferFlags::RENDERING | GbmBufferFlags::SCANOUT,
-        );
-        let exporter = GbmFramebufferExporter::new(gbm.clone(), None);
-        let drm_comp = DrmCompositor::new(
-            &output,
-            surface,
-            None,
-            allocator,
-            exporter,
-            [DrmFourcc::Argb8888, DrmFourcc::Xrgb8888],
-            renderer_formats.clone(),
-            drm.cursor_size(),
-            Some(gbm.clone()),
-        )?;
-
-        let vrr_supported = matches!(drm_comp.vrr_supported(*conn_handle), Ok(VrrSupport::Supported));
-        let is_primary = out_loc.0 == 0;
-        surfaces.insert(
-            crtc_handle,
-            OutputSurface {
-                conn: *conn_handle,
-                output,
-                compositor: drm_comp,
-                is_primary,
-                vblank_pending: false,
-                vrr_supported,
-                last_vblank: None,
-                last_vblank_seq: 0,
-                render_time_ewma_us: 2_000,
-                safety_margin_us: 1_500,
-                next_render_at: None,
-            },
-        );
     }
 
     if rt.state.drm_syncobj_state.is_none() && supports_syncobj_eventfd(drm.device_fd()) {
@@ -738,6 +986,30 @@ fn init_gpu(
                         .map(|m| output_frame_interval(m.refresh))
                         .unwrap_or_else(|| Duration::from_nanos(16_666_666));
                     let seq_meta = metadata.as_ref().map(|m| m.sequence as u64).unwrap_or(0);
+                    if let Some(queued_at) = surf.traced_queue_at.take() {
+                        let presented_at = metadata.as_ref().and_then(|meta| match meta.time {
+                            DrmEventTime::Monotonic(time) => Some(time),
+                            DrmEventTime::Realtime(_) => None,
+                        });
+                        let presentation_interval_us = presented_at
+                            .zip(surf.traced_present_at)
+                            .and_then(|(current, previous)| current.checked_sub(previous))
+                            .map(|duration| duration.as_micros() as u64);
+                        surf.traced_present_at = presented_at;
+                        let vblank_steps = (seq_meta > 0 && surf.last_vblank_seq > 0)
+                            .then(|| (seq_meta as u32).wrapping_sub(surf.last_vblank_seq as u32));
+                        tracing::trace!(
+                            target: "rage_frame",
+                            output = %surf.output.name(),
+                            sequence = seq_meta,
+                            ?presentation_interval_us,
+                            ?vblank_steps,
+                            queue_to_event_us = now.saturating_duration_since(queued_at).as_micros() as u64,
+                            nominal_interval_us = interval.as_micros() as u64,
+                            vrr = surf.compositor.vrr_enabled(),
+                            "presented frame"
+                        );
+                    }
                     let missed = seq_meta > 0
                         && surf.last_vblank_seq > 0
                         && seq_meta > surf.last_vblank_seq + 1
@@ -793,9 +1065,11 @@ fn init_gpu(
     rt.gpus.insert(
         key,
         GpuDevice {
+            dev_id,
             drm,
             gbm,
             renderer,
+            shaders,
             surfaces,
         },
     );
@@ -803,15 +1077,11 @@ fn init_gpu(
 }
 
 fn render_all_outputs(rt: &mut DrmRuntime) {
+    let trace_frames = tracing::enabled!(target: "rage_frame", tracing::Level::TRACE);
     let clear = rt.state.theme.palette().desktop_fallback_bg.to_array();
     let elapsed_ms = rt.start_time.elapsed().as_millis() as u32;
     let mut pending_shot = rt.state.take_screenshot_request();
-    let hide_shell = rt.state.has_fullscreen_window();
-    let direct_scanout_win = if hide_shell {
-        rt.state.active_fullscreen_window()
-    } else {
-        None
-    };
+    let is_locked = rt.state.session_locked || rt.state.shell.overlay == ActiveOverlay::LockScreen;
 
     for gpu in rt.gpus.values_mut() {
         let primary_output = gpu
@@ -828,62 +1098,86 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
             continue;
         }
 
-        let out_sz = primary_output
-            .as_ref()
-            .and_then(|o| o.current_mode().map(|m| m.size))
-            .unwrap_or_else(|| (1280, 800).into());
-        let primary_scale = primary_output
-            .as_ref()
-            .map(|o| o.current_scale().fractional_scale())
-            .unwrap_or(1.0);
-        if !hide_shell {
-            if direct_scanout_win.is_none() && rt.state.shell.will_update_backdrop() {
-                if let Some(preview_wins) = primary_output.as_ref().and_then(|o| {
-                    space_render_elements(&mut gpu.renderer, [&rt.state.space], o, 1.0_f32).ok()
-                }) {
-                    rt.state
-                        .shell
-                        .prepare_backdrop(&mut gpu.renderer, out_sz, primary_scale, &preview_wins);
+        let backdrop_started = trace_frames.then(Instant::now);
+        if !rt.state.ext_lock_active {
+            let prep_targets: Vec<(Output, Size<i32, smithay::utils::Physical>, f64)> = gpu
+                .surfaces
+                .values()
+                .filter(|s| {
+                    let out_name = s.output.name();
+                    !(!is_locked && rt.state.has_fullscreen_window_on(&out_name))
+                })
+                .map(|s| {
+                    let phys = s
+                        .output
+                        .current_mode()
+                        .map(|m| m.size)
+                        .unwrap_or_else(|| (1280, 800).into());
+                    let scale = s.output.current_scale().fractional_scale();
+                    (s.output.clone(), phys, scale)
+                })
+                .collect();
+            for (out, out_sz, out_scale) in prep_targets {
+                let out_name = out.name();
+                let direct = !is_locked && rt.state.active_fullscreen_window_on(&out_name).is_some();
+                if !direct && rt.state.shell.will_update_backdrop_for_output(&out_name) {
+                    if let Ok(preview_wins) =
+                        space_render_elements(&mut gpu.renderer, [&rt.state.space], &out, 1.0_f32)
+                    {
+                        rt.state.shell.prepare_backdrop_for_output(
+                            &out_name,
+                            &mut gpu.renderer,
+                            out_sz,
+                            out_scale,
+                            &preview_wins,
+                        );
+                    } else {
+                        rt.state.shell.sync_backdrop_tracking_flags_for_output(&out_name);
+                    }
                 } else {
-                    rt.state.shell.sync_backdrop_tracking_flags();
+                    rt.state.shell.sync_backdrop_tracking_flags_for_output(&out_name);
                 }
-            } else {
-                rt.state.shell.sync_backdrop_tracking_flags();
             }
         }
+        let backdrop_us = backdrop_started.map(|start| start.elapsed().as_micros() as u64);
         for surf in gpu.surfaces.values_mut() {
-            let is_primary_target = primary_output.as_ref() == Some(&surf.output);
-            let want_shot = is_primary_target && pending_shot.is_some();
+            let out_name = surf.output.name();
+            let is_active_shell = out_name == rt.state.shell.active_output
+                || (rt.state.shell.active_output.is_empty() && surf.is_primary);
+            let want_shot = is_active_shell && pending_shot.is_some();
             if surf.vblank_pending && !want_shot {
                 continue;
             }
+            let scene_started = trace_frames.then(Instant::now);
             let out_scale = surf.output.current_scale().fractional_scale();
             let out_geo = rt
                 .state
                 .space
                 .output_geometry(&surf.output)
                 .unwrap_or_default();
-            let fs_elems = if is_primary_target {
-                direct_scanout_win.as_ref().map(|fs_win| {
-                    let win_loc = rt
-                        .state
-                        .space
-                        .element_location(fs_win)
-                        .unwrap_or(out_geo.loc);
-                    let rel_render_loc = win_loc - fs_win.geometry().loc - out_geo.loc;
-                    AsRenderElements::<GlesRenderer>::render_elements::<
-                        WaylandSurfaceRenderElement<GlesRenderer>,
-                    >(
-                        fs_win,
-                        &mut gpu.renderer,
-                        rel_render_loc.to_physical_precise_round(out_scale),
-                        smithay::utils::Scale::from(out_scale),
-                        1.0,
-                    )
-                })
+            let hide_shell = !is_locked && rt.state.has_fullscreen_window_on(&out_name);
+            let direct_scanout_win = if !is_locked && hide_shell {
+                rt.state.active_fullscreen_window_on(&out_name)
             } else {
                 None
             };
+            let fs_elems = direct_scanout_win.as_ref().map(|fs_win| {
+                let win_loc = rt
+                    .state
+                    .space
+                    .element_location(fs_win)
+                    .unwrap_or(out_geo.loc);
+                let rel_render_loc = win_loc - fs_win.geometry().loc - out_geo.loc;
+                AsRenderElements::<GlesRenderer>::render_elements::<
+                    WaylandSurfaceRenderElement<GlesRenderer>,
+                >(
+                    fs_win,
+                    &mut gpu.renderer,
+                    rel_render_loc.to_physical_precise_round(out_scale),
+                    smithay::utils::Scale::from(out_scale),
+                    1.0,
+                )
+            });
             let fullscreen_direct = fs_elems.as_ref().is_some_and(|e| !e.is_empty());
 
             let (mut elems, frame_clear, frame_flags) = if fullscreen_direct {
@@ -895,57 +1189,137 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                     [0.0, 0.0, 0.0, 1.0],
                     FrameFlags::DEFAULT | FrameFlags::ALLOW_PRIMARY_PLANE_SCANOUT_ANY,
                 )
-            } else {
-                let shell_elems = if surf.is_primary && !hide_shell {
-                    rt.state.shell.render_elements(&mut gpu.renderer, &rt.state.theme, out_scale)
+            } else if rt.state.ext_lock_active {
+                let mut v: Vec<DrmElements> = Vec::new();
+                if let Some(ls) = rt.state.lock_surfaces.get(&out_name) {
+                    let ls_elems = render_elements_from_surface_tree::<
+                        _,
+                        WaylandSurfaceRenderElement<GlesRenderer>,
+                    >(
+                        &mut gpu.renderer,
+                        ls.wl_surface(),
+                        (0, 0),
+                        smithay::utils::Scale::from(out_scale),
+                        1.0,
+                        Kind::Unspecified,
+                    );
+                    v.extend(ls_elems.into_iter().map(DrmElements::Window));
+                }
+                (v, [0.0, 0.0, 0.0, 1.0], FrameFlags::DEFAULT)
+            } else if is_locked {
+                if is_active_shell {
+                    let shell_elems = rt.state.shell.render_elements_for_output(
+                        &out_name,
+                        &mut gpu.renderer,
+                        &rt.state.theme,
+                        out_scale,
+                        false,
+                    );
+                    let mut v: Vec<DrmElements> = Vec::with_capacity(shell_elems.len() + 2);
+                    v.extend(shell_elems.into_iter().map(DrmElements::Shell));
+                    if let Some(wp) = rt
+                        .state
+                        .shell
+                        .wallpaper_element_for_output(&out_name, &mut gpu.renderer)
+                    {
+                        v.push(DrmElements::Shell(wp));
+                    }
+                    (v, clear, FrameFlags::DEFAULT)
                 } else {
-                    Vec::new()
-                };
+                    // Isolate secondary displays when locked: no user windows or desktop chrome.
+                    let mut v = Vec::new();
+                    if let Some(lock_el) = rt.state.shell.lock_backdrop_element_for_output(&out_name) {
+                        v.push(DrmElements::Shell(lock_el));
+                    }
+                    (v, [0.04, 0.05, 0.07, 1.0], FrameFlags::DEFAULT)
+                }
+            } else {
+                let shell_elems = rt.state.shell.render_elements_for_output(
+                    &out_name,
+                    &mut gpu.renderer,
+                    &rt.state.theme,
+                    out_scale,
+                    hide_shell,
+                );
+                let top_layers = rt.state.build_layer_elements(
+                    &mut gpu.renderer,
+                    &surf.output,
+                    out_scale,
+                    &[
+                        smithay::wayland::shell::wlr_layer::Layer::Overlay,
+                        smithay::wayland::shell::wlr_layer::Layer::Top,
+                    ],
+                );
                 let win_scene = rt.state.build_window_scene_elements(
                     &mut gpu.renderer,
                     &surf.output,
                     out_scale,
                     hide_shell,
                 );
-                let mut v: Vec<DrmElements> =
-                    Vec::with_capacity(shell_elems.len() + win_scene.len() + 3);
+                let bottom_layers = rt.state.build_layer_elements(
+                    &mut gpu.renderer,
+                    &surf.output,
+                    out_scale,
+                    &[
+                        smithay::wayland::shell::wlr_layer::Layer::Bottom,
+                        smithay::wayland::shell::wlr_layer::Layer::Background,
+                    ],
+                );
+                let mut v: Vec<DrmElements> = Vec::with_capacity(
+                    shell_elems.len() + top_layers.len() + win_scene.len() + bottom_layers.len() + 3,
+                );
                 v.extend(shell_elems.into_iter().map(DrmElements::Shell));
+                v.extend(top_layers.into_iter().map(DrmElements::Window));
                 v.extend(win_scene.into_iter().map(DrmElements::Scene));
-                if let Some(wp) = rt.state.shell.wallpaper_element(&mut gpu.renderer) {
+                v.extend(bottom_layers.into_iter().map(DrmElements::Window));
+                if let Some(wp) = rt
+                    .state
+                    .shell
+                    .wallpaper_element_for_output(&out_name, &mut gpu.renderer)
+                {
                     v.push(DrmElements::Shell(wp));
                 }
                 (v, clear, FrameFlags::DEFAULT)
             };
 
             let mut cursor_insert_idx = 0;
-            if let Some(nc) = rt.state.shell.night_color_element() {
-                elems.insert(0, DrmElements::Shell(nc));
-                cursor_insert_idx = 1;
+            if !is_locked {
+                if let Some(nc) = rt.state.shell.night_color_element_for_output(&out_name) {
+                    elems.insert(0, DrmElements::Shell(nc));
+                    cursor_insert_idx = 1;
+                }
             }
             let out_pos = out_geo.loc;
             let rel_cursor = smithay::utils::Point::from((
                 rt.state.pointer_location.x - out_pos.x as f64,
                 rt.state.pointer_location.y - out_pos.y as f64,
             ));
-            let mut cursor_elem = rt
-                .state
-                .shell
-                .cursor_element(
-                    &mut gpu.renderer,
-                    rel_cursor,
-                    &rt.state.theme,
-                    &rt.state.cursor_status,
-                    hide_shell,
-                    out_scale,
-                )
-                .map(DrmElements::Shell);
+            let mut cursor_elem = if rt.state.ext_lock_active {
+                None
+            } else {
+                rt.state
+                    .shell
+                    .cursor_element(
+                        &mut gpu.renderer,
+                        rel_cursor,
+                        &rt.state.theme,
+                        &rt.state.cursor_status,
+                        hide_shell,
+                        out_scale,
+                    )
+                    .map(DrmElements::Shell)
+            };
 
-            if is_primary_target {
+            if is_active_shell {
                 if let Some(pending) = pending_shot.take() {
-                    let phys = surf.output.current_mode().map(|m| m.size).unwrap_or(out_sz);
-                    let saved = if let Some(wkey) = pending.req.target_window_key {
+                    let phys = surf
+                        .output
+                        .current_mode()
+                        .map(|m| m.size)
+                        .unwrap_or_else(|| (1280, 800).into());
+                    let captured = if let Some(wkey) = pending.req.target_window_key {
                         rt.state
-                            .capture_isolated_window_screenshot(
+                            .capture_isolated_window_screenshot_rgba(
                                 &mut gpu.renderer,
                                 &surf.output,
                                 phys,
@@ -953,14 +1327,13 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                                 wkey,
                                 &pending,
                             )
-                            .unwrap_or_else(|| {
-                                crate::state::save_offscreen_elements(
+                            .or_else(|| {
+                                crate::state::capture_offscreen_elements_rgba(
                                     &mut gpu.renderer,
                                     phys,
                                     out_scale,
                                     frame_clear,
                                     &elems,
-                                    &pending.req.path,
                                     pending.req.crop,
                                     false,
                                 )
@@ -971,26 +1344,44 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                                 elems.insert(cursor_insert_idx, cur);
                             }
                         }
-                        crate::state::save_offscreen_elements(
+                        crate::state::capture_offscreen_elements_rgba(
                             &mut gpu.renderer,
                             phys,
                             out_scale,
                             frame_clear,
                             &elems,
-                            &pending.req.path,
                             pending.req.crop,
                             false,
                         )
                     };
-                    rt.state.finish_screenshot(pending, saved);
+                    rt.state.dispatch_screenshot_save(captured, pending);
                 }
             }
             if let Some(cur) = cursor_elem.take() {
                 elems.insert(cursor_insert_idx, cur);
             }
 
+            let out_phys = surf
+                .output
+                .current_mode()
+                .map(|m| m.size)
+                .unwrap_or_else(|| out_geo.size.to_physical_precise_round(out_scale));
+            rt.state.flush_capture_requests(
+                &mut gpu.renderer,
+                &surf.output,
+                out_phys,
+                out_scale,
+                frame_clear,
+                &elems,
+                is_locked,
+            );
+
             if !surf.vblank_pending {
-                let want_vrr = should_enable_vrr(surf.vrr_supported, fullscreen_direct);
+                let async_tearing = direct_scanout_win
+                    .as_ref()
+                    .is_some_and(|w| rt.state.window_requests_async_tearing(w));
+                let want_vrr =
+                    should_enable_vrr(surf.vrr_supported && !async_tearing, fullscreen_direct);
                 if surf.compositor.vrr_enabled() != want_vrr {
                     if let Err(err) = surf.compositor.use_vrr(want_vrr) {
                         warn!(?err, want_vrr, "Failed to toggle DRM VRR state");
@@ -1016,6 +1407,21 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
                     _ => false,
                 };
                 if queued {
+                    if is_locked {
+                        rt.state.ack_sleep_lock_if_pending();
+                    }
+                    if let Some(scene_started) = scene_started {
+                        let queued_at = Instant::now();
+                        surf.traced_queue_at = Some(queued_at);
+                        tracing::trace!(
+                            target: "rage_frame",
+                            output = %surf.output.name(),
+                            ?backdrop_us,
+                            scene_us = t0.duration_since(scene_started).as_micros() as u64,
+                            render_queue_us = queued_at.duration_since(t0).as_micros() as u64,
+                            "queued frame"
+                        );
+                    }
                     let render_us = t0.elapsed().as_micros() as u64;
                     let max_us = surf
                         .output
@@ -1037,6 +1443,21 @@ fn render_all_outputs(rt: &mut DrmRuntime) {
     }
 }
 
+fn transform_abs_to_space(
+    state: &RageState,
+    event: &impl AbsolutePositionEvent<LibinputInputBackend>,
+) -> smithay::utils::Point<f64, smithay::utils::Logical> {
+    let (min_x, min_y, max_x, max_y) = state.space_pointer_bounds();
+    let union_w = ((max_x - min_x).ceil() as i32 + 1).max(1);
+    let union_h = ((max_y - min_y).ceil() as i32 + 1).max(1);
+    let rel = event.position_transformed(Size::from((union_w, union_h)));
+    smithay::utils::Point::from((
+        (rel.x + min_x).clamp(min_x, max_x),
+        (rel.y + min_y).clamp(min_y, max_y),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_input(
     state: &mut RageState,
     session: &mut LibSeatSession,
@@ -1044,11 +1465,20 @@ fn handle_input(
     socket_name: &str,
     keyboard: &smithay::input::keyboard::KeyboardHandle<RageState>,
     pointer: &smithay::input::pointer::PointerHandle<RageState>,
+    touch: &smithay::input::touch::TouchHandle<RageState>,
     event: InputEvent<LibinputInputBackend>,
 ) {
+    use smithay::wayland::tablet_manager::{TabletDescriptor, TabletSeatTrait};
+
     match event {
         InputEvent::DeviceAdded { mut device } => {
             apply_libinput_prefs(&mut device, &state.theme.prefs);
+            if device.has_capability(input::DeviceCapability::TabletTool) {
+                state
+                    .seat
+                    .tablet_seat()
+                    .add_tablet::<RageState>(&state.display_handle, &TabletDescriptor::from(&device));
+            }
             if !devices.contains(&device) {
                 devices.push(device);
             }
@@ -1126,25 +1556,10 @@ fn handle_input(
         }
         InputEvent::PointerMotion { event } => {
             state.note_user_activity();
-            let max_x = state
-                .space
-                .outputs()
-                .filter_map(|o| state.space.output_geometry(o))
-                .map(|g| g.loc.x + g.size.w)
-                .max()
-                .unwrap_or(state.shell.output_size.w)
-                .max(1) as f64;
-            let max_y = state
-                .space
-                .outputs()
-                .filter_map(|o| state.space.output_geometry(o))
-                .map(|g| g.loc.y + g.size.h)
-                .max()
-                .unwrap_or(state.shell.output_size.h)
-                .max(1) as f64;
+            let (min_x, min_y, max_x, max_y) = state.space_pointer_bounds();
             let pos = smithay::utils::Point::from((
-                (state.pointer_location.x + event.delta_x()).clamp(0.0, max_x - 1.0),
-                (state.pointer_location.y + event.delta_y()).clamp(0.0, max_y - 1.0),
+                (state.pointer_location.x + event.delta_x()).clamp(min_x, max_x),
+                (state.pointer_location.y + event.delta_y()).clamp(min_y, max_y),
             ));
             let serial = SERIAL_COUNTER.next_serial();
             state.dispatch_relative_pointer_motion(
@@ -1159,8 +1574,7 @@ fn handle_input(
         }
         InputEvent::PointerMotionAbsolute { event } => {
             state.note_user_activity();
-            let sz: Size<i32, _> = state.shell.output_size;
-            let pos = event.position_transformed(sz);
+            let pos = transform_abs_to_space(state, &event);
             let serial = SERIAL_COUNTER.next_serial();
             state.dispatch_pointer_motion(pointer, pos, event.time_msec(), serial);
         }
@@ -1183,10 +1597,36 @@ fn handle_input(
             state.gesture_fingers = event.fingers();
             state.gesture_dx = 0.0;
             state.gesture_dy = 0.0;
+            if event.fingers() != 3
+                && !state.session_locked
+                && state.shell.overlay == crate::shell::ActiveOverlay::None
+            {
+                let serial = SERIAL_COUNTER.next_serial();
+                pointer.gesture_swipe_begin(
+                    state,
+                    &smithay::input::pointer::GestureSwipeBeginEvent {
+                        serial,
+                        time: event.time_msec(),
+                        fingers: event.fingers(),
+                    },
+                );
+            }
         }
         InputEvent::GestureSwipeUpdate { event } => {
             state.gesture_dx += event.delta_x();
             state.gesture_dy += event.delta_y();
+            if state.gesture_fingers != 3
+                && !state.session_locked
+                && state.shell.overlay == crate::shell::ActiveOverlay::None
+            {
+                pointer.gesture_swipe_update(
+                    state,
+                    &smithay::input::pointer::GestureSwipeUpdateEvent {
+                        time: event.time_msec(),
+                        delta: (event.delta_x(), event.delta_y()).into(),
+                    },
+                );
+            }
         }
         InputEvent::GestureSwipeEnd { event } => {
             let fingers = state.gesture_fingers;
@@ -1196,7 +1636,193 @@ fn handle_input(
             state.gesture_dx = 0.0;
             state.gesture_dy = 0.0;
             let serial = SERIAL_COUNTER.next_serial();
-            state.handle_swipe_gesture(fingers, dx, dy, event.cancelled(), serial);
+            if fingers == 3 {
+                state.handle_swipe_gesture(fingers, dx, dy, event.cancelled(), serial);
+            } else if !state.session_locked
+                && state.shell.overlay == crate::shell::ActiveOverlay::None
+            {
+                pointer.gesture_swipe_end(
+                    state,
+                    &smithay::input::pointer::GestureSwipeEndEvent {
+                        serial,
+                        time: event.time_msec(),
+                        cancelled: event.cancelled(),
+                    },
+                );
+            }
+        }
+        InputEvent::GesturePinchBegin { event } => {
+            if !state.session_locked && state.shell.overlay == crate::shell::ActiveOverlay::None {
+                let serial = SERIAL_COUNTER.next_serial();
+                pointer.gesture_pinch_begin(
+                    state,
+                    &smithay::input::pointer::GesturePinchBeginEvent {
+                        serial,
+                        time: event.time_msec(),
+                        fingers: event.fingers(),
+                    },
+                );
+            }
+        }
+        InputEvent::GesturePinchUpdate { event } => {
+            if !state.session_locked && state.shell.overlay == crate::shell::ActiveOverlay::None {
+                pointer.gesture_pinch_update(
+                    state,
+                    &smithay::input::pointer::GesturePinchUpdateEvent {
+                        time: event.time_msec(),
+                        delta: (event.delta_x(), event.delta_y()).into(),
+                        scale: event.scale(),
+                        rotation: event.rotation(),
+                    },
+                );
+            }
+        }
+        InputEvent::GesturePinchEnd { event } => {
+            if !state.session_locked && state.shell.overlay == crate::shell::ActiveOverlay::None {
+                let serial = SERIAL_COUNTER.next_serial();
+                pointer.gesture_pinch_end(
+                    state,
+                    &smithay::input::pointer::GesturePinchEndEvent {
+                        serial,
+                        time: event.time_msec(),
+                        cancelled: event.cancelled(),
+                    },
+                );
+            }
+        }
+        InputEvent::GestureHoldBegin { event } => {
+            if !state.session_locked && state.shell.overlay == crate::shell::ActiveOverlay::None {
+                let serial = SERIAL_COUNTER.next_serial();
+                pointer.gesture_hold_begin(
+                    state,
+                    &smithay::input::pointer::GestureHoldBeginEvent {
+                        serial,
+                        time: event.time_msec(),
+                        fingers: event.fingers(),
+                    },
+                );
+            }
+        }
+        InputEvent::GestureHoldEnd { event } => {
+            if !state.session_locked && state.shell.overlay == crate::shell::ActiveOverlay::None {
+                let serial = SERIAL_COUNTER.next_serial();
+                pointer.gesture_hold_end(
+                    state,
+                    &smithay::input::pointer::GestureHoldEndEvent {
+                        serial,
+                        time: event.time_msec(),
+                        cancelled: event.cancelled(),
+                    },
+                );
+            }
+        }
+        InputEvent::TouchDown { event } => {
+            let pos = transform_abs_to_space(state, &event);
+            let serial = SERIAL_COUNTER.next_serial();
+            state.dispatch_touch_down(touch, event.slot(), pos, event.time_msec(), serial);
+        }
+        InputEvent::TouchMotion { event } => {
+            let pos = transform_abs_to_space(state, &event);
+            state.dispatch_touch_motion(touch, event.slot(), pos, event.time_msec());
+        }
+        InputEvent::TouchUp { event } => {
+            let serial = SERIAL_COUNTER.next_serial();
+            state.dispatch_touch_up(touch, event.slot(), event.time_msec(), serial);
+        }
+        InputEvent::TouchCancel { .. } => {
+            state.dispatch_touch_cancel(touch);
+        }
+        InputEvent::TouchFrame { .. } => {
+            state.dispatch_touch_frame(touch);
+        }
+        InputEvent::TabletToolProximity { event } => {
+            state.note_user_activity();
+            let pos = transform_abs_to_space(state, &event);
+            let serial = SERIAL_COUNTER.next_serial();
+            let tablet_seat = state.seat.tablet_seat();
+            let dh = state.display_handle.clone();
+            let tool = tablet_seat.add_tool::<RageState>(state, &dh, &event.tool());
+            if event.state() == ProximityState::Out
+                || state.session_locked
+                || state.shell.overlay != crate::shell::ActiveOverlay::None
+            {
+                tool.proximity_out(event.time_msec());
+            } else if let (Some((surf, surf_loc)), Some(tab)) = (
+                state.surface_under(pos),
+                devices
+                    .iter()
+                    .find(|d| d.has_capability(input::DeviceCapability::TabletTool))
+                    .and_then(|d| tablet_seat.get_tablet(&TabletDescriptor::from(d))),
+            ) {
+                tool.proximity_in(pos, (surf, surf_loc.to_f64()), &tab, serial, event.time_msec());
+            }
+        }
+        InputEvent::TabletToolAxis { event } => {
+            state.note_user_activity();
+            let pos = transform_abs_to_space(state, &event);
+            let serial = SERIAL_COUNTER.next_serial();
+            let tablet_seat = state.seat.tablet_seat();
+            let dh = state.display_handle.clone();
+            let tool = tablet_seat.add_tool::<RageState>(state, &dh, &event.tool());
+            if state.session_locked || state.shell.overlay != crate::shell::ActiveOverlay::None {
+                tool.proximity_out(event.time_msec());
+                return;
+            }
+            if event.pressure_has_changed() {
+                tool.pressure(event.pressure());
+            }
+            if event.distance_has_changed() {
+                tool.distance(event.distance());
+            }
+            if event.tilt_has_changed() {
+                tool.tilt(event.tilt());
+            }
+            if event.rotation_has_changed() {
+                tool.rotation(event.rotation());
+            }
+            if event.slider_has_changed() {
+                tool.slider_position(event.slider_position());
+            }
+            if event.wheel_has_changed() {
+                tool.wheel(event.wheel_delta(), event.wheel_delta_discrete());
+            }
+            let under = state.surface_under(pos).map(|(s, l)| (s, l.to_f64()));
+            if let Some(tab) = devices
+                .iter()
+                .find(|d| d.has_capability(input::DeviceCapability::TabletTool))
+                .and_then(|d| tablet_seat.get_tablet(&TabletDescriptor::from(d)))
+            {
+                tool.motion(pos, under, &tab, serial, event.time_msec());
+            }
+        }
+        InputEvent::TabletToolTip { event } => {
+            state.note_user_activity();
+            let serial = SERIAL_COUNTER.next_serial();
+            let dh = state.display_handle.clone();
+            let tool = state
+                .seat
+                .tablet_seat()
+                .add_tool::<RageState>(state, &dh, &event.tool());
+            if state.session_locked || state.shell.overlay != crate::shell::ActiveOverlay::None {
+                return;
+            }
+            match event.tip_state() {
+                input::event::tablet_tool::TipState::Down => tool.tip_down(serial, event.time_msec()),
+                input::event::tablet_tool::TipState::Up => tool.tip_up(event.time_msec()),
+            }
+        }
+        InputEvent::TabletToolButton { event } => {
+            state.note_user_activity();
+            let serial = SERIAL_COUNTER.next_serial();
+            let dh = state.display_handle.clone();
+            let tool = state
+                .seat
+                .tablet_seat()
+                .add_tool::<RageState>(state, &dh, &event.tool());
+            if state.session_locked || state.shell.overlay != crate::shell::ActiveOverlay::None {
+                return;
+            }
+            tool.button(event.button(), event.button_state().into(), serial, event.time_msec());
         }
         _ => {}
     }
@@ -1257,22 +1883,24 @@ fn apply_drm_display_prefs(rt: &mut DrmRuntime, mode_req: Option<(i32, i32)>) {
             );
             surf.compositor.set_output_mode_source((&surf.output).into());
 
-            if surf.is_primary {
-                let phys = surf
-                    .output
-                    .current_mode()
-                    .map(|m| m.size)
-                    .unwrap_or_else(|| (1280, 800).into());
-                let logical = crate::state::scaled_logical_size(phys.w, phys.h, scale);
-                rt.state
-                    .shell
-                    .sync_theme_and_size(&rt.state.theme, logical);
-                rt.state.sync_fullscreen_window_to_primary();
-            }
+            let phys = surf
+                .output
+                .current_mode()
+                .map(|m| m.size)
+                .unwrap_or_else(|| (1280, 800).into());
+            let logical = crate::state::scaled_logical_size(phys.w, phys.h, scale);
+            rt.state.shell.sync_output(
+                &surf.output.name(),
+                logical,
+                scale,
+                surf.is_primary,
+                gpu.dev_id,
+                Some(&gpu.shaders),
+                &rt.state.theme,
+            );
         }
     }
-    rt.state.sync_fractional_scales();
-    rt.state.shell.mark_backdrop_dirty();
+    reflow_outputs_and_relocate_windows(rt);
 }
 
 #[cfg(test)]

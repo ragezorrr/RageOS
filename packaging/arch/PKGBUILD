@@ -47,13 +47,13 @@ else
     pkgname=("${_all_rage_pkgs[@]}")
 fi
 
-pkgver=0.1.47
+pkgver=0.1.48
 pkgrel=1
 pkgdesc='Pure-Rust Wayland desktop environment and apps for Arch Linux'
 arch=('x86_64')
 url='https://github.com/ragezorrr/RageOS'
 license=('GPL-3.0-or-later')
-makedepends=('cargo' 'rust' 'libdrm' 'mesa' 'libinput' 'seatd' 'systemd-libs' 'libxkbcommon' 'glib2' 'wayland')
+makedepends=('cargo' 'rust' 'libdrm' 'mesa' 'libinput' 'seatd' 'systemd-libs' 'libxkbcommon' 'glib2' 'wayland' 'libpipewire' 'clang')
 options=('!lto' '!debug')
 
 _src_root() {
@@ -187,6 +187,7 @@ package_rage-compositor() {
         'libxkbcommon'
         'glib2'
         'wayland'
+        'libpipewire'
         'xorg-xwayland'
         'rage-assets'
     )
@@ -214,9 +215,15 @@ package_rage-session() {
         'polkit'
         'greetd'
         'xdg-desktop-portal'
+        'xdg-desktop-portal-gtk'
         'xdg-desktop-portal-wlr'
+        'gnome-keyring'
+        'gsettings-desktop-schemas'
+        'udisks2'
+        'power-profiles-daemon'
         'rage-assets'
     )
+    optdepends=('xsettingsd: XWayland theme and DPI synchronization')
 
     local root target_bin
     root="$(_src_root)"
@@ -433,7 +440,13 @@ package_rage-desktop() {
         'wl-clipboard'
         'xdg-user-dirs'
         'pacman-contrib'
+        'xdg-desktop-portal-gtk'
         'xdg-desktop-portal-wlr'
+        'gnome-keyring'
+        'gsettings-desktop-schemas'
+        'udisks2'
+        'power-profiles-daemon'
+        'xsettingsd'
         'inter-font'
         'ttf-dejavu'
         'ttf-jetbrains-mono'

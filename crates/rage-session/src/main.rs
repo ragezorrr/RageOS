@@ -16,7 +16,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use rage_proto::dbus::{SESSION_PATH, SESSION_SERVICE};
+use rage_proto::dbus::{SESSION_PATH, SESSION_SERVICE, SHELL_PATH, SHELL_SERVICE};
 use rage_sys::{
     dbus_clients::{system_bus, LogindManagerProxy},
     desktop_apps::{parse_desktop_entry, DesktopEntry},
@@ -90,15 +90,19 @@ impl SessionService {
 }
 
 /// Standard environment variables required for Wayland desktop integration.
-pub fn session_env_pairs() -> [(&'static str, &'static str); 7] {
+pub fn session_env_pairs() -> [(&'static str, &'static str); 11] {
     [
         ("XDG_CURRENT_DESKTOP", "RageOS"),
         ("XDG_SESSION_TYPE", "wayland"),
-        ("XDG_SESSION_DESKTOP", "rage"),
-        ("QT_QPA_PLATFORM", "wayland"),
+        ("XDG_SESSION_DESKTOP", "RageOS"),
+        ("QT_QPA_PLATFORM", "wayland;xcb"),
+        ("QT_QPA_PLATFORMTHEME", "xdgdesktopportal"),
         ("GDK_BACKEND", "wayland,x11"),
+        ("GTK_USE_PORTAL", "1"),
         ("MOZ_ENABLE_WAYLAND", "1"),
         ("ELECTRON_OZONE_PLATFORM_HINT", "auto"),
+        ("XCURSOR_THEME", "RageOS"),
+        ("XCURSOR_SIZE", "24"),
     ]
 }
 
@@ -106,6 +110,86 @@ fn export_session_env() {
     for (k, v) in session_env_pairs() {
         env::set_var(k, v);
     }
+}
+
+fn import_session_environment() {
+    let _ = Command::new("dbus-update-activation-environment")
+        .args(["--systemd", "--all"])
+        .status();
+    let mut keys: Vec<&str> = session_env_pairs().into_iter().map(|(k, _)| k).collect();
+    for extra in ["WAYLAND_DISPLAY", "DISPLAY", "SSH_AUTH_SOCK"] {
+        if env::var_os(extra).is_some() {
+            keys.push(extra);
+        }
+    }
+    let _ = Command::new("systemctl")
+        .arg("--user")
+        .arg("import-environment")
+        .args(&keys)
+        .status();
+}
+
+/// Parses `KEY=VALUE` lines emitted by `gnome-keyring-daemon --start`.
+pub fn parse_keyring_env_output(stdout: &str) -> Vec<(String, String)> {
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let (k, v) = trimmed.split_once('=')?;
+            let k = k.trim();
+            if k.is_empty() || !k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                return None;
+            }
+            Some((k.to_string(), v.trim().to_string()))
+        })
+        .collect()
+}
+
+fn start_secret_keyring() {
+    let Ok(output) = Command::new("gnome-keyring-daemon")
+        .args(["--start", "--components=secrets,pkcs11"])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    for (k, v) in parse_keyring_env_output(&text) {
+        if !v.is_empty() {
+            env::set_var(&k, &v);
+        }
+    }
+}
+
+fn query_xwayland_display(timeout: Duration) -> Option<String> {
+    let deadline = Instant::now() + timeout;
+    futures_lite::future::block_on(async move {
+        while Instant::now() < deadline {
+            if let Ok(conn) = zbus::Connection::session().await {
+                if let Ok(reply) = conn
+                    .call_method(
+                        Some(SHELL_SERVICE),
+                        SHELL_PATH,
+                        Some("org.rageos.Shell"),
+                        "GetXWaylandDisplay",
+                        &(),
+                    )
+                    .await
+                {
+                    if let Ok(disp) = reply.body().deserialize::<String>() {
+                        let trimmed = disp.trim();
+                        if !trimmed.is_empty() {
+                            return Some(trimmed.to_string());
+                        }
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        None
+    })
 }
 
 static TERM_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -246,6 +330,32 @@ const DAEMON_RESTART_MAX_BURST: usize = 10;
 const DAEMON_RESTART_WINDOW: Duration = Duration::from_secs(30);
 const DAEMON_RESTART_BACKOFF: Duration = Duration::from_secs(1);
 
+const COMPOSITOR_RESTART_MAX_BURST: usize = 3;
+const COMPOSITOR_RESTART_WINDOW: Duration = Duration::from_secs(30);
+const COMPOSITOR_RESTART_BACKOFF: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Default)]
+struct CompositorSupervisorState {
+    crash_times: VecDeque<Instant>,
+}
+
+impl CompositorSupervisorState {
+    fn record_crash(&mut self, now: Instant) -> bool {
+        while let Some(&front) = self.crash_times.front() {
+            if now.saturating_duration_since(front) > COMPOSITOR_RESTART_WINDOW {
+                self.crash_times.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.crash_times.len() >= COMPOSITOR_RESTART_MAX_BURST {
+            return false;
+        }
+        self.crash_times.push_back(now);
+        true
+    }
+}
+
 #[derive(Debug, Default)]
 struct DaemonSupervisorState {
     restart_times: VecDeque<Instant>,
@@ -368,26 +478,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map_err(|e| format!("Failed to start rage-compositor: {e}"))?;
 
     let mut systemd_target_started = false;
+    let mut last_wayland_socket: Option<String> = None;
     if let Some(socket) = wait_for_wayland_socket(&pre_sockets, Duration::from_secs(6)) {
         info!(%socket, "Compositor Wayland socket ready");
         env::set_var("WAYLAND_DISPLAY", &socket);
-        let _ = Command::new("dbus-update-activation-environment")
-            .args(["--systemd", "--all"])
-            .status();
-        let _ = Command::new("systemctl")
-            .args([
-                "--user",
-                "import-environment",
-                "WAYLAND_DISPLAY",
-                "XDG_CURRENT_DESKTOP",
-                "XDG_SESSION_TYPE",
-                "XDG_SESSION_DESKTOP",
-                "QT_QPA_PLATFORM",
-                "GDK_BACKEND",
-                "MOZ_ENABLE_WAYLAND",
-                "ELECTRON_OZONE_PLATFORM_HINT",
-            ])
-            .status();
+        last_wayland_socket = Some(socket);
+        if let Some(disp) = query_xwayland_display(Duration::from_millis(2500)) {
+            info!(%disp, "XWayland DISPLAY ready");
+            env::set_var("DISPLAY", disp);
+        }
+        start_secret_keyring();
+        import_session_environment();
         if systemd_user_available() {
             systemd_target_started = Command::new("systemctl")
                 .args(["--user", "start", "rageos-session.target"])
@@ -396,6 +497,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     } else {
         warn!("Timed out waiting for rage-compositor Wayland socket");
+        start_secret_keyring();
+        import_session_environment();
     }
 
     let daemons_managed_by_systemd = systemd_target_started
@@ -451,6 +554,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         });
     });
 
+    let mut compositor_supervisor = CompositorSupervisorState::default();
     loop {
         if exit_flag.load(Ordering::SeqCst) || TERM_REQUESTED.load(Ordering::SeqCst) {
             info!("Session exit requested; terminating compositor");
@@ -458,8 +562,44 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             break;
         }
         if let Some(status) = compositor.try_wait()? {
-            info!(?status, "Compositor exited; ending session");
-            break;
+            if status.success() || exit_flag.load(Ordering::SeqCst) || TERM_REQUESTED.load(Ordering::SeqCst) {
+                info!(?status, "Compositor exited cleanly; ending session");
+                break;
+            }
+            if !compositor_supervisor.record_crash(Instant::now()) {
+                warn!(?status, "rage-compositor exceeded crash restart limit; ending session");
+                break;
+            }
+            warn!(?status, "rage-compositor crashed unexpectedly; recovering session");
+            if let (Some(rt_dir), Some(old_sock)) = (env::var_os("XDG_RUNTIME_DIR"), last_wayland_socket.take()) {
+                let p = PathBuf::from(&rt_dir).join(&old_sock);
+                let _ = fs::remove_file(&p);
+                let _ = fs::remove_file(PathBuf::from(&rt_dir).join(format!("{old_sock}.lock")));
+            }
+            std::thread::sleep(COMPOSITOR_RESTART_BACKOFF);
+            let before_sockets = env::var_os("XDG_RUNTIME_DIR")
+                .map(|d| list_rage_sockets(&PathBuf::from(d)))
+                .unwrap_or_default();
+            match spawn_scoped_or_direct(CgroupSlice::Session, "rage-compositor", &[], |_| {}) {
+                Ok(new_comp) => {
+                    compositor = new_comp;
+                    if let Some(sock) = wait_for_wayland_socket(&before_sockets, Duration::from_secs(6)) {
+                        info!(%sock, "Recovered rage-compositor Wayland socket");
+                        env::set_var("WAYLAND_DISPLAY", &sock);
+                        last_wayland_socket = Some(sock);
+                        if let Some(disp) = query_xwayland_display(Duration::from_millis(2500)) {
+                            env::set_var("DISPLAY", disp);
+                        }
+                        import_session_environment();
+                    } else {
+                        warn!("Recovered compositor did not expose a Wayland socket in time");
+                    }
+                }
+                Err(err) => {
+                    warn!(?err, "Failed to respawn rage-compositor; ending session");
+                    break;
+                }
+            }
         }
         if !daemons_managed_by_systemd {
             if let Some(child) = fallback_daemons.as_mut() {
@@ -509,7 +649,36 @@ mod tests {
         let pairs = session_env_pairs();
         assert!(pairs.contains(&("XDG_CURRENT_DESKTOP", "RageOS")));
         assert!(pairs.contains(&("XDG_SESSION_TYPE", "wayland")));
+        assert!(pairs.contains(&("XDG_SESSION_DESKTOP", "RageOS")));
+        assert!(pairs.contains(&("QT_QPA_PLATFORM", "wayland;xcb")));
+        assert!(pairs.contains(&("GTK_USE_PORTAL", "1")));
+        assert!(pairs.contains(&("XCURSOR_THEME", "RageOS")));
         assert!(pairs.contains(&("ELECTRON_OZONE_PLATFORM_HINT", "auto")));
+    }
+
+    #[test]
+    fn parses_keyring_daemon_env_exports() {
+        let parsed = parse_keyring_env_output(
+            "SSH_AUTH_SOCK=/run/user/1000/keyring/ssh\nGNOME_KEYRING_CONTROL=/run/user/1000/keyring\n",
+        );
+        assert_eq!(
+            parsed,
+            vec![
+                ("SSH_AUTH_SOCK".into(), "/run/user/1000/keyring/ssh".into()),
+                ("GNOME_KEYRING_CONTROL".into(), "/run/user/1000/keyring".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn compositor_supervisor_restarts_within_burst_limit_and_resets_after_window() {
+        let mut sup = CompositorSupervisorState::default();
+        let t0 = Instant::now();
+        for i in 0..COMPOSITOR_RESTART_MAX_BURST {
+            assert!(sup.record_crash(t0 + Duration::from_secs(i as u64)));
+        }
+        assert!(!sup.record_crash(t0 + Duration::from_secs(5)));
+        assert!(sup.record_crash(t0 + COMPOSITOR_RESTART_WINDOW + Duration::from_secs(2)));
     }
 
     #[test]

@@ -56,7 +56,18 @@ use wayland_client::{
         wl_data_device, wl_data_device_manager::DndAction, wl_data_source, wl_keyboard, wl_output,
         wl_pointer, wl_seat, wl_shm, wl_surface,
     },
-    Connection, Proxy, QueueHandle,
+    Connection, Dispatch, Proxy, QueueHandle,
+};
+use wayland_protocols::wp::{
+    fractional_scale::v1::client::{
+        wp_fractional_scale_manager_v1::WpFractionalScaleManagerV1,
+        wp_fractional_scale_v1::{self, WpFractionalScaleV1},
+    },
+    text_input::zv3::client::{
+        zwp_text_input_manager_v3::ZwpTextInputManagerV3,
+        zwp_text_input_v3::{self, ZwpTextInputV3},
+    },
+    viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter},
 };
 
 use crate::{
@@ -64,9 +75,9 @@ use crate::{
     widgets::{
         collect_focusable_ids, context_menu_total_height, ctx_menu_disabled,
         draw_context_menu_items_hovered, draw_context_menu_shell, find_text_input_at,
-        find_text_input_text_by_id, handle_pointer_motion, handle_pointer_press,
-        handle_pointer_release, hit_test_context_menu, ActionValue, Rect, UiInteraction, Widget,
-        WidgetAction, WindowOp,
+        find_text_input_rect_by_id, find_text_input_text_by_id, handle_pointer_motion,
+        handle_pointer_press, handle_pointer_release, hit_test_context_menu, ActionValue, Rect,
+        UiInteraction, Widget, WidgetAction, WindowOp,
     },
 };
 
@@ -779,6 +790,7 @@ struct TextInputPopupState {
 
 struct ActiveContextPopup {
     popup: Popup,
+    viewport: Option<WpViewport>,
     buffers: [Option<Buffer>; 2],
     id: String,
     anchor: (i32, i32),
@@ -787,8 +799,33 @@ struct ActiveContextPopup {
     items: Vec<(String, bool)>,
     hovered_idx: Option<usize>,
     base_pixels: Option<Vec<u8>>,
-    base_theme_key: Option<(bool, bool)>,
+    base_theme_key: Option<(bool, bool, u16)>,
     configured: bool,
+}
+
+pub(crate) fn effective_scale_from(
+    fractional_120: Option<u32>,
+    integer_scale: i32,
+    has_viewport: bool,
+) -> f32 {
+    if has_viewport {
+        if let Some(s120) = fractional_120 {
+            return (s120 as f32 / 120.0).clamp(1.0, 4.0);
+        }
+    }
+    (integer_scale.max(1) as f32).clamp(1.0, 4.0)
+}
+
+pub(crate) fn compute_physical_buffer_size(
+    logical_w: u32,
+    logical_h: u32,
+    scale: f32,
+) -> (i32, i32, usize) {
+    let eff = scale.clamp(1.0, 4.0);
+    let phys_w = ((logical_w.max(1) as f32) * eff).round().max(1.0) as i32;
+    let phys_h = ((logical_h.max(1) as f32) * eff).round().max(1.0) as i32;
+    let needed = (phys_w as usize).saturating_mul(4).saturating_mul(phys_h as usize);
+    (phys_w, phys_h, needed)
 }
 
 const FRAME_CALLBACK_FALLBACK_MS: u64 = 120;
@@ -842,7 +879,22 @@ struct AppHost<A: RageApp> {
     popup_pool: SlotPool,
     buffers: [Option<Buffer>; 2],
     prev_frame_pixels: Vec<u8>,
+    scratch_frame_pixels: Vec<u8>,
     window: Window,
+    #[allow(dead_code)]
+    fractional_scale_mgr: Option<WpFractionalScaleManagerV1>,
+    viewporter: Option<WpViewporter>,
+    #[allow(dead_code)]
+    fractional_scale: Option<WpFractionalScaleV1>,
+    viewport: Option<WpViewport>,
+    fractional_scale_120: Option<u32>,
+    text_input_mgr: Option<ZwpTextInputManagerV3>,
+    text_input: Option<ZwpTextInputV3>,
+    text_input_enabled: bool,
+    ime_pending_commit: Option<String>,
+    ime_pending_delete: Option<(u32, u32)>,
+    #[allow(dead_code)]
+    ime_pending_preedit: Option<String>,
     active_popup: Option<ActiveContextPopup>,
     text_input_popup: Option<TextInputPopupState>,
     width: u32,
@@ -895,8 +947,23 @@ pub fn run_app<A: RageApp + 'static>(
     let xdg_shell = XdgShell::bind(&globals, &qh)?;
     let shm = Shm::bind(&globals, &qh)?;
     let data_device_manager = DataDeviceManagerState::bind(&globals, &qh).ok();
+    let fractional_scale_mgr = globals
+        .bind::<WpFractionalScaleManagerV1, _, _>(&qh, 1..=1, ())
+        .ok();
+    let viewporter = globals
+        .bind::<WpViewporter, _, _>(&qh, 1..=1, ())
+        .ok();
+    let text_input_mgr = globals
+        .bind::<ZwpTextInputManagerV3, _, _>(&qh, 1..=1, ())
+        .ok();
 
     let surface = compositor.create_surface(&qh);
+    let fractional_scale = fractional_scale_mgr
+        .as_ref()
+        .map(|m| m.get_fractional_scale(&surface, &qh, ()));
+    let viewport = viewporter
+        .as_ref()
+        .map(|v| v.get_viewport(&surface, &qh, ()));
     let window = xdg_shell.create_window(surface, WindowDecorations::None, &qh);
     window.set_title(app.title());
     window.set_app_id(app.app_id());
@@ -927,7 +994,19 @@ pub fn run_app<A: RageApp + 'static>(
         popup_pool,
         buffers: [None, None],
         prev_frame_pixels: Vec::new(),
+        scratch_frame_pixels: Vec::new(),
         window,
+        fractional_scale_mgr,
+        viewporter,
+        fractional_scale,
+        viewport,
+        fractional_scale_120: None,
+        text_input_mgr,
+        text_input: None,
+        text_input_enabled: false,
+        ime_pending_commit: None,
+        ime_pending_delete: None,
+        ime_pending_preedit: None,
         active_popup: None,
         text_input_popup: None,
         width: initial_width,
@@ -978,6 +1057,7 @@ pub fn run_app<A: RageApp + 'static>(
         );
         event_loop.dispatch(timeout, &mut host)?;
         host.flush_pending_clipboard(&qh, &conn);
+        host.sync_text_input_state();
         while let Ok(snap) = host.theme_rx.try_recv() {
             host.synced_theme = Some(snap.clone());
             host.app.on_theme_sync(snap);
@@ -989,6 +1069,7 @@ pub fn run_app<A: RageApp + 'static>(
             host.widgets_dirty = true;
         }
         host.flush_pending_clipboard(&qh, &conn);
+        host.sync_text_input_state();
         host.ui.now = Instant::now();
         let caret_now_active = host.ui.active_window
             && (host.ui.focused_input_id.is_some() || host.app.has_active_text_caret());
@@ -1115,8 +1196,18 @@ impl<A: RageApp + 'static> AppHost<A> {
         }
     }
 
+    fn effective_scale(&self) -> f32 {
+        effective_scale_from(
+            self.fractional_scale_120,
+            self.scale_factor,
+            self.viewport.is_some(),
+        )
+    }
+
     fn draw_active_popup(&mut self) {
         let theme = self.app.theme().clone();
+        let scale = self.effective_scale();
+        let has_global_vp = self.viewport.is_some();
         let Some(p) = &mut self.active_popup else {
             return;
         };
@@ -1125,8 +1216,14 @@ impl<A: RageApp + 'static> AppHost<A> {
         }
         let surf_w = (p.menu_w.ceil() as i32 + POPUP_SHADOW_PAD * 2).max(16);
         let surf_h = (p.menu_h.ceil() as i32 + POPUP_SHADOW_PAD * 2).max(16);
-        let stride = surf_w * 4;
-        let needed = (stride * surf_h) as usize;
+        let eff_scale = if p.viewport.is_some() && has_global_vp {
+            scale
+        } else {
+            (self.scale_factor.max(1) as f32).clamp(1.0, 4.0)
+        };
+        let (phys_w, phys_h, needed) =
+            compute_physical_buffer_size(surf_w as u32, surf_h as u32, eff_scale);
+        let stride = phys_w * 4;
         if self.popup_pool.len() < needed * 2 {
             let _ = self.popup_pool.resize(needed * 2);
         }
@@ -1155,7 +1252,7 @@ impl<A: RageApp + 'static> AppHost<A> {
                 };
                 let (buf, _) = self
                     .popup_pool
-                    .create_buffer(surf_w, surf_h, stride, wl_shm::Format::Argb8888)
+                    .create_buffer(phys_w, phys_h, stride, wl_shm::Format::Argb8888)
                     .expect("create popup shm buffer");
                 p.buffers[idx] = Some(buf);
                 idx
@@ -1165,16 +1262,18 @@ impl<A: RageApp + 'static> AppHost<A> {
             .popup_pool
             .canvas(p.buffers[slot].as_ref().expect("popup slot buffer"))
             .expect("acquired popup buffer canvas");
+        let scale_key = (eff_scale * 100.0).round() as u16;
         let theme_key = (
             matches!(theme.mode, rage_theme::ThemeMode::Dark),
             theme.geometry.continuous_corners,
+            scale_key,
         );
         if p.base_pixels.as_ref().is_none_or(|b| b.len() != needed)
             || p.base_theme_key != Some(theme_key)
         {
             let mut base = vec![0u8; needed];
             {
-                let mut base_canvas = Canvas::new(surf_w, surf_h, &mut base);
+                let mut base_canvas = Canvas::new_scaled(phys_w, phys_h, eff_scale, &mut base);
                 draw_context_menu_shell(
                     &mut base_canvas,
                     &theme,
@@ -1190,7 +1289,7 @@ impl<A: RageApp + 'static> AppHost<A> {
         if let Some(base) = &p.base_pixels {
             pixels.copy_from_slice(base);
         }
-        let mut canvas = Canvas::new(surf_w, surf_h, pixels);
+        let mut canvas = Canvas::new_scaled(phys_w, phys_h, eff_scale, pixels);
         draw_context_menu_items_hovered(
             &mut canvas,
             &mut self.fonts,
@@ -1202,7 +1301,12 @@ impl<A: RageApp + 'static> AppHost<A> {
             p.hovered_idx,
         );
         let surface = p.popup.wl_surface();
-        surface.damage_buffer(0, 0, surf_w, surf_h);
+        if let Some(vp) = &p.viewport {
+            vp.set_destination(surf_w, surf_h);
+        } else {
+            surface.set_buffer_scale(eff_scale.round().clamp(1.0, 4.0) as i32);
+        }
+        surface.damage_buffer(0, 0, phys_w, phys_h);
         if let Some(buf) = p.buffers[slot].as_ref() {
             let _ = buf.attach_to(surface);
         }
@@ -1212,6 +1316,9 @@ impl<A: RageApp + 'static> AppHost<A> {
     fn dismiss_active_popup(&mut self) -> bool {
         self.text_input_popup = None;
         if let Some(p) = self.active_popup.take() {
+            if let Some(vp) = p.viewport {
+                vp.destroy();
+            }
             if p.id != TEXT_INPUT_CTX_ID {
                 self.app.on_action(WidgetAction {
                     id: p.id,
@@ -1290,11 +1397,13 @@ impl<A: RageApp + 'static> AppHost<A> {
         let menu_w = rect.w.max(120.0);
         let menu_h = context_menu_total_height(&items).max(rect.h);
         let anchor = (rect.x.round() as i32, rect.y.round() as i32);
+        let scale_key = (self.effective_scale() * 100.0).round() as u16;
         let theme_key = {
             let t = self.app.theme();
             (
                 matches!(t.mode, rage_theme::ThemeMode::Dark),
                 t.geometry.continuous_corners,
+                scale_key,
             )
         };
         let unchanged = self.active_popup.as_ref().is_some_and(|p| {
@@ -1342,9 +1451,14 @@ impl<A: RageApp + 'static> AppHost<A> {
         if let (Some(seat), Some(serial)) = (&self.seat, self.last_press_serial) {
             popup.xdg_popup().grab(seat, serial);
         }
+        let popup_viewport = self
+            .viewporter
+            .as_ref()
+            .map(|v| v.get_viewport(popup.wl_surface(), qh, ()));
         popup.wl_surface().commit();
         self.active_popup = Some(ActiveContextPopup {
             popup,
+            viewport: popup_viewport,
             buffers: [None, None],
             id,
             anchor,
@@ -1366,8 +1480,9 @@ impl<A: RageApp + 'static> AppHost<A> {
         self.sync_context_popup(qh);
         let width = self.width.max(1);
         let height = self.height.max(1);
-        let stride = width as i32 * 4;
-        let needed = (stride * height as i32) as usize;
+        let scale = self.effective_scale();
+        let (phys_w, phys_h, needed) = compute_physical_buffer_size(width, height, scale);
+        let stride = phys_w * 4;
         if self.pool.len() < needed * 2 {
             let _ = self.pool.resize(needed * 2);
         }
@@ -1385,29 +1500,31 @@ impl<A: RageApp + 'static> AppHost<A> {
         } else if self.buffers[0].is_none() {
             let (b, _) = self
                 .pool
-                .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+                .create_buffer(phys_w, phys_h, stride, wl_shm::Format::Argb8888)
                 .expect("create primary shm buffer");
             self.buffers[0] = Some(b);
             0
         } else if self.buffers[1].is_none() {
             let (b, _) = self
                 .pool
-                .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+                .create_buffer(phys_w, phys_h, stride, wl_shm::Format::Argb8888)
                 .expect("create secondary shm buffer");
             self.buffers[1] = Some(b);
             1
         } else {
             let (b, _) = self
                 .pool
-                .create_buffer(width as i32, height as i32, stride, wl_shm::Format::Argb8888)
+                .create_buffer(phys_w, phys_h, stride, wl_shm::Format::Argb8888)
                 .expect("replace busy shm buffer");
             self.buffers[0] = Some(b);
             0
         };
 
-        let mut frame_pixels = vec![0u8; needed];
+        self.scratch_frame_pixels.resize(needed, 0);
+        self.scratch_frame_pixels.fill(0);
         let custom_drawn = {
-            let mut canvas = Canvas::new(width as i32, height as i32, &mut frame_pixels);
+            let mut canvas =
+                Canvas::new_scaled(phys_w, phys_h, scale, &mut self.scratch_frame_pixels);
             self.ui.now = Instant::now();
             self.app
                 .custom_draw(&mut canvas, &mut self.fonts, &self.ui, width as f32, height as f32)
@@ -1416,7 +1533,8 @@ impl<A: RageApp + 'static> AppHost<A> {
         if !custom_drawn {
             let theme = self.app.theme().clone();
             let palette = theme.palette();
-            let mut canvas = Canvas::new(width as i32, height as i32, &mut frame_pixels);
+            let mut canvas =
+                Canvas::new_scaled(phys_w, phys_h, scale, &mut self.scratch_frame_pixels);
             let win_radius = if self.maximized {
                 0.0
             } else {
@@ -1519,8 +1637,12 @@ impl<A: RageApp + 'static> AppHost<A> {
         }
 
         let first_frame = self.prev_frame_pixels.len() != needed;
-        let damage_rects =
-            compute_damage_rects(&self.prev_frame_pixels, &frame_pixels, width as i32, height as i32);
+        let damage_rects = compute_damage_rects(
+            &self.prev_frame_pixels,
+            &self.scratch_frame_pixels,
+            phys_w,
+            phys_h,
+        );
         if damage_rects.is_empty() && !first_frame {
             self.dirty = false;
             return;
@@ -1533,21 +1655,29 @@ impl<A: RageApp + 'static> AppHost<A> {
             .pool
             .canvas(buffer)
             .expect("free ping-pong buffer must yield writable canvas");
-        shm_pixels[..needed].copy_from_slice(&frame_pixels);
+        shm_pixels[..needed].copy_from_slice(&self.scratch_frame_pixels);
         if first_frame {
-            self.prev_frame_pixels = frame_pixels;
+            self.prev_frame_pixels.resize(needed, 0);
+            self.prev_frame_pixels
+                .copy_from_slice(&self.scratch_frame_pixels);
         } else {
             let stride_u = stride as usize;
             for &(_, ry, _, rh) in &damage_rects {
                 let start = (ry.max(0) as usize) * stride_u;
-                let end = (((ry + rh).min(height as i32)) as usize) * stride_u;
+                let end = (((ry + rh).min(phys_h)) as usize) * stride_u;
                 if start < end && end <= needed {
-                    self.prev_frame_pixels[start..end].copy_from_slice(&frame_pixels[start..end]);
+                    self.prev_frame_pixels[start..end]
+                        .copy_from_slice(&self.scratch_frame_pixels[start..end]);
                 }
             }
         }
 
         let surface = self.window.wl_surface();
+        if let Some(vp) = &self.viewport {
+            vp.set_destination(width as i32, height as i32);
+        } else {
+            surface.set_buffer_scale(scale.round().clamp(1.0, 4.0) as i32);
+        }
         for (rx, ry, rw, rh) in damage_rects {
             surface.damage_buffer(rx, ry, rw, rh);
         }
@@ -1664,7 +1794,11 @@ impl<A: RageApp + 'static> CompositorHandler for AppHost<A> {
             let clamped = new_factor.max(1);
             if self.scale_factor != clamped {
                 self.scale_factor = clamped;
-                self.ui.scale_factor = clamped;
+                if self.fractional_scale_120.is_none() || self.viewport.is_none() {
+                    self.buffers = [None, None];
+                    self.prev_frame_pixels.clear();
+                    self.ui.scale_factor = clamped;
+                }
                 self.dirty = true;
                 self.widgets_dirty = true;
             }
@@ -1762,6 +1896,7 @@ impl<A: RageApp + 'static> WindowHandler for AppHost<A> {
         }
         self.dirty = true;
         self.widgets_dirty = true;
+        self.sync_text_input_state();
         if self.first_configure {
             self.first_configure = false;
             self.draw(qh);
@@ -1777,6 +1912,12 @@ impl<A: RageApp + 'static> SeatHandler for AppHost<A> {
     fn new_seat(&mut self, _: &Connection, qh: &QueueHandle<Self>, seat: wl_seat::WlSeat) {
         if self.seat.is_none() {
             self.seat = Some(seat.clone());
+        }
+        if self.text_input.is_none() {
+            self.text_input = self
+                .text_input_mgr
+                .as_ref()
+                .map(|m| m.get_text_input(&seat, qh, ()));
         }
         if self.data_device.is_none() {
             if let Some(mgr) = &self.data_device_manager {
@@ -1794,6 +1935,12 @@ impl<A: RageApp + 'static> SeatHandler for AppHost<A> {
         capability: Capability,
     ) {
         self.seat = Some(seat.clone());
+        if self.text_input.is_none() {
+            self.text_input = self
+                .text_input_mgr
+                .as_ref()
+                .map(|m| m.get_text_input(&seat, qh, ()));
+        }
         if capability == Capability::Keyboard && self.keyboard.is_none() {
             self.keyboard = self
                 .seat_state
@@ -1836,6 +1983,35 @@ impl<A: RageApp + 'static> SeatHandler for AppHost<A> {
 }
 
 impl<A: RageApp + 'static> AppHost<A> {
+    fn sync_text_input_state(&mut self) {
+        let Some(ti) = &self.text_input else {
+            return;
+        };
+        let want_enable = self.ui.active_window
+            && (self.ui.focused_input_id.is_some() || self.app.has_active_text_caret());
+        if want_enable == self.text_input_enabled {
+            return;
+        }
+        if want_enable {
+            ti.enable();
+            let rect = self
+                .ui
+                .focused_input_id
+                .as_deref()
+                .and_then(|id| find_text_input_rect_by_id(&self.cached_widgets, id));
+            let (rx, ry, rw, rh) = rect
+                .map(|r| (r.x as i32, r.y as i32, (r.w as i32).max(1), (r.h as i32).max(20)))
+                .unwrap_or((0, 0, 1, 20));
+            ti.set_cursor_rectangle(rx, ry, rw, rh);
+            ti.commit();
+            self.text_input_enabled = true;
+        } else {
+            ti.disable();
+            ti.commit();
+            self.text_input_enabled = false;
+        }
+    }
+
     fn handle_key_press_event(&mut self, event: KeyEvent) {
         let sym = if self.ctrl_down {
             normalize_ctrl_keysym(event.keysym)
@@ -2603,6 +2779,143 @@ delegate_xdg_popup!(@<A: RageApp + 'static> AppHost<A>);
 delegate_xdg_window!(@<A: RageApp + 'static> AppHost<A>);
 delegate_registry!(@<A: RageApp + 'static> AppHost<A>);
 
+impl<A: RageApp + 'static> Dispatch<WpFractionalScaleManagerV1, ()> for AppHost<A> {
+    fn event(
+        _: &mut Self,
+        _: &WpFractionalScaleManagerV1,
+        _: <WpFractionalScaleManagerV1 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl<A: RageApp + 'static> Dispatch<ZwpTextInputManagerV3, ()> for AppHost<A> {
+    fn event(
+        _: &mut Self,
+        _: &ZwpTextInputManagerV3,
+        _: <ZwpTextInputManagerV3 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl<A: RageApp + 'static> Dispatch<ZwpTextInputV3, ()> for AppHost<A> {
+    fn event(
+        state: &mut Self,
+        ti: &ZwpTextInputV3,
+        event: <ZwpTextInputV3 as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        match event {
+            zwp_text_input_v3::Event::Enter { .. } => {
+                state.ime_pending_commit = None;
+                state.ime_pending_delete = None;
+                state.ime_pending_preedit = None;
+                state.text_input_enabled = false;
+                state.sync_text_input_state();
+            }
+            zwp_text_input_v3::Event::Leave { .. } => {
+                state.ime_pending_commit = None;
+                state.ime_pending_delete = None;
+                state.ime_pending_preedit = None;
+                state.text_input_enabled = false;
+            }
+            zwp_text_input_v3::Event::PreeditString { text, .. } => {
+                state.ime_pending_preedit = text;
+            }
+            zwp_text_input_v3::Event::CommitString { text } => {
+                state.ime_pending_commit = text;
+            }
+            zwp_text_input_v3::Event::DeleteSurroundingText {
+                before_length,
+                after_length,
+            } => {
+                state.ime_pending_delete = Some((before_length, after_length));
+            }
+            zwp_text_input_v3::Event::Done { .. } => {
+                let input_id = state.ui.focused_input_id.clone().unwrap_or_default();
+                let mut changed = false;
+                if let Some((before_len, _)) = state.ime_pending_delete.take() {
+                    for _ in 0..before_len.min(64) {
+                        state.app.on_text_input(&input_id, KeyInput::Backspace);
+                        changed = true;
+                    }
+                }
+                if let Some(txt) = state.ime_pending_commit.take() {
+                    for ch in txt.chars().filter(|c| !c.is_control()) {
+                        state.app.on_text_input(&input_id, KeyInput::Char(ch));
+                        changed = true;
+                    }
+                }
+                if changed {
+                    if state.ui.focused_input_id.is_some() || state.app.has_active_text_caret() {
+                        state.ui.reset_caret_blink();
+                        state.last_caret_visible = true;
+                    }
+                    state.dirty = true;
+                    state.widgets_dirty = true;
+                }
+                let _ = ti;
+            }
+            _ => {}
+        }
+    }
+}
+
+impl<A: RageApp + 'static> Dispatch<WpFractionalScaleV1, ()> for AppHost<A> {
+    fn event(
+        state: &mut Self,
+        _: &WpFractionalScaleV1,
+        event: wp_fractional_scale_v1::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wp_fractional_scale_v1::Event::PreferredScale { scale } = event {
+            let next = Some(scale.clamp(60, 480));
+            if state.fractional_scale_120 != next {
+                state.fractional_scale_120 = next;
+                state.ui.scale_factor =
+                    ((scale as f32 / 120.0).round() as i32).clamp(1, 4);
+                state.buffers = [None, None];
+                state.prev_frame_pixels.clear();
+                state.dirty = true;
+                state.widgets_dirty = true;
+            }
+        }
+    }
+}
+
+impl<A: RageApp + 'static> Dispatch<WpViewporter, ()> for AppHost<A> {
+    fn event(
+        _: &mut Self,
+        _: &WpViewporter,
+        _: <WpViewporter as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
+impl<A: RageApp + 'static> Dispatch<WpViewport, ()> for AppHost<A> {
+    fn event(
+        _: &mut Self,
+        _: &WpViewport,
+        _: <WpViewport as Proxy>::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+    }
+}
+
 fn detect_resize_edge(px: f32, py: f32, w: f32, h: f32) -> Option<ResizeEdge> {
     const M: f32 = 6.0;
     let left = px <= M;
@@ -2791,5 +3104,28 @@ mod tests {
             compute_damage_rects(&base, &multi, w, h),
             vec![(40, 10, 10, 2), (80, 100, 1, 1)]
         );
+    }
+
+    #[test]
+    fn hidpi_effective_scale_and_physical_buffer_sizes() {
+        // Without viewport, falls back to integer scale even if fractional_120 is present.
+        assert_eq!(effective_scale_from(Some(180), 2, false), 2.0);
+        // With viewport, supports exact 120-based fractional factors: 1.0x, 1.25x, 1.5x, 2.0x.
+        assert!((effective_scale_from(Some(120), 1, true) - 1.0).abs() < 1e-4);
+        assert!((effective_scale_from(Some(150), 1, true) - 1.25).abs() < 1e-4);
+        assert!((effective_scale_from(Some(180), 1, true) - 1.5).abs() < 1e-4);
+        assert!((effective_scale_from(Some(240), 1, true) - 2.0).abs() < 1e-4);
+
+        let (pw120, ph120, n120) = compute_physical_buffer_size(800, 600, 1.0);
+        assert_eq!((pw120, ph120, n120), (800, 600, 800 * 600 * 4));
+
+        let (pw150, ph150, n150) = compute_physical_buffer_size(800, 600, 1.25);
+        assert_eq!((pw150, ph150, n150), (1000, 750, 1000 * 750 * 4));
+
+        let (pw180, ph180, n180) = compute_physical_buffer_size(800, 600, 1.5);
+        assert_eq!((pw180, ph180, n180), (1200, 900, 1200 * 900 * 4));
+
+        let (pw240, ph240, n240) = compute_physical_buffer_size(800, 600, 2.0);
+        assert_eq!((pw240, ph240, n240), (1600, 1200, 1600 * 1200 * 4));
     }
 }

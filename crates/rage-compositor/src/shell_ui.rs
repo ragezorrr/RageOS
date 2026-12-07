@@ -998,41 +998,6 @@ fn draw_dock_slots_pass(
     MemoryRenderBuffer::from_slice(pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
 }
 
-/// Rasterizes Dock squircle icons with smooth raised-cosine magnification, bounce lift,
-/// `4x4` running dots, divider, and bubble tooltip with bottom triangle arrow
-/// into caller-owned `pixels` scratch storage.
-#[allow(clippy::too_many_arguments)]
-pub fn render_dock_buffer_into(
-    layout: &ShellLayout,
-    theme: &RageTheme,
-    fonts: &mut FontCache,
-    slots: &[DockSlot],
-    mag_ramp: f32,
-    mag_focus_x: f32,
-    hovered_idx: Option<usize>,
-    pressed_idx: Option<usize>,
-    bounce_lifts: &[f32],
-    dock_hidden_offset: f32,
-    dock_light_fg: bool,
-    pixels: &mut Vec<u8>,
-) -> MemoryRenderBuffer {
-    draw_dock_slots_pass(
-        layout,
-        theme,
-        fonts,
-        slots,
-        mag_ramp,
-        mag_focus_x,
-        hovered_idx,
-        pressed_idx,
-        bounce_lifts,
-        dock_hidden_offset,
-        dock_light_fg,
-        true,
-        pixels,
-    )
-}
-
 /// Rasterizes only the lightweight Dock overlay chrome (divider, running dots, pressed tint,
 /// and hover tooltip) so icons can be composited cleanly from GPU-cached textures.
 #[allow(clippy::too_many_arguments)]

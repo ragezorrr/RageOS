@@ -86,6 +86,125 @@ pub trait LogindManager {
     fn reboot(&self, interactive: bool) -> Result<()>;
     fn suspend(&self, interactive: bool) -> Result<()>;
     fn lock_sessions(&self) -> Result<()>;
+    fn inhibit(&self, what: &str, who: &str, why: &str, mode: &str) -> Result<zbus::zvariant::OwnedFd>;
+    fn get_session_by_pid(&self, pid: u32) -> Result<zbus::zvariant::OwnedObjectPath>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.login1.Session",
+    default_service = "org.freedesktop.login1"
+)]
+pub trait LogindSession {
+    #[zbus(signal)]
+    fn lock(&self) -> Result<()>;
+
+    #[zbus(signal)]
+    fn unlock(&self) -> Result<()>;
+
+    #[zbus(property)]
+    fn locked_hint(&self) -> Result<bool>;
+}
+
+#[proxy(
+    interface = "org.bluez.Device1",
+    default_service = "org.bluez"
+)]
+pub trait BluezDevice {
+    #[zbus(property)]
+    fn address(&self) -> Result<String>;
+
+    #[zbus(property)]
+    fn name(&self) -> Result<String>;
+
+    #[zbus(property)]
+    fn alias(&self) -> Result<String>;
+
+    #[zbus(property)]
+    fn icon(&self) -> Result<String>;
+
+    #[zbus(property)]
+    fn paired(&self) -> Result<bool>;
+
+    #[zbus(property)]
+    fn trusted(&self) -> Result<bool>;
+
+    #[zbus(property)]
+    fn set_trusted(&self, value: bool) -> Result<()>;
+
+    #[zbus(property)]
+    fn connected(&self) -> Result<bool>;
+
+    fn pair(&self) -> Result<()>;
+    fn connect(&self) -> Result<()>;
+    fn disconnect(&self) -> Result<()>;
+}
+
+#[proxy(
+    interface = "org.bluez.Battery1",
+    default_service = "org.bluez"
+)]
+pub trait BluezBattery {
+    #[zbus(property)]
+    fn percentage(&self) -> Result<u8>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.UDisks2.Manager",
+    default_service = "org.freedesktop.UDisks2",
+    default_path = "/org/freedesktop/UDisks2/Manager"
+)]
+pub trait UDisks2Manager {
+    fn get_block_devices(
+        &self,
+        options: HashMap<&str, zbus::zvariant::Value<'_>>,
+    ) -> Result<Vec<zbus::zvariant::OwnedObjectPath>>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.UDisks2.Block",
+    default_service = "org.freedesktop.UDisks2"
+)]
+pub trait UDisks2Block {
+    #[zbus(property)]
+    fn device(&self) -> Result<Vec<u8>>;
+
+    #[zbus(property)]
+    fn id_label(&self) -> Result<String>;
+
+    #[zbus(property)]
+    fn id_type(&self) -> Result<String>;
+
+    #[zbus(property)]
+    fn id_uuid(&self) -> Result<String>;
+
+    #[zbus(property)]
+    fn size(&self) -> Result<u64>;
+
+    #[zbus(property)]
+    fn drive(&self) -> Result<zbus::zvariant::OwnedObjectPath>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.UDisks2.Filesystem",
+    default_service = "org.freedesktop.UDisks2"
+)]
+pub trait UDisks2Filesystem {
+    fn mount(&self, options: HashMap<&str, zbus::zvariant::Value<'_>>) -> Result<String>;
+    fn unmount(&self, options: HashMap<&str, zbus::zvariant::Value<'_>>) -> Result<()>;
+}
+
+#[proxy(
+    interface = "org.freedesktop.UDisks2.Drive",
+    default_service = "org.freedesktop.UDisks2"
+)]
+pub trait UDisks2Drive {
+    #[zbus(property)]
+    fn removable(&self) -> Result<bool>;
+
+    #[zbus(property)]
+    fn model(&self) -> Result<String>;
+
+    fn eject(&self, options: HashMap<&str, zbus::zvariant::Value<'_>>) -> Result<()>;
 }
 
 #[proxy(

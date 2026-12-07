@@ -16,7 +16,6 @@ use smithay::{
         element::Kind,
         gles::{element::PixelShaderElement, GlesPixelProgram, Uniform},
     },
-    reexports::wayland_server::Resource,
     utils::{Logical, Rectangle, Size},
 };
 
@@ -308,7 +307,7 @@ pub struct DockSlot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DockWindowEntry {
-    pub key: u32,
+    pub key: u64,
     pub app_id: String,
     pub title: String,
     pub minimized: bool,
@@ -336,7 +335,7 @@ pub(crate) struct DockDragState {
 pub enum PopupAction {
     LaunchExec(String),
     FocusApp(String),
-    FocusWindow(u32),
+    FocusWindow(u64),
     MinimizeApp(String),
     QuitApp(String),
     TogglePinApp(String),
@@ -818,10 +817,13 @@ impl ShellLayout {
                     sum_h += 8.0;
                 }
                 sum_h += match ent {
-                    NcDisplayEntry::Single(idx) => history[*idx].card_h.max(62.0),
-                    NcDisplayEntry::CollapsedStack { indices, .. } => {
-                        history[indices[0]].card_h.max(62.0) + 10.0
+                    NcDisplayEntry::Single(idx) => {
+                        history.get(*idx).map_or(62.0, |h| h.card_h.max(62.0))
                     }
+                    NcDisplayEntry::CollapsedStack { indices, .. } => indices
+                        .first()
+                        .and_then(|&i| history.get(i))
+                        .map_or(72.0, |h| h.card_h.max(62.0) + 10.0),
                     NcDisplayEntry::GroupHeader { .. } => 26.0,
                 };
             }
@@ -865,13 +867,13 @@ pub struct ShellClickResult {
     pub tray_click: Option<TrayClickAction>,
     pub tray_menu_event: Option<(String, String, i32)>,
     pub tray_activate: Option<(String, String)>,
-    pub focus_window_key: Option<u32>,
-    pub close_window_key: Option<u32>,
+    pub focus_window_key: Option<u64>,
+    pub close_window_key: Option<u64>,
     pub switch_workspace: Option<usize>,
     pub open_overview: bool,
     pub toggle_show_desktop: bool,
     pub clipboard_select: Option<String>,
-    pub force_quit_window_key: Option<u32>,
+    pub force_quit_window_key: Option<u64>,
     pub wait_not_responding: bool,
     pub launch_args: Option<(String, Vec<String>)>,
 }
@@ -950,12 +952,7 @@ pub(super) fn sync_cached_shadow(
 }
 
 pub(crate) fn shadow_window_key(win: &smithay::desktop::Window) -> Option<u64> {
-    if let Some(tl) = win.toplevel() {
-        Some(tl.wl_surface().id().protocol_id() as u64)
-    } else {
-        win.x11_surface()
-            .map(|x| (1_u64 << 32) | (x.window_id() as u64))
-    }
+    crate::state::window_key(win)
 }
 
 pub(super) fn rects_overlap(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logical>) -> bool {

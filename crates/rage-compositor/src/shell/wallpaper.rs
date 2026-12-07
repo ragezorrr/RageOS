@@ -13,11 +13,11 @@ use smithay::{
                 surface::WaylandSurfaceRenderElement,
                 Kind,
             },
-            gles::GlesRenderer,
+            gles::{element::PixelShaderElement, GlesRenderer},
         },
     },
     desktop::space::SpaceRenderElements,
-    utils::{Physical, Point, Size, Transform},
+    utils::{Logical, Physical, Point, Size, Transform},
 };
 
 use super::{ActiveOverlay, ShellRenderElement, ShellState};
@@ -50,24 +50,42 @@ impl ShellState {
         self.backdrop_dirty = true;
         self.backdrop_content_dirty = false;
         self.backdrop_stale = false;
+        for view in self.outputs.values_mut() {
+            view.backdrop_dirty = true;
+            view.backdrop_content_dirty = false;
+            view.backdrop_stale = false;
+        }
     }
 
     pub fn mark_backdrop_content_dirty(&mut self) {
         if !self.backdrop_dirty {
             self.backdrop_content_dirty = true;
         }
+        for view in self.outputs.values_mut() {
+            if !view.backdrop_dirty {
+                view.backdrop_content_dirty = true;
+            }
+        }
     }
 
     pub fn mark_backdrop_stale(&mut self) {
         self.backdrop_stale = true;
         self.backdrop_tiers_valid = false;
+        for view in self.outputs.values_mut() {
+            view.backdrop_stale = true;
+            view.backdrop_tiers_valid = false;
+        }
     }
 
 
     pub(super) fn ensure_wallpaper_loaded(&mut self, theme: &RageTheme) {
         let is_dark = matches!(theme.mode, ThemeMode::Dark);
         let fill_idx = theme.prefs.wallpaper_fill.min(3);
-        let scale_pct = theme.prefs.display_scale_pct.clamp(100, 200);
+        let scale_pct = if self.active_output.is_empty() {
+            theme.prefs.display_scale_pct.clamp(100, 200)
+        } else {
+            (self.active_output_scale * 100.0).round().clamp(100.0, 400.0) as u16
+        };
         let floating = matches!(theme.shell.dock_style, DockStyle::Floating);
         let reduce_transparency = theme.prefs.reduce_transparency;
         let key = (
@@ -219,23 +237,90 @@ impl ShellState {
     }
 
     pub fn wallpaper_element(&self, renderer: &mut GlesRenderer) -> Option<ShellRenderElement> {
-        if let Some(buf) = &self.wallpaper_buf {
-            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                Point::from((0.0, 0.0)),
-                buf,
-                None,
-                None,
-                Some(self.output_size),
-                Kind::Unspecified,
-            ) {
-                return Some(ShellRenderElement::Ui(elem));
-            }
-        }
-        self.wallpaper_elem.clone().map(ShellRenderElement::Glass)
+        wallpaper_element_from_parts(
+            self.wallpaper_buf.as_ref(),
+            self.wallpaper_elem.as_ref(),
+            self.output_size,
+            renderer,
+        )
     }
 
+    /// Returns the wallpaper render element scoped to `output_name`.
+    pub fn wallpaper_element_for_output(
+        &self,
+        output_name: &str,
+        renderer: &mut GlesRenderer,
+    ) -> Option<ShellRenderElement> {
+        if output_name != self.active_output {
+            if let Some(view) = self.outputs.get(output_name) {
+                return wallpaper_element_from_parts(
+                    view.wallpaper_buf.as_ref(),
+                    view.wallpaper_elem.as_ref(),
+                    view.size,
+                    renderer,
+                );
+            }
+        }
+        self.wallpaper_element(renderer)
+    }
 
+    /// Synchronizes backdrop tracking flags for `output_name`.
+    pub fn sync_backdrop_tracking_flags_for_output(&mut self, output_name: &str) {
+        if output_name == self.active_output || !self.outputs.contains_key(output_name) {
+            self.sync_backdrop_tracking_flags();
+        } else {
+            self.with_output_view(output_name, |s| s.sync_backdrop_tracking_flags());
+        }
+    }
+
+    /// Returns `true` when `output_name`'s backdrop needs a Kawase FBO blur update.
+    pub fn will_update_backdrop_for_output(&mut self, output_name: &str) -> bool {
+        if output_name == self.active_output || !self.outputs.contains_key(output_name) {
+            self.will_update_backdrop()
+        } else {
+            self.with_output_view(output_name, |s| s.will_update_backdrop())
+        }
+    }
+
+    /// Renders offscreen backdrop blur textures scoped to `output_name`.
+    pub fn prepare_backdrop_for_output(
+        &mut self,
+        output_name: &str,
+        renderer: &mut GlesRenderer,
+        output_size: Size<i32, Physical>,
+        output_scale: f64,
+        window_elements: &[SpaceRenderElements<GlesRenderer, WaylandSurfaceRenderElement<GlesRenderer>>],
+    ) {
+        if output_name == self.active_output || !self.outputs.contains_key(output_name) {
+            self.prepare_backdrop(renderer, output_size, output_scale, window_elements);
+        } else {
+            self.with_output_view(output_name, |s| {
+                s.prepare_backdrop(renderer, output_size, output_scale, window_elements);
+            });
+        }
+    }
+}
+
+fn wallpaper_element_from_parts(
+    wallpaper_buf: Option<&MemoryRenderBuffer>,
+    wallpaper_elem: Option<&PixelShaderElement>,
+    output_size: Size<i32, Logical>,
+    renderer: &mut GlesRenderer,
+) -> Option<ShellRenderElement> {
+    if let Some(buf) = wallpaper_buf {
+        if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+            renderer,
+            Point::from((0.0, 0.0)),
+            buf,
+            None,
+            None,
+            Some(output_size),
+            Kind::Unspecified,
+        ) {
+            return Some(ShellRenderElement::Ui(elem));
+        }
+    }
+    wallpaper_elem.cloned().map(ShellRenderElement::Glass)
 }
 
 pub(super) fn analyze_wallpaper_top_strip(img: &PremulImage, strip_h: i32) -> (bool, bool) {

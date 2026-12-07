@@ -1,6 +1,9 @@
 use std::{
     collections::HashMap,
-    sync::{mpsc, Arc, Mutex},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        mpsc, Arc, Mutex,
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -13,16 +16,19 @@ use rage_theme::{
 };
 use rage_ui::{load_cached_icon, load_image_file, PremulImage};
 use smithay::{
-    backend::renderer::{
-        element::{
-            surface::WaylandSurfaceRenderElement,
-            texture::{TextureBuffer, TextureRenderElement},
-            utils::RescaleRenderElement,
-            AsRenderElements, Kind,
+    backend::{
+        allocator::dmabuf::Dmabuf,
+        renderer::{
+            element::{
+                surface::WaylandSurfaceRenderElement,
+                texture::{TextureBuffer, TextureRenderElement},
+                utils::RescaleRenderElement,
+                AsRenderElements, Kind,
+            },
+            gles::{GlesRenderer, GlesTexture},
+            utils::{with_renderer_surface_state, CommitCounter},
+            Renderer,
         },
-        gles::{GlesRenderer, GlesTexture},
-        utils::{with_renderer_surface_state, CommitCounter},
-        Renderer,
     },
     desktop::{PopupManager, Space, Window},
     input::{pointer::CursorImageStatus, Seat, SeatState},
@@ -33,13 +39,17 @@ use smithay::{
     },
     utils::{Clock, Logical, Monotonic, Point, Rectangle, Scale},
     wayland::{
-        compositor::{CompositorClientState, CompositorState},
+        compositor::{with_states, CompositorClientState, CompositorState},
         cursor_shape::CursorShapeManagerState,
+        dmabuf::ImportNotifier,
         drm_syncobj::{DrmSyncPointSource, DrmSyncobjState},
+        foreign_toplevel_list::ForeignToplevelListState,
         fractional_scale::FractionalScaleManagerState,
         idle_inhibit::IdleInhibitManagerState,
+        input_method::InputMethodManagerState,
         output::OutputManagerState,
         pointer_constraints::PointerConstraintsState,
+        pointer_gestures::PointerGesturesState,
         presentation::PresentationState,
         relative_pointer::RelativePointerManagerState,
         selection::{
@@ -47,7 +57,10 @@ use smithay::{
             primary_selection::PrimarySelectionState,
             wlr_data_control::DataControlState,
         },
-        session_lock::SessionLockManagerState,
+        tablet_manager::TabletManagerState,
+        text_input::TextInputManagerState,
+        virtual_keyboard::VirtualKeyboardManagerState,
+        session_lock::{LockSurface, SessionLockManagerState},
         shell::{
             wlr_layer::WlrLayerShellState,
             xdg::{decoration::XdgDecorationState, ShellClient, XdgShellState},
@@ -58,6 +71,35 @@ use smithay::{
         xdg_activation::XdgActivationState,
     },
 };
+
+struct WindowIdMarker(u64);
+static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Returns a globally unique, client-independent compositor ID (`u64`) for a `WlSurface`.
+pub(crate) fn surface_window_id(surface: &WlSurface) -> u64 {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get_or_insert_threadsafe(|| {
+                WindowIdMarker(NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed))
+            })
+            .0
+    })
+}
+
+/// Returns a globally unique ID for an `X11Surface` in a disjoint high-bit namespace.
+pub(crate) fn x11_window_id(x11: &smithay::xwayland::X11Surface) -> u64 {
+    (1_u64 << 63) | u64::from(x11.window_id())
+}
+
+/// Returns the unified collision-free compositor key for either a Wayland or X11 window.
+pub(crate) fn window_key(w: &Window) -> Option<u64> {
+    if let Some(tl) = w.toplevel() {
+        Some(surface_window_id(tl.wl_surface()))
+    } else {
+        w.x11_surface().map(x11_window_id)
+    }
+}
 
 use crate::shell::{PopupAction, PopupMenuItem, ShellState, TrayClickAction, TrayItem};
 
@@ -79,8 +121,15 @@ impl ClientData for ClientState {
 
 type WorkspaceHiddenMap = HashMap<usize, Vec<(Window, Point<i32, Logical>)>>;
 type MaximizedGeom = (Point<i32, Logical>, smithay::utils::Size<i32, Logical>);
-type MaximizedGeomMap = HashMap<u32, MaximizedGeom>;
+type MaximizedGeomMap = HashMap<u64, MaximizedGeom>;
 type FullscreenWindowState = (Window, Point<i32, Logical>, smithay::utils::Size<i32, Logical>);
+
+pub struct ScreenshotCompleted {
+    pub path: String,
+    pub saved: bool,
+    pub save_target: crate::shell::ScreenshotSaveTarget,
+    pub suppress_preview_card: bool,
+}
 
 /// Pending or active open transition triggered when a new window commits its first buffer.
 #[derive(Clone)]
@@ -210,7 +259,7 @@ pub struct RageState {
     pub geom_anims: Vec<WindowGeomAnim>,
     pub workspace_slide: Option<WorkspaceSlideAnim>,
     pub active_workspace: usize,
-    pub window_workspaces: HashMap<u32, usize>,
+    pub window_workspaces: HashMap<u64, usize>,
     pub workspace_hidden: WorkspaceHiddenMap,
     pub show_desktop_saved: Vec<(Window, Point<i32, Logical>)>,
     pub gesture_fingers: u32,
@@ -219,10 +268,12 @@ pub struct RageState {
     pub clipboard_tx: mpsc::Sender<String>,
     clipboard_rx: mpsc::Receiver<String>,
     pub compositor_clipboard_payload: Option<String>,
-    pub pending_pings: Vec<(ShellClient, u32, Option<i32>, String, Instant)>,
+    pub pending_pings: Vec<(ShellClient, u64, Option<i32>, String, Instant)>,
     pub last_ping_sweep: Instant,
     pub session_lock_manager_state: SessionLockManagerState,
     pub session_locked: bool,
+    pub ext_lock_active: bool,
+    pub lock_surfaces: HashMap<String, LockSurface>,
     pub shm_state: ShmState,
     #[allow(dead_code)]
     pub output_manager_state: OutputManagerState,
@@ -240,15 +291,16 @@ pub struct RageState {
     pub cursor_dirty: bool,
     pub greeter_mode: bool,
     pub greeter_child: Option<std::process::Child>,
-    pub fullscreen_window: Option<FullscreenWindowState>,
-    pub ssd_wayland_windows: std::collections::HashSet<u32>,
+    pub fullscreen_windows: std::collections::HashMap<String, FullscreenWindowState>,
+    pub ssd_wayland_windows: std::collections::HashSet<u64>,
     pub ssd_cache: crate::ssd::SsdTitlebarCache,
     pub ssd_fonts: rage_ui::FontCache,
     pub ssd_hovered: Option<crate::ssd::SsdHoverState>,
     pub last_ssd_click: Option<(u64, Instant, Point<f64, Logical>)>,
     pub pre_maximize_geom: MaximizedGeomMap,
-    pub pre_minimize_loc: std::collections::HashMap<u32, Point<i32, Logical>>,
+    pub pre_minimize_loc: std::collections::HashMap<u64, Point<i32, Logical>>,
     pub dmabuf_state: smithay::wayland::dmabuf::DmabufState,
+    pub pending_dmabuf_imports: Vec<(Dmabuf, ImportNotifier)>,
     #[allow(dead_code)]
     pub presentation_state: PresentationState,
     pub clock: Clock<Monotonic>,
@@ -256,11 +308,29 @@ pub struct RageState {
     pub pointer_constraints_state: PointerConstraintsState,
     #[allow(dead_code)]
     pub relative_pointer_manager_state: RelativePointerManagerState,
+    pub foreign_toplevel_list_state: ForeignToplevelListState,
+    pub foreign_toplevel_handles: crate::protocols::ForeignToplevelCache,
+    pub surface_tearing_async: std::collections::HashMap<u64, bool>,
+    pub wlr_output_mgr: crate::protocols::WlrOutputManagementState,
+    pub screencast: crate::screencast::ScreenCastManager,
+    #[allow(dead_code)]
+    pub tablet_manager_state: TabletManagerState,
+    #[allow(dead_code)]
+    pub pointer_gestures_state: PointerGesturesState,
+    #[allow(dead_code)]
+    pub text_input_manager_state: TextInputManagerState,
+    #[allow(dead_code)]
+    pub input_method_manager_state: InputMethodManagerState,
+    #[allow(dead_code)]
+    pub virtual_keyboard_manager_state: VirtualKeyboardManagerState,
     pub drm_syncobj_state: Option<DrmSyncobjState>,
     pub pending_syncobj_sources: Vec<(WlSurface, DrmSyncPointSource)>,
     pub xwayland_shell_state: smithay::wayland::xwayland_shell::XWaylandShellState,
     pub xwm: Option<smithay::xwayland::X11Wm>,
     pub xwayland_display: Option<u32>,
+    pub xwayland_display_shared: Arc<Mutex<Option<u32>>>,
+    pub xwayland_dead: bool,
+    pub override_redirect_windows: Vec<(Window, Point<i32, Logical>)>,
     pub xwayland_loop_handle: Option<calloop::LoopHandle<'static, Self>>,
     theme_rx: mpsc::Receiver<ThemeSnapshot>,
     notif_rx: mpsc::Receiver<NotificationEvent>,
@@ -271,8 +341,12 @@ pub struct RageState {
     shell_cmd_rx: mpsc::Receiver<ShellDbusCommand>,
     screenshot_status: Arc<Mutex<ScreenshotStatus>>,
     sleep_lock_rx: mpsc::Receiver<()>,
+    sleep_lock_ack_tx: mpsc::Sender<()>,
+    pub pending_sleep_lock_ack: bool,
     pending_screenshot: Option<PendingScreenshot>,
-    pending_display_mode: Option<(i32, i32)>,
+    screenshot_done_tx: mpsc::Sender<ScreenshotCompleted>,
+    screenshot_done_rx: mpsc::Receiver<ScreenshotCompleted>,
+    pub pending_display_mode: Option<(i32, i32)>,
     screenshot_hidden_windows: Vec<(Window, Point<i32, Logical>)>,
     pub screenshot_dnd_path: Option<std::path::PathBuf>,
     polkit_rx: mpsc::Receiver<PolkitEvent>,
@@ -323,6 +397,14 @@ enum ShellDbusCommand {
     ShowWifiPasswordModal {
         ssid: String,
         security: String,
+    },
+    StartScreenCast {
+        target_name: String,
+        reply_tx: mpsc::Sender<(String, u32)>,
+    },
+    StopScreenCast {
+        stream_id: String,
+        reply_tx: mpsc::Sender<bool>,
     },
 }
 
@@ -377,6 +459,16 @@ impl RageState {
         let pointer_constraints_state = PointerConstraintsState::new::<Self>(&display_handle);
         let relative_pointer_manager_state =
             RelativePointerManagerState::new::<Self>(&display_handle);
+        let foreign_toplevel_list_state = ForeignToplevelListState::new::<Self>(&display_handle);
+        let tablet_manager_state = TabletManagerState::new::<Self>(&display_handle);
+        let pointer_gestures_state = PointerGesturesState::new::<Self>(&display_handle);
+        let text_input_manager_state = TextInputManagerState::new::<Self>(&display_handle);
+        let input_method_manager_state =
+            InputMethodManagerState::new::<Self, _>(&display_handle, |_| true);
+        let virtual_keyboard_manager_state =
+            VirtualKeyboardManagerState::new::<Self, _>(&display_handle, |_| true);
+        Self::init_extra_protocol_globals(&display_handle);
+        Self::init_capture_protocol_globals(&display_handle);
         let xwayland_shell_state =
             smithay::wayland::xwayland_shell::XWaylandShellState::new::<Self>(&display_handle);
         let theme_rx = spawn_theme_sync(wake.clone());
@@ -387,8 +479,15 @@ impl RageState {
             state: "idle".into(),
             path: String::new(),
         }));
-        let shell_cmd_rx = spawn_shell_dbus_service(screenshot_status.clone(), wake.clone());
-        let sleep_lock_rx = spawn_logind_sleep_lock_watcher(wake.clone());
+        let xwayland_display_shared = Arc::new(Mutex::new(None));
+        let shell_cmd_rx = spawn_shell_dbus_service(
+            screenshot_status.clone(),
+            xwayland_display_shared.clone(),
+            wake.clone(),
+        );
+        let (sleep_lock_ack_tx, sleep_lock_ack_rx) = mpsc::channel();
+        let sleep_lock_rx = spawn_logind_sleep_lock_watcher(wake.clone(), sleep_lock_ack_rx);
+        let (screenshot_done_tx, screenshot_done_rx) = mpsc::channel();
         let polkit_rx = spawn_polkit_sync(wake.clone());
         let (polkit_result_tx, polkit_result_rx) = mpsc::channel();
         let (clipboard_tx, clipboard_rx) = mpsc::channel();
@@ -437,6 +536,8 @@ impl RageState {
             last_ping_sweep: Instant::now(),
             session_lock_manager_state,
             session_locked: false,
+            ext_lock_active: false,
+            lock_surfaces: HashMap::new(),
             shm_state,
             output_manager_state,
             seat_state,
@@ -453,7 +554,7 @@ impl RageState {
             cursor_dirty: true,
             greeter_mode: std::env::var_os("RAGE_GREETER").is_some(),
             greeter_child: None,
-            fullscreen_window: None,
+            fullscreen_windows: std::collections::HashMap::new(),
             ssd_wayland_windows: std::collections::HashSet::new(),
             ssd_cache: crate::ssd::SsdTitlebarCache::default(),
             ssd_fonts: rage_ui::FontCache::new(),
@@ -462,15 +563,29 @@ impl RageState {
             pre_maximize_geom: std::collections::HashMap::new(),
             pre_minimize_loc: std::collections::HashMap::new(),
             dmabuf_state,
+            pending_dmabuf_imports: Vec::new(),
             presentation_state,
             clock,
             pointer_constraints_state,
             relative_pointer_manager_state,
+            foreign_toplevel_list_state,
+            foreign_toplevel_handles: std::collections::HashMap::new(),
+            surface_tearing_async: std::collections::HashMap::new(),
+            wlr_output_mgr: crate::protocols::WlrOutputManagementState::default(),
+            screencast: crate::screencast::ScreenCastManager::default(),
+            tablet_manager_state,
+            pointer_gestures_state,
+            text_input_manager_state,
+            input_method_manager_state,
+            virtual_keyboard_manager_state,
             drm_syncobj_state: None,
             pending_syncobj_sources: Vec::new(),
             xwayland_shell_state,
             xwm: None,
             xwayland_display: None,
+            xwayland_display_shared,
+            xwayland_dead: false,
+            override_redirect_windows: Vec::new(),
             xwayland_loop_handle: None,
             theme_rx,
             notif_rx,
@@ -481,7 +596,11 @@ impl RageState {
             shell_cmd_rx,
             screenshot_status,
             sleep_lock_rx,
+            sleep_lock_ack_tx,
+            pending_sleep_lock_ack: false,
             pending_screenshot: None,
+            screenshot_done_tx,
+            screenshot_done_rx,
             pending_display_mode: None,
             screenshot_hidden_windows: Vec::new(),
             screenshot_dnd_path: None,
@@ -662,6 +781,43 @@ impl RageState {
                 ShellDbusCommand::ShowWifiPasswordModal { ssid, security } => {
                     self.shell.open_wifi_password_modal(ssid, security, None);
                 }
+                ShellDbusCommand::StartScreenCast {
+                    target_name,
+                    reply_tx,
+                } => {
+                    let target_out = if target_name.is_empty() {
+                        self.primary_output()
+                    } else {
+                        self.space
+                            .outputs()
+                            .find(|o| o.name() == target_name)
+                            .cloned()
+                            .or_else(|| self.primary_output())
+                    };
+                    let out_name = target_out
+                        .as_ref()
+                        .map(|o| o.name())
+                        .unwrap_or_else(|| target_name.clone());
+                    let mode_sz = target_out
+                        .as_ref()
+                        .and_then(|o| o.current_mode().map(|m| m.size))
+                        .unwrap_or_else(|| (1920, 1080).into());
+                    let res = self
+                        .screencast
+                        .start_stream(out_name, mode_sz.w as u32, mode_sz.h as u32)
+                        .unwrap_or_else(|err| {
+                            tracing::warn!(%err, "StartScreenCast failed");
+                            (String::new(), 0)
+                        });
+                    let _ = reply_tx.send(res);
+                }
+                ShellDbusCommand::StopScreenCast {
+                    stream_id,
+                    reply_tx,
+                } => {
+                    let stopped = self.screencast.stop_stream(&stream_id);
+                    let _ = reply_tx.send(stopped);
+                }
             }
         }
         // Exit greeter compositor immediately once rage-greeter finishes authenticating with greetd
@@ -671,10 +827,39 @@ impl RageState {
                 self.should_exit = true;
             }
         }
+        // Complete background screenshot jobs (show preview/OSD once async PNG write finishes).
+        while let Ok(done) = self.screenshot_done_rx.try_recv() {
+            self.set_screenshot_status(
+                if done.saved { "saved" } else { "failed" },
+                done.path.clone(),
+            );
+            if done.saved && !done.suppress_preview_card {
+                match done.save_target {
+                    crate::shell::ScreenshotSaveTarget::ClipboardOnly => {
+                        self.shell.show_osd(
+                            rage_ui::IconKind::Screenshot,
+                            "Copied to Clipboard",
+                            None,
+                        );
+                    }
+                    crate::shell::ScreenshotSaveTarget::FileAndClipboard => {
+                        self.shell
+                            .show_screenshot_preview(std::path::PathBuf::from(&done.path), true);
+                    }
+                    crate::shell::ScreenshotSaveTarget::FileOnly => {
+                        self.shell
+                            .show_screenshot_preview(std::path::PathBuf::from(&done.path), false);
+                    }
+                }
+            }
+        }
         // Lock immediately when logind announces PrepareForSleep or Session.Lock
-        if self.sleep_lock_rx.try_recv().is_ok() && !self.session_locked {
-            self.shell.toggle_overlay(crate::shell::ActiveOverlay::LockScreen);
-            self.set_session_locked(true);
+        if self.sleep_lock_rx.try_recv().is_ok() {
+            if !self.session_locked {
+                self.shell.toggle_overlay(crate::shell::ActiveOverlay::LockScreen);
+                self.set_session_locked(true);
+            }
+            self.pending_sleep_lock_ack = true;
         }
         while let Ok(ev) = self.polkit_rx.try_recv() {
             match ev {
@@ -817,7 +1002,257 @@ impl RageState {
         }
     }
 
-    /// Returns true if the compositor is in greeter mode or an active top-most fullscreen window is mapped.
+    /// Returns the union pointer bounding box across all mapped outputs.
+    pub fn space_pointer_bounds(&self) -> (f64, f64, f64, f64) {
+        let mut iter = self
+            .space
+            .outputs()
+            .filter_map(|o| self.space.output_geometry(o));
+        if let Some(first) = iter.next() {
+            let mut min_x = first.loc.x;
+            let mut min_y = first.loc.y;
+            let mut max_x = first.loc.x + first.size.w;
+            let mut max_y = first.loc.y + first.size.h;
+            for g in iter {
+                min_x = min_x.min(g.loc.x);
+                min_y = min_y.min(g.loc.y);
+                max_x = max_x.max(g.loc.x + g.size.w);
+                max_y = max_y.max(g.loc.y + g.size.h);
+            }
+            (
+                min_x as f64,
+                min_y as f64,
+                (max_x - 1).max(min_x) as f64,
+                (max_y - 1).max(min_y) as f64,
+            )
+        } else {
+            (
+                0.0,
+                0.0,
+                (self.shell.output_size.w - 1).max(0) as f64,
+                (self.shell.output_size.h - 1).max(0) as f64,
+            )
+        }
+    }
+
+    /// Returns the primary (or active) mapped output if any exists.
+    pub fn primary_output(&self) -> Option<smithay::output::Output> {
+        if !self.shell.active_output.is_empty() {
+            if let Some(o) = self
+                .space
+                .outputs()
+                .find(|o| o.name() == self.shell.active_output)
+            {
+                return Some(o.clone());
+            }
+        }
+        self.space
+            .outputs()
+            .find(|o| {
+                self.space
+                    .output_geometry(o)
+                    .is_some_and(|g| g.loc == (0, 0).into())
+            })
+            .or_else(|| self.space.outputs().next())
+            .cloned()
+    }
+
+    /// Returns the output containing `pos` in global space coordinates, falling back to `primary_output`.
+    pub fn output_at_point(&self, pos: Point<f64, Logical>) -> Option<smithay::output::Output> {
+        let px = pos.x.floor() as i32;
+        let py = pos.y.floor() as i32;
+        self.space
+            .outputs()
+            .find(|o| {
+                self.space.output_geometry(o).is_some_and(|g| {
+                    px >= g.loc.x
+                        && px < g.loc.x + g.size.w
+                        && py >= g.loc.y
+                        && py < g.loc.y + g.size.h
+                })
+            })
+            .cloned()
+            .or_else(|| self.primary_output())
+    }
+
+    /// Returns the output hosting `window` (by center point, mapped overlap, or active/primary fallback).
+    pub fn output_for_window(&self, window: &Window) -> Option<smithay::output::Output> {
+        if let Some(geo) = self.space.element_geometry(window) {
+            let cx = geo.loc.x + geo.size.w / 2;
+            let cy = geo.loc.y + geo.size.h / 2;
+            if let Some(o) = self.space.outputs().find(|o| {
+                self.space.output_geometry(o).is_some_and(|g| {
+                    cx >= g.loc.x
+                        && cx < g.loc.x + g.size.w
+                        && cy >= g.loc.y
+                        && cy < g.loc.y + g.size.h
+                })
+            }) {
+                return Some(o.clone());
+            }
+        }
+        self.space
+            .outputs_for_element(window)
+            .into_iter()
+            .next()
+            .or_else(|| self.output_at_point(self.pointer_location))
+    }
+
+    /// Returns the output currently hosting `surface`.
+    pub fn output_for_surface(&self, surface: &WlSurface) -> Option<smithay::output::Output> {
+        self.space
+            .elements()
+            .find(|w| w.wl_surface().is_some_and(|s| s.as_ref() == surface))
+            .and_then(|w| self.output_for_window(w))
+            .or_else(|| self.output_at_point(self.pointer_location))
+    }
+
+    /// Returns the global origin `(loc.x, loc.y)` of the currently active shell output.
+    pub fn active_output_origin(&self) -> Point<i32, Logical> {
+        self.primary_output()
+            .and_then(|o| self.space.output_geometry(&o))
+            .map(|g| g.loc)
+            .unwrap_or_default()
+    }
+
+    /// Converts a global compositor space coordinate into `active_output`-local coordinates.
+    pub fn shell_local_point(&self, pos: Point<f64, Logical>) -> Point<f64, Logical> {
+        let origin = self.active_output_origin();
+        Point::from((pos.x - origin.x as f64, pos.y - origin.y as f64))
+    }
+
+    /// Switches `shell.active_output` when the pointer crosses onto a different monitor.
+    pub fn maybe_switch_active_output_at(&mut self, pos: Point<f64, Logical>, allow_switch: bool) {
+        if !allow_switch {
+            return;
+        }
+        if let Some(out) = self.output_at_point(pos) {
+            let name = out.name();
+            if !self.shell.active_output.is_empty() && self.shell.active_output != name {
+                let _ = self.shell.set_active_output(&name, &self.theme);
+            }
+        }
+    }
+
+    /// Computes usable desktop work area for `output`, accounting for TopBar, active-output Dock,
+    /// and any `zwlr_layer_shell_v1` exclusive zones.
+    pub fn work_area_for_output(
+        &self,
+        output: &smithay::output::Output,
+    ) -> Rectangle<i32, Logical> {
+        let geo = self
+            .space
+            .output_geometry(output)
+            .unwrap_or_else(|| Rectangle::from_size(self.shell.output_size));
+        let out_w = geo.size.w.max(640);
+        let out_h = geo.size.h.max(480);
+        let top = self.theme.shell.topbar_height;
+        let has_dock = !self.shell.dock_auto_hide
+            && (self.shell.active_output.is_empty() || output.name() == self.shell.active_output);
+        let bottom_reserve = if has_dock {
+            self.theme.shell.dock_height + self.theme.shell.dock_bottom_margin + 8
+        } else {
+            8
+        };
+        let work_h = (out_h - top - bottom_reserve).max(240);
+        let mut work = Rectangle::new((geo.loc.x, geo.loc.y + top).into(), (out_w, work_h).into());
+        let zone = smithay::desktop::layer_map_for_output(output).non_exclusive_zone();
+        if zone.size.w > 0 && zone.size.h > 0 {
+            let zx0 = geo.loc.x + zone.loc.x;
+            let zy0 = geo.loc.y + zone.loc.y;
+            let zx1 = zx0 + zone.size.w;
+            let zy1 = zy0 + zone.size.h;
+            let x0 = work.loc.x.max(zx0);
+            let y0 = work.loc.y.max(zy0);
+            let x1 = (work.loc.x + work.size.w).min(zx1);
+            let y1 = (work.loc.y + work.size.h).min(zy1);
+            if x1 > x0 && y1 > y0 {
+                work = Rectangle::new((x0, y0).into(), (x1 - x0, y1 - y0).into());
+            }
+        }
+        work
+    }
+
+    /// Renders `zwlr_layer_shell_v1` surfaces on `output` matching `layers` in front-to-back order.
+    pub fn build_layer_elements(
+        &self,
+        renderer: &mut GlesRenderer,
+        output: &smithay::output::Output,
+        out_scale: f64,
+        layers: &[smithay::wayland::shell::wlr_layer::Layer],
+    ) -> Vec<WaylandSurfaceRenderElement<GlesRenderer>> {
+        let map = smithay::desktop::layer_map_for_output(output);
+        let mut out = Vec::new();
+        for layer_kind in layers {
+            for layer in map.layers_on(*layer_kind).rev() {
+                if let Some(geo) = map.layer_geometry(layer) {
+                    let elems = AsRenderElements::<GlesRenderer>::render_elements::<
+                        WaylandSurfaceRenderElement<GlesRenderer>,
+                    >(
+                        layer,
+                        renderer,
+                        geo.loc.to_physical_precise_round(out_scale),
+                        Scale::from(out_scale),
+                        1.0,
+                    );
+                    out.extend(elems);
+                }
+            }
+        }
+        out
+    }
+
+    fn active_output_or_primary_name(&self) -> String {
+        if !self.shell.active_output.is_empty() {
+            return self.shell.active_output.clone();
+        }
+        self.primary_output()
+            .map(|o| o.name())
+            .unwrap_or_else(|| "default".to_string())
+    }
+
+    fn is_window_modal_child_of(&self, child: &Window, parent: &Window) -> bool {
+        if let (Some(c_tl), Some(p_wl)) = (child.toplevel(), parent.wl_surface()) {
+            if c_tl.parent().is_some_and(|p| p == *p_wl) {
+                return true;
+            }
+        }
+        if let (Some(c_x11), Some(p_x11)) = (child.x11_surface(), parent.x11_surface()) {
+            if c_x11.is_transient_for() == Some(p_x11.window_id()) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Returns true if `output_name` has an active top-most fullscreen window (or its modal dialog)
+    /// without hiding TopBar/Dock on other outputs.
+    pub fn has_fullscreen_window_on(&self, output_name: &str) -> bool {
+        if self.greeter_mode {
+            return true;
+        }
+        if self.shell.overlay != crate::shell::ActiveOverlay::None {
+            return false;
+        }
+        let Some((fs_win, _, _)) = self.fullscreen_windows.get(output_name) else {
+            return false;
+        };
+        let has_outputs = self.space.outputs().next().is_some();
+        let top_on_out = if has_outputs {
+            self.space.elements().rev().find(|w| {
+                self.output_for_window(w)
+                    .is_some_and(|o| o.name() == output_name)
+            })
+        } else {
+            self.space.elements().last()
+        };
+        let Some(top_on_out) = top_on_out else {
+            return false;
+        };
+        top_on_out == fs_win || self.is_window_modal_child_of(top_on_out, fs_win)
+    }
+
+    /// Returns true if the compositor is in greeter mode or an active fullscreen window covers the active output.
     pub fn has_fullscreen_window(&self) -> bool {
         if self.greeter_mode {
             return true;
@@ -825,18 +1260,26 @@ impl RageState {
         if self.shell.overlay != crate::shell::ActiveOverlay::None {
             return false;
         }
-        self.fullscreen_window
-            .as_ref()
-            .is_some_and(|(w, _, _)| self.space.elements().last() == Some(w))
+        let name = self.active_output_or_primary_name();
+        self.has_fullscreen_window_on(&name)
     }
 
-    /// Returns the active top-most fullscreen window when eligible for direct primary-plane scanout.
-    pub fn active_fullscreen_window(&self) -> Option<Window> {
-        if !self.has_fullscreen_window() {
+    /// Returns the top-most fullscreen window on `output_name` eligible for direct scanout.
+    pub fn active_fullscreen_window_on(&self, output_name: &str) -> Option<Window> {
+        if !self.has_fullscreen_window_on(output_name) {
             return None;
         }
-        let (win, _, _) = self.fullscreen_window.as_ref()?;
-        self.space.elements().any(|e| e == win).then(|| win.clone())
+        let (win, _, _) = self.fullscreen_windows.get(output_name)?;
+        let has_outputs = self.space.outputs().next().is_some();
+        let top_on_out = if has_outputs {
+            self.space.elements().rev().find(|w| {
+                self.output_for_window(w)
+                    .is_some_and(|o| o.name() == output_name)
+            })
+        } else {
+            self.space.elements().last()
+        }?;
+        (top_on_out == win).then(|| win.clone())
     }
 
     /// Returns true if the compositor draws a server-side titlebar above `window`.
@@ -845,14 +1288,14 @@ impl RageState {
             return false;
         }
         if self
-            .fullscreen_window
-            .as_ref()
-            .is_some_and(|(w, _, _)| w == window)
+            .fullscreen_windows
+            .values()
+            .any(|(w, _, _)| w == window)
         {
             return false;
         }
         if let Some(tl) = window.toplevel() {
-            let sid = smithay::reexports::wayland_server::Resource::id(tl.wl_surface()).protocol_id();
+            let sid = surface_window_id(tl.wl_surface());
             return self.ssd_wayland_windows.contains(&sid);
         }
         if let Some(x11) = window.x11_surface() {
@@ -1129,6 +1572,25 @@ impl RageState {
         });
         let slide_in_dx = slide_info.as_ref().map_or(0, |(dx, _, _, _)| *dx);
 
+        // 0. Render X11 override-redirect popups/menus above regular windows (excluded from Alt+Tab/Overview).
+        if !self.session_locked && self.shell.overlay != crate::shell::ActiveOverlay::LockScreen {
+            for (or_win, or_loc) in self.override_redirect_windows.iter().rev() {
+                let rel = *or_loc - or_win.geometry().loc - out_geo.loc;
+                let or_elems = AsRenderElements::<GlesRenderer>::render_elements::<
+                    WaylandSurfaceRenderElement<GlesRenderer>,
+                >(
+                    or_win,
+                    renderer,
+                    rel.to_physical_precise_round(out_scale),
+                    Scale::from(out_scale),
+                    1.0,
+                );
+                for we in or_elems {
+                    out.push(WindowSceneElement::Window(we));
+                }
+            }
+        }
+
         // 1. Render fade-and-shrink snapshots of recently closed windows on top of underlying windows.
         for ca in &self.closing_window_anims {
             let t = (now.duration_since(ca.started).as_secs_f32()
@@ -1355,25 +1817,34 @@ impl RageState {
         out
     }
 
-    /// Re-fits any active fullscreen window (such as the greeter) when the primary output resolution changes.
-    pub fn sync_fullscreen_window_to_primary(&mut self) {
-        let Some((win, _, _)) = self.fullscreen_window.clone() else {
-            return;
-        };
-        let sz = self.shell.output_size;
-        self.window_open_anims.retain(|a| a.window != win);
-        self.space.map_element(win.clone(), (0, 0), false);
-        if let Some(tl) = win.toplevel() {
-            tl.with_pending_state(|state| {
-                state
-                    .states
-                    .set(wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen);
-                state.size = Some(sz);
-            });
-            tl.send_configure();
-        } else if let Some(x11) = win.x11_surface() {
-            let _ = x11.set_fullscreen(true);
-            let _ = x11.configure(Some(smithay::utils::Rectangle::from_size(sz)));
+    /// Re-fits any active fullscreen windows when output resolution or topology changes.
+    pub fn sync_fullscreen_windows(&mut self) {
+        let entries: Vec<(String, FullscreenWindowState)> = self
+            .fullscreen_windows
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        for (out_name, (win, _, _)) in entries {
+            let geom = self
+                .space
+                .outputs()
+                .find(|o| o.name() == out_name)
+                .and_then(|o| self.space.output_geometry(o))
+                .unwrap_or_else(|| Rectangle::from_size(self.shell.output_size));
+            self.window_open_anims.retain(|a| a.window != win);
+            self.space.map_element(win.clone(), geom.loc, false);
+            if let Some(tl) = win.toplevel() {
+                tl.with_pending_state(|state| {
+                    state
+                        .states
+                        .set(wayland_protocols::xdg::shell::server::xdg_toplevel::State::Fullscreen);
+                    state.size = Some(geom.size);
+                });
+                tl.send_configure();
+            } else if let Some(x11) = win.x11_surface() {
+                let _ = x11.set_fullscreen(true);
+                let _ = x11.configure(Some(geom));
+            }
         }
     }
 
@@ -1689,7 +2160,75 @@ impl RageState {
         }
     }
 
-    /// Completes a framebuffer screenshot job, updating D-Bus status, clipboard, preview card, and windows.
+    /// Immediately restores screenshot-hidden windows and offloads unpremultiply + PNG write + clipboard to a background thread.
+    pub fn dispatch_screenshot_save(
+        &mut self,
+        captured: Option<CapturedOffscreenRgba>,
+        pending: PendingScreenshot,
+    ) {
+        let serial = smithay::utils::SERIAL_COUNTER.next_serial();
+        self.restore_windows_after_screenshot(serial);
+        let Some(mut shot) = captured else {
+            self.finish_screenshot(pending, false);
+            return;
+        };
+        let done_tx = self.screenshot_done_tx.clone();
+        let wake = self.wake.clone();
+        std::thread::spawn(move || {
+            if shot.transparent_bg {
+                for px in shot.bytes.as_chunks_mut::<4>().0 {
+                    let a = px[3];
+                    if a > 0 && a < 255 {
+                        let af = a as u16;
+                        px[0] = ((px[0] as u16 * 255) / af).min(255) as u8;
+                        px[1] = ((px[1] as u16 * 255) / af).min(255) as u8;
+                        px[2] = ((px[2] as u16 * 255) / af).min(255) as u8;
+                    }
+                }
+            }
+            let path = std::path::PathBuf::from(&pending.req.path);
+            let saved = match rage_ui::save_rgba_png_cropped(
+                &path,
+                shot.width,
+                shot.height,
+                &shot.bytes,
+                false,
+                shot.phys_crop,
+            ) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(path = %pending.req.path, %err, "Failed to save screenshot PNG");
+                    false
+                }
+            };
+            if saved {
+                match pending.req.save_target {
+                    crate::shell::ScreenshotSaveTarget::ClipboardOnly => {
+                        if let Ok(bytes) = std::fs::read(&path) {
+                            rage_ui::clipboard_set_png_bytes(bytes);
+                        }
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    crate::shell::ScreenshotSaveTarget::FileAndClipboard => {
+                        rage_ui::clipboard_set_png_file(&path);
+                    }
+                    crate::shell::ScreenshotSaveTarget::FileOnly => {}
+                }
+            }
+            if let Some(tx) = pending.reply_tx {
+                let _ = tx.send(saved);
+            }
+            let _ = done_tx.send(ScreenshotCompleted {
+                path: pending.req.path,
+                saved,
+                save_target: pending.req.save_target,
+                suppress_preview_card: pending.req.suppress_preview_card,
+            });
+            wake.notify();
+        });
+    }
+
+    /// Completes a framebuffer screenshot job synchronously on failure/fallback.
     pub fn finish_screenshot(&mut self, pending: PendingScreenshot, saved: bool) {
         self.set_screenshot_status(
             if saved { "saved" } else { "failed" },
@@ -1700,35 +2239,6 @@ impl RageState {
         }
         let serial = smithay::utils::SERIAL_COUNTER.next_serial();
         self.restore_windows_after_screenshot(serial);
-        if saved {
-            let path = std::path::PathBuf::from(&pending.req.path);
-            match pending.req.save_target {
-                crate::shell::ScreenshotSaveTarget::ClipboardOnly => {
-                    if let Ok(bytes) = std::fs::read(&path) {
-                        rage_ui::clipboard_set_png_bytes(bytes);
-                    }
-                    let _ = std::fs::remove_file(&path);
-                    if !pending.req.suppress_preview_card {
-                        self.shell.show_osd(
-                            rage_ui::IconKind::Screenshot,
-                            "Copied to Clipboard",
-                            None,
-                        );
-                    }
-                }
-                crate::shell::ScreenshotSaveTarget::FileAndClipboard => {
-                    rage_ui::clipboard_set_png_file(&path);
-                    if !pending.req.suppress_preview_card {
-                        self.shell.show_screenshot_preview(path, true);
-                    }
-                }
-                crate::shell::ScreenshotSaveTarget::FileOnly => {
-                    if !pending.req.suppress_preview_card {
-                        self.shell.show_screenshot_preview(path, false);
-                    }
-                }
-            }
-        }
     }
 
     pub fn has_pending_screenshot(&self) -> bool {
@@ -1781,12 +2291,78 @@ impl RageState {
 
     fn check_idle_autolock(&mut self) {
         self.idle_inhibitors.retain(|s| s.is_alive());
+        let has_visible_inhibitor = self.idle_inhibitors.iter().any(|surf| {
+            self.space.elements().any(|w| {
+                if w.wl_surface().is_some_and(|root| root.as_ref() == surf) {
+                    return true;
+                }
+                let mut ancestor = smithay::wayland::compositor::get_parent(surf);
+                while let Some(p) = ancestor {
+                    if w.wl_surface().is_some_and(|root| root.as_ref() == &p) {
+                        return true;
+                    }
+                    ancestor = smithay::wayland::compositor::get_parent(&p);
+                }
+                false
+            })
+        });
         if !self.session_locked
-            && self.idle_inhibitors.is_empty()
+            && !has_visible_inhibitor
             && self.last_input_at.elapsed() >= Duration::from_secs(600)
         {
             self.shell.toggle_overlay(crate::shell::ActiveOverlay::LockScreen);
             self.set_session_locked(true);
+        }
+    }
+
+    pub fn flush_pending_dmabuf_imports(&mut self, renderer: &mut GlesRenderer) {
+        if self.pending_dmabuf_imports.is_empty() {
+            return;
+        }
+        use smithay::backend::renderer::ImportDma;
+        for (mut dmabuf, notifier) in self.pending_dmabuf_imports.drain(..) {
+            match renderer.import_dmabuf(&mut dmabuf, None) {
+                Ok(_) => {
+                    let _ = notifier.successful::<Self>();
+                }
+                Err(err) => {
+                    tracing::warn!(?err, "Rejected invalid DMA-BUF import");
+                    notifier.failed();
+                }
+            }
+        }
+    }
+
+    pub fn teardown_xwayland(&mut self) {
+        self.xwm = None;
+        self.xwayland_display = None;
+        if let Ok(mut g) = self.xwayland_display_shared.lock() {
+            *g = None;
+        }
+        self.override_redirect_windows.clear();
+        let x11_wins: Vec<Window> = self
+            .space
+            .elements()
+            .filter(|w| w.x11_surface().is_some())
+            .cloned()
+            .collect();
+        for w in x11_wins {
+            if let Some(key) = window_key(&w) {
+                self.pre_maximize_geom.remove(&key);
+                self.pre_minimize_loc.remove(&key);
+                self.window_workspaces.remove(&key);
+                self.window_snapshots.remove(&key);
+            }
+            self.space.unmap_elem(&w);
+        }
+        self.minimized_windows.retain(|w| w.x11_surface().is_none());
+        self.sync_shell_windows();
+    }
+
+    pub fn ack_sleep_lock_if_pending(&mut self) {
+        if self.pending_sleep_lock_ack {
+            self.pending_sleep_lock_ack = false;
+            let _ = self.sleep_lock_ack_tx.send(());
         }
     }
 
@@ -1820,24 +2396,24 @@ fn sync_csd_button_layout(theme: &RageTheme) {
     } else {
         ":minimize,maximize,close"
     };
-    if let Some(cfg_root) = std::env::var_os("XDG_CONFIG_HOME")
+    let layout_arg = layout.to_string();
+    let cfg_root = std::env::var_os("XDG_CONFIG_HOME")
         .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")))
-    {
-        let ini = format!(
-            "[Settings]\ngtk-application-prefer-dark-theme={}\ngtk-icon-theme-name=RageOS\ngtk-decoration-layout={}\n",
-            if dark { 1 } else { 0 },
-            layout
-        );
-        for dir in ["gtk-3.0", "gtk-4.0"] {
-            let p = cfg_root.join(dir);
-            if std::fs::create_dir_all(&p).is_ok() {
-                let _ = std::fs::write(p.join("settings.ini"), &ini);
+        .or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".config")));
+    std::thread::spawn(move || {
+        if let Some(cfg_root) = cfg_root {
+            let ini = format!(
+                "[Settings]\ngtk-application-prefer-dark-theme={}\ngtk-icon-theme-name=RageOS\ngtk-decoration-layout={}\n",
+                if dark { 1 } else { 0 },
+                layout_arg
+            );
+            for dir in ["gtk-3.0", "gtk-4.0"] {
+                let p = cfg_root.join(dir);
+                if std::fs::create_dir_all(&p).is_ok() {
+                    let _ = std::fs::write(p.join("settings.ini"), &ini);
+                }
             }
         }
-    }
-    let layout_arg = layout.to_string();
-    std::thread::spawn(move || {
         let _ = std::process::Command::new("gsettings")
             .args([
                 "set",
@@ -1877,7 +2453,7 @@ fn spawn_theme_sync(wake: WakeSignal) -> mpsc::Receiver<ThemeSnapshot> {
                         break;
                     }
                 }
-                std::thread::sleep(Duration::from_millis(200));
+                async_io::Timer::after(Duration::from_millis(200)).await;
             }
 
             use futures_lite::StreamExt;
@@ -2024,9 +2600,20 @@ pub fn decode_sni_icon_pixmap(
     pixmaps: &[(i32, i32, Vec<u8>)],
     target_px: i32,
 ) -> Option<PremulImage> {
-    let valid = pixmaps
-        .iter()
-        .filter(|(w, h, data)| *w > 0 && *h > 0 && data.len() == (*w as usize) * (*h as usize) * 4);
+    let valid = pixmaps.iter().filter(|(w, h, data)| {
+        *w > 0
+            && *h > 0
+            && *w <= 2048
+            && *h <= 2048
+            && usize::try_from(*w)
+                .ok()
+                .and_then(|uw| {
+                    usize::try_from(*h)
+                        .ok()
+                        .and_then(|uh| uw.checked_mul(uh)?.checked_mul(4))
+                })
+                == Some(data.len())
+    });
     let chosen = valid
         .clone()
         .filter(|(w, _, _)| *w >= target_px)
@@ -2320,11 +2907,11 @@ async fn fetch_dbusmenu_items(
         .and_then(|r| r.body().deserialize::<bool>().ok())
         .unwrap_or(false);
     if need_update {
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        async_io::Timer::after(Duration::from_millis(25)).await;
     }
     let mut items = query_dbusmenu_layout(&proxy, bus_name, menu_path, 3).await?;
     if items.is_empty() {
-        std::thread::sleep(std::time::Duration::from_millis(25));
+        async_io::Timer::after(Duration::from_millis(25)).await;
         items = query_dbusmenu_layout(&proxy, bus_name, menu_path, 3).await?;
     }
     Some(items)
@@ -2519,7 +3106,7 @@ fn spawn_tray_sync(wake: WakeSignal) -> mpsc::Receiver<Vec<TrayItem>> {
                     }
                 }
                 let Some(proxy) = connected_proxy else {
-                    std::thread::sleep(Duration::from_millis(500));
+                    async_io::Timer::after(Duration::from_millis(500)).await;
                     continue;
                 };
                 let _ = proxy
@@ -2540,7 +3127,7 @@ fn spawn_tray_sync(wake: WakeSignal) -> mpsc::Receiver<Vec<TrayItem>> {
                 }
 
                 let Ok(watcher_signals) = proxy.receive_all_signals().await else {
-                    std::thread::sleep(Duration::from_millis(500));
+                    async_io::Timer::after(Duration::from_millis(500)).await;
                     continue;
                 };
                 let watcher_events = watcher_signals.filter_map(|msg| {
@@ -2590,7 +3177,7 @@ fn spawn_tray_sync(wake: WakeSignal) -> mpsc::Receiver<Vec<TrayItem>> {
                         let expected_len = items.len();
                         let mut resolved = resolve_tray_items(&conn, items.clone()).await;
                         if member == "StatusNotifierItemRegistered" && resolved.len() < expected_len {
-                            std::thread::sleep(Duration::from_millis(120));
+                            async_io::Timer::after(Duration::from_millis(120)).await;
                             if let Ok(retry_items) = proxy
                                 .get_property::<Vec<String>>("RegisteredStatusNotifierItems")
                                 .await
@@ -2604,7 +3191,7 @@ fn spawn_tray_sync(wake: WakeSignal) -> mpsc::Receiver<Vec<TrayItem>> {
                         wake.notify();
                     }
                 }
-                std::thread::sleep(Duration::from_millis(250));
+                async_io::Timer::after(Duration::from_millis(250)).await;
             }
         });
     });
@@ -2614,11 +3201,20 @@ fn spawn_tray_sync(wake: WakeSignal) -> mpsc::Receiver<Vec<TrayItem>> {
 struct ShellDbusService {
     cmd_tx: mpsc::Sender<ShellDbusCommand>,
     screenshot_status: Arc<Mutex<ScreenshotStatus>>,
+    xwayland_display_shared: Arc<Mutex<Option<u32>>>,
     wake: WakeSignal,
 }
 
 #[zbus::interface(name = "org.rageos.Shell")]
 impl ShellDbusService {
+    fn get_xwayland_display(&self) -> String {
+        self.xwayland_display_shared
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|d| format!(":{d}"))
+            .unwrap_or_default()
+    }
     fn capture_screen(&self, path: String) -> bool {
         let (reply_tx, reply_rx) = mpsc::channel();
         if self
@@ -2714,10 +3310,47 @@ impl ShellDbusService {
         }
         sent
     }
+
+    fn start_screen_cast(&self, _source_type: u32, target_name: String) -> (String, u32) {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(ShellDbusCommand::StartScreenCast {
+                target_name,
+                reply_tx,
+            })
+            .is_err()
+        {
+            return (String::new(), 0);
+        }
+        self.wake.notify();
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or_else(|_| (String::new(), 0))
+    }
+
+    fn stop_screen_cast(&self, stream_id: String) -> bool {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if self
+            .cmd_tx
+            .send(ShellDbusCommand::StopScreenCast {
+                stream_id,
+                reply_tx,
+            })
+            .is_err()
+        {
+            return false;
+        }
+        self.wake.notify();
+        reply_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap_or(false)
+    }
 }
 
 fn spawn_shell_dbus_service(
     screenshot_status: Arc<Mutex<ScreenshotStatus>>,
+    xwayland_display_shared: Arc<Mutex<Option<u32>>>,
     wake: WakeSignal,
 ) -> mpsc::Receiver<ShellDbusCommand> {
     let (tx, rx) = mpsc::channel();
@@ -2725,6 +3358,7 @@ fn spawn_shell_dbus_service(
         for attempt in 0..10 {
             let tx_c = tx.clone();
             let status_c = screenshot_status.clone();
+            let xw_c = xwayland_display_shared.clone();
             let wake_c = wake.clone();
             let res = futures_lite::future::block_on(async move {
                 let conn = zbus::connection::Builder::session()?
@@ -2734,6 +3368,7 @@ fn spawn_shell_dbus_service(
                         ShellDbusService {
                             cmd_tx: tx_c,
                             screenshot_status: status_c,
+                            xwayland_display_shared: xw_c,
                             wake: wake_c,
                         },
                     )?
@@ -2755,12 +3390,23 @@ fn spawn_shell_dbus_service(
     rx
 }
 
-/// Watches `org.freedesktop.login1.Manager.PrepareForSleep` so laptops automatically lock before suspend.
-fn spawn_logind_sleep_lock_watcher(wake: WakeSignal) -> mpsc::Receiver<()> {
+/// Watches `org.freedesktop.login1` (`PrepareForSleep` + `Session::Lock`) with a delay sleep inhibitor
+/// so laptops finish locking and rendering `LockScreen` before systemd enters suspend.
+fn spawn_logind_sleep_lock_watcher(
+    wake: WakeSignal,
+    ack_rx: mpsc::Receiver<()>,
+) -> mpsc::Receiver<()> {
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
         let _ = futures_lite::future::block_on(async move {
+            use futures_lite::StreamExt;
             let conn = zbus::Connection::system().await?;
+            let mgr = rage_sys::dbus_clients::LogindManagerProxy::new(&conn).await?;
+            let mut inhibit_fd: Option<zbus::zvariant::OwnedFd> = mgr
+                .inhibit("sleep", "RageOS", "Lock screen before suspend", "delay")
+                .await
+                .ok();
+
             let proxy = zbus::Proxy::new(
                 &conn,
                 "org.freedesktop.login1",
@@ -2768,18 +3414,88 @@ fn spawn_logind_sleep_lock_watcher(wake: WakeSignal) -> mpsc::Receiver<()> {
                 "org.freedesktop.login1.Manager",
             )
             .await?;
-            let mut stream = proxy.receive_signal("PrepareForSleep").await?;
-            use futures_lite::StreamExt;
-            while let Some(msg) = stream.next().await {
-                if let Ok(going_to_sleep) = msg.body().deserialize::<bool>() {
+            let mut sleep_stream = proxy.receive_signal("PrepareForSleep").await?;
+
+            let sess_lock_stream = match mgr.get_session_by_pid(std::process::id()).await {
+                Ok(sess_path) => {
+                    if let Ok(sp) = zbus::Proxy::new(
+                        &conn,
+                        "org.freedesktop.login1",
+                        sess_path,
+                        "org.freedesktop.login1.Session",
+                    )
+                    .await
+                    {
+                        sp.receive_signal("Lock").await.ok()
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => None,
+            };
+
+            enum LogindEvent {
+                Sleep(bool),
+                Lock,
+            }
+
+            let sleep_ev = (&mut sleep_stream).filter_map(|msg| {
+                msg.body()
+                    .deserialize::<bool>()
+                    .ok()
+                    .map(LogindEvent::Sleep)
+            });
+
+            if let Some(mut lstream) = sess_lock_stream {
+                let lock_ev = (&mut lstream).map(|_| LogindEvent::Lock);
+                let mut merged = futures_lite::stream::or(sleep_ev.boxed(), lock_ev.boxed());
+                while let Some(ev) = merged.next().await {
+                    match ev {
+                        LogindEvent::Sleep(true) => {
+                            while ack_rx.try_recv().is_ok() {}
+                            if tx.send(()).is_err() {
+                                break;
+                            }
+                            wake.notify();
+                            let _ = ack_rx.recv_timeout(Duration::from_millis(400));
+                            inhibit_fd = None;
+                        }
+                        LogindEvent::Sleep(false) => {
+                            if inhibit_fd.is_none() {
+                                inhibit_fd = mgr
+                                    .inhibit("sleep", "RageOS", "Lock screen before suspend", "delay")
+                                    .await
+                                    .ok();
+                            }
+                        }
+                        LogindEvent::Lock => {
+                            if tx.send(()).is_err() {
+                                break;
+                            }
+                            wake.notify();
+                        }
+                    }
+                }
+            } else {
+                let mut sleep_only = sleep_ev.boxed();
+                while let Some(LogindEvent::Sleep(going_to_sleep)) = sleep_only.next().await {
                     if going_to_sleep {
+                        while ack_rx.try_recv().is_ok() {}
                         if tx.send(()).is_err() {
                             break;
                         }
                         wake.notify();
+                        let _ = ack_rx.recv_timeout(Duration::from_millis(400));
+                        inhibit_fd = None;
+                    } else if inhibit_fd.is_none() {
+                        inhibit_fd = mgr
+                            .inhibit("sleep", "RageOS", "Lock screen before suspend", "delay")
+                            .await
+                            .ok();
                     }
                 }
             }
+            drop(inhibit_fd);
             Ok::<(), zbus::Error>(())
         });
     });
@@ -2860,18 +3576,25 @@ smithay::render_elements! {
     Scene=crate::state::WindowSceneElement,
 }
 
-/// Renders an offscreen framebuffer from `elems` and writes a cropped (or full) PNG to `path`.
+pub struct CapturedOffscreenRgba {
+    pub width: u32,
+    pub height: u32,
+    pub bytes: Vec<u8>,
+    pub phys_crop: Option<(u32, u32, u32, u32)>,
+    pub transparent_bg: bool,
+}
+
+/// Renders an offscreen framebuffer from `elems` and copies raw RGBA8888 bytes for async PNG encoding.
 #[allow(clippy::too_many_arguments)]
-pub fn save_offscreen_elements<E>(
+pub fn capture_offscreen_elements_rgba<E>(
     renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
     out_phys: smithay::utils::Size<i32, smithay::utils::Physical>,
     out_scale: f64,
     clear_color: [f32; 4],
     elems: &[E],
-    path: &str,
     logical_crop: Option<rage_ui::Rect>,
     transparent_bg: bool,
-) -> bool
+) -> Option<CapturedOffscreenRgba>
 where
     E: smithay::backend::renderer::element::RenderElement<
         smithay::backend::renderer::gles::GlesRenderer,
@@ -2895,7 +3618,7 @@ where
         let h = ((r.h as f64 * out_scale).round().max(1.0) as u32).min(max_h - y);
         (x, y, w, h)
     });
-    Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, buf_sz)
+    match Offscreen::<GlesTexture>::create_buffer(renderer, Fourcc::Abgr8888, buf_sz)
         .and_then(|mut shot_tex| {
             let mut target = renderer.bind(&mut shot_tex)?;
             {
@@ -2905,48 +3628,26 @@ where
                 let _ = frame.finish()?;
             }
             let mapping = renderer.copy_framebuffer(&target, region, Fourcc::Abgr8888)?;
-            let bytes = renderer.map_texture(&mapping)?;
-            let unpremul_buf;
-            let src_bytes = if transparent_bg {
-                let mut tmp = bytes.to_vec();
-                for px in tmp.as_chunks_mut::<4>().0 {
-                    let a = px[3];
-                    if a > 0 && a < 255 {
-                        let af = a as u16;
-                        px[0] = ((px[0] as u16 * 255) / af).min(255) as u8;
-                        px[1] = ((px[1] as u16 * 255) / af).min(255) as u8;
-                        px[2] = ((px[2] as u16 * 255) / af).min(255) as u8;
-                    }
-                }
-                unpremul_buf = tmp;
-                unpremul_buf.as_slice()
-            } else {
-                bytes
-            };
-            match rage_ui::save_rgba_png_cropped(
-                std::path::Path::new(path),
-                out_phys.w.max(1) as u32,
-                out_phys.h.max(1) as u32,
-                src_bytes,
-                false,
+            let bytes = renderer.map_texture(&mapping)?.to_vec();
+            Ok(CapturedOffscreenRgba {
+                width: out_phys.w.max(1) as u32,
+                height: out_phys.h.max(1) as u32,
+                bytes,
                 phys_crop,
-            ) {
-                Ok(()) => Ok(true),
-                Err(err) => {
-                    tracing::warn!(%path, %err, "Failed to save screenshot PNG");
-                    Ok(false)
-                }
-            }
-        })
-        .unwrap_or_else(|err| {
+                transparent_bg,
+            })
+        }) {
+        Ok(cap) => Some(cap),
+        Err(err) => {
             tracing::warn!(?err, "Offscreen screenshot render failed");
-            false
-        })
+            None
+        }
+    }
 }
 
 impl RageState {
-    /// Captures a single isolated window with rounded shadow over a transparent background.
-    pub fn capture_isolated_window_screenshot(
+    /// Captures a single isolated window with rounded shadow over a transparent background into raw RGBA bytes.
+    pub fn capture_isolated_window_screenshot_rgba(
         &mut self,
         renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
         output: &smithay::output::Output,
@@ -2954,7 +3655,7 @@ impl RageState {
         out_scale: f64,
         target_key: u64,
         pending: &PendingScreenshot,
-    ) -> Option<bool> {
+    ) -> Option<CapturedOffscreenRgba> {
         use smithay::backend::renderer::element::{
             surface::WaylandSurfaceRenderElement, AsRenderElements,
         };
@@ -3027,21 +3728,20 @@ impl RageState {
             elems.push(ScreenshotElements::Shell(crate::shell::ShellRenderElement::Glass(sh)));
         }
 
-        Some(save_offscreen_elements(
+        capture_offscreen_elements_rgba(
             renderer,
             out_phys,
             out_scale,
             [0.0, 0.0, 0.0, 0.0],
             &elems,
-            &pending.req.path,
             crop,
             true,
-        ))
+        )
     }
 
-    /// Captures a pending screenshot (isolated single window when `target_window_key` is set, else full scene).
+    /// Captures a pending screenshot into raw RGBA bytes (isolated single window when `target_window_key` is set, else full scene).
     #[allow(clippy::too_many_arguments)]
-    pub fn capture_scene_screenshot(
+    pub fn capture_scene_screenshot_rgba(
         &mut self,
         renderer: &mut smithay::backend::renderer::gles::GlesRenderer,
         output: &smithay::output::Output,
@@ -3050,12 +3750,17 @@ impl RageState {
         clear_color: [f32; 4],
         hide_shell: bool,
         pending: &PendingScreenshot,
-    ) -> bool {
+    ) -> Option<CapturedOffscreenRgba> {
         if let Some(wkey) = pending.req.target_window_key {
-            if let Some(ok) =
-                self.capture_isolated_window_screenshot(renderer, output, out_phys, out_scale, wkey, pending)
-            {
-                return ok;
+            if let Some(cap) = self.capture_isolated_window_screenshot_rgba(
+                renderer,
+                output,
+                out_phys,
+                out_scale,
+                wkey,
+                pending,
+            ) {
+                return Some(cap);
             }
         }
         let shell_elems = if hide_shell {
@@ -3096,13 +3801,12 @@ impl RageState {
         if let Some(wp) = self.shell.wallpaper_element(renderer) {
             elems.push(ScreenshotElements::Shell(wp));
         }
-        save_offscreen_elements(
+        capture_offscreen_elements_rgba(
             renderer,
             out_phys,
             out_scale,
             clear_color,
             &elems,
-            &pending.req.path,
             pending.req.crop,
             false,
         )
@@ -3273,5 +3977,22 @@ mod tests {
                 item_id: 9,
             }
         );
+    }
+
+    #[test]
+    fn decode_sni_icon_pixmap_rejects_oversized_or_overflow_inputs() {
+        // Huge dimensions must be rejected safely without panicking or overflowing usize multiplication.
+        assert!(decode_sni_icon_pixmap(&[(i32::MAX, i32::MAX, vec![255; 16])], 16).is_none());
+        assert!(decode_sni_icon_pixmap(&[(4096, 4096, vec![255; 16])], 16).is_none());
+        assert!(decode_sni_icon_pixmap(&[(-4, 16, vec![255; 16])], 16).is_none());
+    }
+
+    #[test]
+    fn monotonic_window_ids_never_collide_with_x11_namespace() {
+        let a = NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+        let b = NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
+        assert_ne!(a, b);
+        assert_eq!(a & (1_u64 << 63), 0);
+        assert_eq!(b & (1_u64 << 63), 0);
     }
 }

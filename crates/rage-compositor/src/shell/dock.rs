@@ -382,10 +382,13 @@ pub(super) fn save_pinned_apps(apps: &[String]) {
     let Some(path) = dock_config_path() else {
         return;
     };
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let _ = std::fs::write(path, serialize_pinned_apps(apps));
+    let serialized = serialize_pinned_apps(apps);
+    std::thread::spawn(move || {
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, serialized);
+    });
 }
 
 pub(super) fn dock_slot_key(slot: &DockSlot) -> Option<String> {

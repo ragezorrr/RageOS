@@ -256,6 +256,14 @@ pub(super) fn spawn_backlight_worker() -> mpsc::Sender<(BacklightDevice, f32)> {
     tx
 }
 
+static XWAYLAND_DISPLAY_NUM: std::sync::atomic::AtomicI32 =
+    std::sync::atomic::AtomicI32::new(-1);
+
+pub fn set_worker_xwayland_display(display: Option<u32>) {
+    let val = display.map(|d| d as i32).unwrap_or(-1);
+    XWAYLAND_DISPLAY_NUM.store(val, std::sync::atomic::Ordering::Relaxed);
+}
+
 pub fn spawn_app_command(exec: &str, wayland_socket: &str) {
     let mut parts = exec.split_whitespace();
     let Some(cmd) = parts.next() else {
@@ -270,6 +278,7 @@ pub fn spawn_app_with_args(cmd: &str, args: &[String], wayland_socket: &str) {
     let cmd = cmd.to_string();
     let args: Vec<String> = args.to_vec();
     let wayland_socket = wayland_socket.to_string();
+    let xdisp = XWAYLAND_DISPLAY_NUM.load(std::sync::atomic::Ordering::Relaxed);
     std::thread::spawn(move || {
         let result = rage_sys::scheduler::spawn_scoped_or_direct(
             rage_sys::scheduler::CgroupSlice::App,
@@ -277,6 +286,9 @@ pub fn spawn_app_with_args(cmd: &str, args: &[String], wayland_socket: &str) {
             &args,
             |command| {
                 command.env("WAYLAND_DISPLAY", &wayland_socket);
+                if xdisp >= 0 {
+                    command.env("DISPLAY", format!(":{xdisp}"));
+                }
                 rage_sys::scheduler::configure_child_normal_priority(command);
             },
         );

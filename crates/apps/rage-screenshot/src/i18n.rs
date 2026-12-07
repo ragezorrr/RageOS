@@ -54,6 +54,10 @@ pub fn tr(lang: Lang, key: &str) -> &'static str {
         (Lang::Uk, "undo") => "Скасувати",
         (_, "undo") => "Undo",
 
+        (Lang::Ru, "redo") => "Повторить",
+        (Lang::Uk, "redo") => "Повторити",
+        (_, "redo") => "Redo",
+
         (Lang::Ru, "copy") => "Копировать",
         (Lang::Uk, "copy") => "Копіювати",
         (_, "copy") => "Copy",

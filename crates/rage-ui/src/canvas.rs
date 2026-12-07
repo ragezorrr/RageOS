@@ -375,23 +375,40 @@ impl FontCache {
 pub struct Canvas<'a> {
     pub width: i32,
     pub height: i32,
+    pub scale: f32,
     pub pixels: &'a mut [u8],
     clip: (i32, i32, i32, i32),
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(width: i32, height: i32, pixels: &'a mut [u8]) -> Self {
+        Self::new_scaled(width, height, 1.0, pixels)
+    }
+
+    /// Creates a physical-resolution canvas that scales logical coordinates and fonts by `scale`.
+    pub fn new_scaled(width: i32, height: i32, scale: f32, pixels: &'a mut [u8]) -> Self {
         Self {
             width,
             height,
+            scale: scale.clamp(0.5, 4.0),
             pixels,
             clip: (0, 0, width.max(0), height.max(0)),
         }
     }
 
+    pub fn logical_width(&self) -> f32 {
+        self.width as f32 / self.scale
+    }
+
+    pub fn logical_height(&self) -> f32 {
+        self.height as f32 / self.scale
+    }
+
     /// Sets an intersection scissor rectangle `(x0, y0, x1, y1)` and returns the previous clip.
     pub fn push_clip(&mut self, x: f32, y: f32, w: f32, h: f32) -> (i32, i32, i32, i32) {
         let prev = self.clip;
+        let s = self.scale;
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
         let x0 = (x.floor() as i32).max(prev.0);
         let y0 = (y.floor() as i32).max(prev.1);
         let x1 = ((x + w).ceil() as i32).min(prev.2).max(x0);
@@ -445,6 +462,7 @@ impl<'a> Canvas<'a> {
     /// Masks pixels outside the rounded window boundary across the 4 corner regions
     /// without altering interior or already anti-aliased edge pixels.
     pub fn clip_to_window_shape(&mut self, radius: f32, continuous: bool) {
+        let radius = radius * self.scale;
         if radius <= 0.0 || self.width <= 0 || self.height <= 0 {
             return;
         }
@@ -539,6 +557,9 @@ impl<'a> Canvas<'a> {
         frost: f32,
         pointer: Option<(f32, f32)>,
     ) {
+        let s = self.scale;
+        let (x, y, w, h, radius) = (x * s, y * s, w * s, h * s, radius * s);
+        let pointer = pointer.map(|(px, py)| (px * s, py * s));
         if w <= 0.0 || h <= 0.0 {
             return;
         }
@@ -550,8 +571,8 @@ impl<'a> Canvas<'a> {
             return;
         }
 
-        let blur_r = (frost.clamp(0.0, 1.0) * 6.0).round() as i32;
-        let pad = blur_r * 2 + 12;
+        let blur_r = (frost.clamp(0.0, 1.0) * 6.0 * s).round() as i32;
+        let pad = blur_r * 2 + (12.0 * s).round() as i32;
         let sx0 = (min_x - pad).max(0);
         let sy0 = (min_y - pad).max(0);
         let sx1 = (max_x + pad + 1).min(self.width);
@@ -700,6 +721,21 @@ impl<'a> Canvas<'a> {
         continuous: bool,
         color: Color,
     ) {
+        let s = self.scale;
+        self.fill_rect_shaped_px(x * s, y * s, w * s, h * s, radius * s, continuous, color);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill_rect_shaped_px(
+        &mut self,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        radius: f32,
+        continuous: bool,
+        color: Color,
+    ) {
         if w <= 0.0 || h <= 0.0 || color.a <= 0.001 {
             return;
         }
@@ -838,6 +874,8 @@ impl<'a> Canvas<'a> {
         continuous: bool,
         color: Color,
     ) {
+        let s = self.scale;
+        let (x, y, w, h, radius, thickness) = (x * s, y * s, w * s, h * s, radius * s, thickness * s);
         if w <= 0.0 || h <= 0.0 || thickness <= 0.0 || color.a <= 0.001 {
             return;
         }
@@ -944,6 +982,10 @@ impl<'a> Canvas<'a> {
         continuous: bool,
         color: Color,
     ) {
+        let s = self.scale;
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
+        let (clip_x, clip_y, clip_w, clip_h, clip_radius) =
+            (clip_x * s, clip_y * s, clip_w * s, clip_h * s, clip_radius * s);
         if w <= 0.0 || h <= 0.0 || clip_w <= 0.0 || clip_h <= 0.0 || color.a <= 0.001 {
             return;
         }
@@ -1065,6 +1107,10 @@ impl<'a> Canvas<'a> {
         mode_exclude: Option<f32>,
         color: Color,
     ) {
+        let s = self.scale;
+        let (bx0, by0, bx1, by1) = (bx0 * s, by0 * s, bx1 * s, by1 * s);
+        let (x, y, w, h, radius) = (x * s, y * s, w * s, h * s, radius * s);
+        let (ox, oy, ow, oh, o_radius) = (ox * s, oy * s, ow * s, oh * s, o_radius * s);
         if w <= 0.0 || h <= 0.0 || ow <= 0.0 || oh <= 0.0 || color.a <= 0.001 {
             return;
         }
@@ -1178,6 +1224,11 @@ impl<'a> Canvas<'a> {
 
     /// Draws an anti-aliased filled circle.
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
+        let s = self.scale;
+        self.fill_circle_px(cx * s, cy * s, radius * s, color);
+    }
+
+    fn fill_circle_px(&mut self, cx: f32, cy: f32, radius: f32, color: Color) {
         if radius <= 0.0 {
             return;
         }
@@ -1201,6 +1252,8 @@ impl<'a> Canvas<'a> {
 
     /// Draws an anti-aliased stroked circle ring.
     pub fn stroke_circle(&mut self, cx: f32, cy: f32, radius: f32, thickness: f32, color: Color) {
+        let s = self.scale;
+        let (cx, cy, radius, thickness) = (cx * s, cy * s, radius * s, thickness * s);
         if radius <= 0.0 || thickness <= 0.0 {
             return;
         }
@@ -1265,6 +1318,8 @@ impl<'a> Canvas<'a> {
         top_color: Color,
         bottom_color: Color,
     ) {
+        let s = self.scale;
+        let (x, y, w, h, radius) = (x * s, y * s, w * s, h * s, radius * s);
         if w <= 0.0 || h <= 0.0 {
             return;
         }
@@ -1371,11 +1426,13 @@ impl<'a> Canvas<'a> {
 
     /// Draws a frosted-glass circular control plate (used by default 22x22 window buttons).
     pub fn fill_glass_circle(&mut self, cx: f32, cy: f32, radius: f32, dark_mode: bool, hovered: bool, pressed: bool) {
+        let s = self.scale;
+        let (cx, cy, radius) = (cx * s, cy * s, radius * s);
         if radius <= 0.0 {
             return;
         }
         if !dark_mode {
-            self.fill_circle(cx, cy + radius * 0.12, radius + 0.5, Color::from_rgba8(0, 0, 0, 10));
+            self.fill_circle_px(cx, cy + radius * 0.12, radius + 0.5 * s, Color::from_rgba8(0, 0, 0, 10));
         }
 
         let min_x = ((cx - radius).floor() as i32 - 1).max(self.clip.0);
@@ -1456,6 +1513,19 @@ impl<'a> Canvas<'a> {
         thickness: f32,
         color: Color,
     ) {
+        let s = self.scale;
+        self.draw_line_px(x0 * s, y0 * s, x1 * s, y1 * s, thickness * s, color);
+    }
+
+    fn draw_line_px(
+        &mut self,
+        x0: f32,
+        y0: f32,
+        x1: f32,
+        y1: f32,
+        thickness: f32,
+        color: Color,
+    ) {
         let half_t = thickness * 0.5;
         let min_x = ((x0.min(x1) - half_t - 1.0).floor() as i32).max(self.clip.0);
         let min_y = ((y0.min(y1) - half_t - 1.0).floor() as i32).max(self.clip.1);
@@ -1488,10 +1558,14 @@ impl<'a> Canvas<'a> {
 
     /// Draws an anti-aliased filled triangle.
     pub fn fill_triangle(&mut self, p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), color: Color) {
-        let min_x = p0.0.min(p1.0).min(p2.0).floor().max(0.0) as i32;
-        let min_y = p0.1.min(p1.1).min(p2.1).floor().max(0.0) as i32;
-        let max_x = (p0.0.max(p1.0).max(p2.0).ceil() as i32).min(self.width - 1);
-        let max_y = (p0.1.max(p1.1).max(p2.1).ceil() as i32).min(self.height - 1);
+        let s = self.scale;
+        let p0 = (p0.0 * s, p0.1 * s);
+        let p1 = (p1.0 * s, p1.1 * s);
+        let p2 = (p2.0 * s, p2.1 * s);
+        let min_x = p0.0.min(p1.0).min(p2.0).floor().max(self.clip.0 as f32) as i32;
+        let min_y = p0.1.min(p1.1).min(p2.1).floor().max(self.clip.1 as f32) as i32;
+        let max_x = (p0.0.max(p1.0).max(p2.0).ceil() as i32).min(self.clip.2 - 1);
+        let max_y = (p0.1.max(p1.1).max(p2.1).ceil() as i32).min(self.clip.3 - 1);
 
         let area = edge_fn(p0, p1, p2);
         if area.abs() < 0.001 {
@@ -1521,6 +1595,8 @@ impl<'a> Canvas<'a> {
         thickness: f32,
         color: Color,
     ) {
+        let s = self.scale;
+        let (x0, y0, x1, y1, thickness) = (x0 * s, y0 * s, x1 * s, y1 * s, thickness * s);
         let dx = x1 - x0;
         let dy = y1 - y0;
         let len = (dx * dx + dy * dy).sqrt();
@@ -1531,11 +1607,11 @@ impl<'a> Canvas<'a> {
         let uy = dy / len;
         let nx = -uy;
         let ny = ux;
-        let head_len = (thickness * 3.8).clamp(9.0, len * 0.45);
+        let head_len = (thickness * 3.8).clamp(9.0 * s, len * 0.45);
         let head_half_w = head_len * 0.56;
         let shaft_end_x = x1 - ux * (head_len * 0.65);
         let shaft_end_y = y1 - uy * (head_len * 0.65);
-        self.draw_line(x0, y0, shaft_end_x, shaft_end_y, thickness, color);
+        self.draw_line_px(x0, y0, shaft_end_x, shaft_end_y, thickness, color);
 
         let tip = (x1, y1);
         let base_c = (x1 - ux * head_len, y1 - uy * head_len);
@@ -1557,6 +1633,13 @@ impl<'a> Canvas<'a> {
 
     /// Applies two-pass separable blur in-place inside `(x, y, w, h)` for privacy redaction.
     pub fn box_blur_region(&mut self, x: f32, y: f32, w: f32, h: f32, radius: usize) {
+        let s = self.scale;
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
+        let radius = if radius == 0 {
+            0
+        } else {
+            ((radius as f32) * s).round().max(1.0) as usize
+        };
         if w <= 0.0 || h <= 0.0 || radius == 0 || self.width <= 0 || self.height <= 0 {
             return;
         }
@@ -1598,7 +1681,9 @@ impl<'a> Canvas<'a> {
 
     /// Pixelates `(x, y, w, h)` using `block_size x block_size` mosaic tiles.
     pub fn pixelate_region(&mut self, x: f32, y: f32, w: f32, h: f32, block_size: i32) {
-        let bs = block_size.max(2);
+        let s = self.scale;
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
+        let bs = ((block_size as f32) * s).round().max(2.0) as i32;
         let x0 = (x.floor() as i32).max(self.clip.0).max(0);
         let y0 = (y.floor() as i32).max(self.clip.1).max(0);
         let x1 = ((x + w).ceil() as i32).min(self.clip.2).min(self.width);
@@ -1662,18 +1747,20 @@ impl<'a> Canvas<'a> {
         track_col: Color,
         fill_col: Color,
     ) {
-        if w <= 2.0 || h <= 2.0 {
+        let s = self.scale;
+        let (x, y, w, h) = (x * s, y * s, w * s, h * s);
+        if w <= 2.0 * s || h <= 2.0 * s {
             return;
         }
         let half_w = w * 0.5;
         let half_h = h * 0.5;
         let cx = x + half_w;
         let cy = y + half_h;
-        let rad = (h * 0.30).clamp(1.8, half_h);
+        let rad = (h * 0.30).clamp(1.8 * s, half_h);
 
-        let tip_gap = (w * 0.042).clamp(0.65, 1.1);
-        let tip_w = (w * 0.068).clamp(1.1, 1.8);
-        let tip_h = (h * 0.36).clamp(3.2, 5.2);
+        let tip_gap = (w * 0.042).clamp(0.65 * s, 1.1 * s);
+        let tip_w = (w * 0.068).clamp(1.1 * s, 1.8 * s);
+        let tip_h = (h * 0.36).clamp(3.2 * s, 5.2 * s);
         let tip_cx = x + w + tip_gap + tip_w * 0.5;
 
         let ratio = fill_ratio.clamp(0.0, 1.0);
@@ -1686,7 +1773,7 @@ impl<'a> Canvas<'a> {
         };
         let fill_x1 = x + fill_w;
 
-        let gap = (h * 0.135).clamp(1.25, 1.85);
+        let gap = (h * 0.135).clamp(1.25 * s, 1.85 * s);
         let p_top = (cx + h * 0.13, cy - h * 0.54);
         let p_left = (cx - h * 0.31, cy + h * 0.05);
         let p_mid_r = (cx + h * 0.03, cy + h * 0.05);
@@ -1694,7 +1781,7 @@ impl<'a> Canvas<'a> {
         let p_right = (cx + h * 0.31, cy - h * 0.05);
         let p_mid_l = (cx - h * 0.03, cy - h * 0.05);
 
-        let pad_v = if charging_bolt { h * 0.62 + 1.5 } else { 1.5 };
+        let pad_v = if charging_bolt { h * 0.62 + 1.5 * s } else { 1.5 * s };
         let min_x = (x.floor() as i32 - 1).max(self.clip.0);
         let max_x = ((x + w + tip_gap + tip_w).ceil() as i32 + 1).min(self.clip.2 - 1);
         let min_y = ((cy - half_h.max(pad_v)).floor() as i32 - 1).max(self.clip.1);
@@ -1760,6 +1847,8 @@ impl<'a> Canvas<'a> {
 
     /// Blits a premultiplied ARGB8888 (`[B, G, R, A]`) image buffer onto this canvas with `opacity`.
     pub fn blit_premul_bgra(&mut self, dx: f32, dy: f32, dw: f32, dh: f32, img: &PremulImage, opacity: f32) {
+        let s = self.scale;
+        let (dx, dy, dw, dh) = (dx * s, dy * s, dw * s, dh * s);
         if img.width <= 0 || img.height <= 0 || dw <= 0.0 || dh <= 0.0 || opacity <= 0.001 {
             return;
         }
@@ -1914,6 +2003,8 @@ impl<'a> Canvas<'a> {
 
     /// Blits a premultiplied image cropped cleanly inside an anti-aliased circle `(cx, cy, radius)`.
     pub fn fill_image_circle(&mut self, cx: f32, cy: f32, radius: f32, img: &PremulImage) {
+        let s = self.scale;
+        let (cx, cy, radius) = (cx * s, cy * s, radius * s);
         if radius <= 0.0 || img.width <= 0 || img.height <= 0 {
             return;
         }
@@ -1968,6 +2059,8 @@ impl<'a> Canvas<'a> {
         img: &PremulImage,
         opacity: f32,
     ) {
+        let s = self.scale;
+        let (x, y, w, h, radius) = (x * s, y * s, w * s, h * s, radius * s);
         if w <= 0.0 || h <= 0.0 || img.width <= 0 || img.height <= 0 || opacity <= 0.001 {
             return;
         }
@@ -2055,7 +2148,10 @@ impl<'a> Canvas<'a> {
         if spread <= 0 || w <= 0.0 || h <= 0.0 || step_alpha <= 0.0 {
             return;
         }
-        let s_f = spread as f32;
+        let s = self.scale;
+        let (x, y, w, h, radius, offset_y) =
+            (x * s, y * s, w * s, h * s, radius * s, offset_y * s);
+        let s_f = (spread as f32) * s;
         let cy = y + offset_y + h * 0.5;
         let cx = x + w * 0.5;
         let half_w = w * 0.5;
@@ -2171,7 +2267,10 @@ impl<'a> Canvas<'a> {
         if spread <= 0 || w <= 0.0 || h <= 0.0 || peak_alpha <= 0.001 {
             return;
         }
-        let s_f = spread as f32;
+        let s = self.scale;
+        let (x, y, w, h, radius, offset_y) =
+            (x * s, y * s, w * s, h * s, radius * s, offset_y * s);
+        let s_f = (spread as f32) * s;
         let cx = x + w * 0.5;
         let cy = y + h * 0.5;
         let sh_cy = cy + offset_y;
@@ -2293,6 +2392,10 @@ impl<'a> Canvas<'a> {
         weight_kind: u8,
         tabular_digits: bool,
     ) {
+        let s = self.scale;
+        let x = x * s;
+        let baseline_y = baseline_y * s;
+        let px_size = px_size * s;
         let tnum_w = if tabular_digits {
             fonts.tabular_digit_width(px_size, weight_kind)
         } else {
@@ -2302,12 +2405,13 @@ impl<'a> Canvas<'a> {
         for ch in text.chars() {
             let Some(glyph) = fonts.rasterize(ch, px_size, weight_kind).cloned() else {
                 if !ch.is_whitespace() {
-                    self.fill_rounded_rect(
+                    self.fill_rect_shaped_px(
                         cursor_x,
                         baseline_y - px_size * 0.75,
                         px_size * 0.45,
                         px_size * 0.75,
-                        1.0,
+                        1.0 * s,
+                        false,
                         color,
                     );
                 }
@@ -2823,5 +2927,27 @@ mod tests {
             c.blit_premul_bgra(-4.3, -2.7, w as f32 + 12.4, h as f32 + 9.8, &src, 0.9);
         }
         assert_eq!(buf[((h - 1) * w + (w - 1)) as usize * 4 + 3], 255);
+    }
+
+    #[test]
+    fn canvas_new_scaled_maps_logical_coordinates_and_fonts_to_physical_pixels() {
+        let scale = 1.5_f32;
+        let phys_w = (40.0 * scale).round() as i32;
+        let phys_h = (40.0 * scale).round() as i32;
+        let mut buf = vec![0u8; (phys_w * phys_h * 4) as usize];
+        let mut fonts = FontCache::new();
+        {
+            let mut c = Canvas::new_scaled(phys_w, phys_h, scale, &mut buf);
+            assert!((c.logical_width() - 40.0).abs() < 0.01);
+            assert!((c.logical_height() - 40.0).abs() < 0.01);
+            c.fill_rounded_rect(10.0, 10.0, 20.0, 20.0, 2.0, Color::from_rgb_hex(0xFFFFFF));
+            c.draw_text(&mut fonts, "Hi", 4.0, 24.0, 12.0, Color::from_rgb_hex(0x00AAFF));
+        }
+        // Center of logical (10..30, 10..30) in 60x60 physical buffer is around (30, 30) and non-zero.
+        let center_a = buf[((30 * phys_w + 30) * 4 + 3) as usize];
+        assert!(center_a > 200, "expected solid scaled rect center, got alpha={center_a}");
+        // Outside logical (10..30) i.e. phys x=5 stays transparent.
+        let outer_a = buf[((30 * phys_w + 5) * 4 + 3) as usize];
+        assert_eq!(outer_a, 0);
     }
 }
