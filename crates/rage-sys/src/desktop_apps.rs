@@ -4,7 +4,9 @@ use std::{
     collections::{hash_map::DefaultHasher, HashMap},
     fs,
     hash::{Hash, Hasher},
+    io::{self, Read},
     path::{Path, PathBuf},
+    process::{Command, Stdio},
     time::UNIX_EPOCH,
 };
 
@@ -19,6 +21,8 @@ pub struct DesktopEntry {
     pub icon: Option<String>,
     pub startup_wm_class: Option<String>,
     pub categories: Vec<String>,
+    #[serde(default)]
+    pub mime_types: Vec<String>,
     pub terminal: bool,
     pub desktop_path: PathBuf,
 }
@@ -83,6 +87,16 @@ pub fn parse_desktop_entry(id: &str, path: &Path, content: &str) -> Option<Deskt
                 .collect()
         })
         .unwrap_or_default();
+    let mime_types = fields
+        .get("MimeType")
+        .map(|s| {
+            s.split(';')
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(|m| m.to_ascii_lowercase())
+                .collect()
+        })
+        .unwrap_or_default();
 
     Some(DesktopEntry {
         id: id.to_string(),
@@ -92,6 +106,7 @@ pub fn parse_desktop_entry(id: &str, path: &Path, content: &str) -> Option<Deskt
         icon,
         startup_wm_class,
         categories,
+        mime_types,
         terminal,
         desktop_path: path.to_path_buf(),
     })
@@ -265,6 +280,328 @@ pub fn search_applications<'a>(apps: &'a [DesktopEntry], query: &str) -> Vec<&'a
         .collect()
 }
 
+/// Guesses a standard MIME type from path type, extension, or UTF-8 content sniffing.
+pub fn guess_mime_type(path: &Path) -> String {
+    if path.is_dir() {
+        return "inode/directory".into();
+    }
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let known = match ext.as_str() {
+        "png" => Some("image/png"),
+        "jpg" | "jpeg" => Some("image/jpeg"),
+        "webp" => Some("image/webp"),
+        "gif" => Some("image/gif"),
+        "bmp" => Some("image/bmp"),
+        "svg" => Some("image/svg+xml"),
+        "pdf" => Some("application/pdf"),
+        "zip" => Some("application/zip"),
+        "tar" => Some("application/x-tar"),
+        "gz" | "tgz" => Some("application/gzip"),
+        "zst" | "tzst" => Some("application/zstd"),
+        "xz" | "txz" => Some("application/x-xz"),
+        "bz2" | "tbz2" => Some("application/x-bzip2"),
+        "7z" => Some("application/x-7z-compressed"),
+        "rar" => Some("application/vnd.rar"),
+        "mp3" => Some("audio/mpeg"),
+        "flac" => Some("audio/flac"),
+        "ogg" | "oga" => Some("audio/ogg"),
+        "wav" => Some("audio/wav"),
+        "mp4" | "m4v" => Some("video/mp4"),
+        "mkv" => Some("video/x-matroska"),
+        "webm" => Some("video/webm"),
+        "avi" => Some("video/x-msvideo"),
+        "ttf" => Some("font/ttf"),
+        "otf" => Some("font/otf"),
+        "woff" => Some("font/woff"),
+        "woff2" => Some("font/woff2"),
+        "html" | "htm" => Some("text/html"),
+        "css" => Some("text/css"),
+        "json" => Some("application/json"),
+        "xml" => Some("application/xml"),
+        "md" => Some("text/markdown"),
+        "rs" => Some("text/x-rust"),
+        "py" => Some("text/x-python"),
+        "sh" => Some("application/x-shellscript"),
+        "txt" | "log" | "cfg" | "conf" | "ini" | "toml" | "yaml" | "yml" => Some("text/plain"),
+        _ => None,
+    };
+    if let Some(m) = known {
+        return m.into();
+    }
+    if let Ok(mut f) = fs::File::open(path) {
+        let mut buf = [0u8; 1024];
+        if let Ok(n) = f.read(&mut buf) {
+            let sample = &buf[..n];
+            if !sample.contains(&0) && std::str::from_utf8(sample).is_ok() {
+                return "text/plain".into();
+            }
+        }
+    }
+    "application/octet-stream".into()
+}
+
+/// Returns `$XDG_CONFIG_HOME/mimeapps.list` or `~/.config/mimeapps.list`.
+pub fn mimeapps_config_path() -> PathBuf {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        let trimmed = xdg.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed).join("mimeapps.list");
+        }
+    }
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    home.join(".config/mimeapps.list")
+}
+
+/// Parses the `[Default Applications]` section of a `mimeapps.list` file for `mime`.
+pub fn parse_default_app_for_mime(content: &str, mime: &str) -> Option<String> {
+    let target = mime.trim().to_ascii_lowercase();
+    let mut in_defaults = false;
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            in_defaults = line == "[Default Applications]";
+            continue;
+        }
+        if !in_defaults {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            if k.trim().eq_ignore_ascii_case(&target) {
+                if let Some(first) = v
+                    .split(';')
+                    .map(str::trim)
+                    .find(|id| !id.is_empty())
+                {
+                    return Some(first.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Looks up the default `.desktop` filename/id configured for `mime`.
+pub fn default_app_id_for_mime(mime: &str) -> Option<String> {
+    let user_path = mimeapps_config_path();
+    if let Ok(content) = fs::read_to_string(&user_path) {
+        if let Some(id) = parse_default_app_for_mime(&content, mime) {
+            return Some(id);
+        }
+    }
+    if let Ok(content) = fs::read_to_string("/usr/share/applications/mimeapps.list") {
+        if let Some(id) = parse_default_app_for_mime(&content, mime) {
+            return Some(id);
+        }
+    }
+    None
+}
+
+/// Updates or inserts `mime=desktop_id` under `[Default Applications]` in `file`.
+pub fn set_default_app_for_mime_in(
+    file: &Path,
+    mime: &str,
+    desktop_id: &str,
+) -> io::Result<()> {
+    let normalized_id = if desktop_id.ends_with(".desktop") {
+        desktop_id.to_string()
+    } else {
+        format!("{desktop_id}.desktop")
+    };
+    let mime_key = mime.trim().to_ascii_lowercase();
+    let existing = fs::read_to_string(file).unwrap_or_default();
+    let mut out_lines: Vec<String> = Vec::new();
+    let mut has_section = false;
+    let mut in_section = false;
+    let mut replaced = false;
+
+    for raw in existing.lines() {
+        let trimmed = raw.trim();
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            if in_section && !replaced {
+                out_lines.push(format!("{mime_key}={normalized_id}"));
+                replaced = true;
+            }
+            in_section = trimmed == "[Default Applications]";
+            if in_section {
+                has_section = true;
+            }
+            out_lines.push(raw.to_string());
+            continue;
+        }
+        if in_section {
+            if let Some((k, _)) = trimmed.split_once('=') {
+                if k.trim().eq_ignore_ascii_case(&mime_key) {
+                    if !replaced {
+                        out_lines.push(format!("{mime_key}={normalized_id}"));
+                        replaced = true;
+                    }
+                    continue;
+                }
+            }
+        }
+        out_lines.push(raw.to_string());
+    }
+
+    if !has_section {
+        if !out_lines.is_empty() && !out_lines.last().is_some_and(String::is_empty) {
+            out_lines.push(String::new());
+        }
+        out_lines.push("[Default Applications]".into());
+        out_lines.push(format!("{mime_key}={normalized_id}"));
+    } else if !replaced {
+        out_lines.push(format!("{mime_key}={normalized_id}"));
+    }
+
+    if let Some(parent) = file.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let mut body = out_lines.join("\n");
+    body.push('\n');
+    fs::write(file, body)
+}
+
+/// Sets the default application for `mime` in the user's `mimeapps.list`.
+pub fn set_default_app_for_mime(mime: &str, desktop_id: &str) -> io::Result<()> {
+    set_default_app_for_mime_in(&mimeapps_config_path(), mime, desktop_id)
+}
+
+fn desktop_matches_id(entry: &DesktopEntry, target: &str) -> bool {
+    let target_stem = target.strip_suffix(".desktop").unwrap_or(target);
+    entry.id.eq_ignore_ascii_case(target_stem)
+        || entry
+            .desktop_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case(target))
+}
+
+/// Returns desktop entries supporting `mime` (exact or `<type>/*`), placing the current default first.
+pub fn apps_for_mime<'a>(apps: &'a [DesktopEntry], mime: &str) -> Vec<&'a DesktopEntry> {
+    let target = mime.trim().to_ascii_lowercase();
+    let wildcard = target
+        .split_once('/')
+        .map(|(major, _)| format!("{major}/*"));
+    let default_id = default_app_id_for_mime(&target);
+
+    let mut matched: Vec<&DesktopEntry> = apps
+        .iter()
+        .filter(|app| {
+            app.mime_types.iter().any(|m| {
+                m == &target || wildcard.as_ref().is_some_and(|w| m == w)
+            })
+        })
+        .collect();
+
+    if let Some(def) = default_id {
+        if let Some(pos) = matched.iter().position(|app| desktop_matches_id(app, &def)) {
+            let entry = matched.remove(pos);
+            matched.insert(0, entry);
+        }
+    }
+    matched
+}
+
+fn split_exec_tokens(exec: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = exec.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+            } else if c == q {
+                quote = None;
+            } else {
+                cur.push(c);
+            }
+        } else if c == '"' || c == '\'' {
+            quote = Some(c);
+        } else if c.is_whitespace() {
+            if !cur.is_empty() {
+                tokens.push(std::mem::take(&mut cur));
+            }
+        } else if c == '\\' {
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            }
+        } else {
+            cur.push(c);
+        }
+    }
+    if !cur.is_empty() {
+        tokens.push(cur);
+    }
+    tokens
+}
+
+/// Launches `entry` with `paths` (expanding XDG `%f`/`%F`/`%u`/`%U` field codes) detached.
+pub fn launch_desktop_entry(entry: &DesktopEntry, paths: &[PathBuf]) -> io::Result<()> {
+    let raw_tokens = split_exec_tokens(&entry.exec);
+    if raw_tokens.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Desktop entry has empty Exec",
+        ));
+    }
+    let mut args: Vec<String> = Vec::new();
+    let mut inserted_paths = false;
+    for tok in raw_tokens {
+        match tok.as_str() {
+            "%f" | "%u" => {
+                if let Some(first) = paths.first() {
+                    args.push(first.to_string_lossy().into_owned());
+                    inserted_paths = true;
+                }
+            }
+            "%F" | "%U" => {
+                for p in paths {
+                    args.push(p.to_string_lossy().into_owned());
+                }
+                inserted_paths = true;
+            }
+            "%i" | "%c" | "%k" => {}
+            _ => args.push(tok),
+        }
+    }
+    if !inserted_paths {
+        for p in paths {
+            args.push(p.to_string_lossy().into_owned());
+        }
+    }
+    let Some((prog, rest)) = args.split_first() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "No executable in Exec",
+        ));
+    };
+    let mut cmd = if entry.terminal {
+        let mut c = Command::new("rage-terminal");
+        c.arg("-e").arg(prog).args(rest);
+        c
+    } else {
+        let mut c = Command::new(prog);
+        c.args(rest);
+        c
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -338,5 +675,38 @@ Terminal=false
         )
         .unwrap();
         assert!(!is_self_voicing_desktop_entry(&files));
+    }
+
+    #[test]
+    fn parses_mime_types_and_updates_mimeapps_list() {
+        let raw = "\
+[Desktop Entry]
+Type=Application
+Name=Image Viewer
+Exec=rage-preview %f
+MimeType=image/png;image/jpeg;
+";
+        let viewer = parse_desktop_entry("rage-preview", Path::new("/tmp/preview.desktop"), raw).unwrap();
+        assert_eq!(viewer.mime_types, vec!["image/png", "image/jpeg"]);
+        let apps = vec![viewer];
+        let matched = apps_for_mime(&apps, "image/png");
+        assert_eq!(matched.len(), 1);
+        assert_eq!(matched[0].id, "rage-preview");
+
+        let tmp = std::env::temp_dir().join(format!("rage_mimeapps_test_{}.list", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        set_default_app_for_mime_in(&tmp, "image/png", "rage-preview").unwrap();
+        let saved = fs::read_to_string(&tmp).unwrap();
+        assert_eq!(
+            parse_default_app_for_mime(&saved, "image/png").as_deref(),
+            Some("rage-preview.desktop")
+        );
+        set_default_app_for_mime_in(&tmp, "image/png", "other.desktop").unwrap();
+        let updated = fs::read_to_string(&tmp).unwrap();
+        assert_eq!(
+            parse_default_app_for_mime(&updated, "image/png").as_deref(),
+            Some("other.desktop")
+        );
+        let _ = fs::remove_file(&tmp);
     }
 }

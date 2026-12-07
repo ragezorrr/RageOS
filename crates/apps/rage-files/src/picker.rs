@@ -1,6 +1,7 @@
 //! Native Open / Save File Picker mode (`--pick-file` / `--save-file`) for RageOS applications.
 
 use std::{
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -9,14 +10,17 @@ use std::{
 use rage_sys::system_info::{scan_mounted_volumes, MountedVolume};
 use rage_theme::{Color, RageTheme};
 use rage_ui::{
-    apply_theme_snapshot, draw_glyph_icon, draw_squircle_icon, run_app, ActionValue, Canvas,
-    FontCache, IconKind, KeyInput, Keysym, RageApp, Rect, ThemeSnapshot, UiContext, UiInteraction,
-    Widget, WidgetAction, WindowOp,
+    apply_theme_snapshot, draw_squircle_icon, draw_glyph_icon, image_dimensions, run_app,
+    ActionValue, Canvas, FontCache, IconKind, KeyInput, Keysym, RageApp, Rect, ThemeSnapshot,
+    UiContext, UiInteraction, Widget, WidgetAction, WindowOp,
 };
 
 use crate::{
-    format_size, icon_for_file, load_bookmarks_from, read_directory_sorted_opts, bookmarks_config_path,
-    FileItem, ViewPlace,
+    ops::{
+        bookmarks_config_path, format_size, icon_for_file, load_bookmarks_from,
+        read_directory_sorted_opts, FileItem, ViewPlace,
+    },
+    thumbs::{is_thumbnail_supported, ThumbnailCache},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,19 +74,23 @@ pub(crate) struct FilePickerApp {
     mode: PickerMode,
     title: String,
     accept_label: Option<String>,
-    current_dir: PathBuf,
+    pub(crate) current_dir: PathBuf,
     bookmarks: Vec<PathBuf>,
     volumes: Vec<MountedVolume>,
     sidebar_idx: usize,
-    entries: Vec<FileItem>,
-    selected_idx: Option<usize>,
-    search: String,
-    save_name: String,
+    pub(crate) entries: Vec<FileItem>,
+    pub(crate) selected_idx: Option<usize>,
+    pub(crate) search: String,
+    pub(crate) show_hidden: bool,
+    pub(crate) creating_folder: Option<String>,
+    pub(crate) pending_focus_input: Option<String>,
+    pub(crate) save_name: String,
     filter_exts: Vec<String>,
     scroll_row: usize,
     last_click: Option<(usize, Instant)>,
     last_view_size: (f32, f32),
     pending_op: Option<WindowOp>,
+    thumbs: ThumbnailCache,
     chosen_out: Arc<Mutex<Option<PathBuf>>>,
 }
 
@@ -123,12 +131,16 @@ impl FilePickerApp {
             entries: Vec::new(),
             selected_idx: None,
             search: String::new(),
+            show_hidden: false,
+            creating_folder: None,
+            pending_focus_input: None,
             save_name: default_name.unwrap_or_else(|| "untitled.txt".into()),
             filter_exts,
             scroll_row: 0,
             last_click: None,
             last_view_size: (740.0, 480.0),
             pending_op: None,
+            thumbs: ThumbnailCache::new(),
             chosen_out,
         };
         app.reload();
@@ -150,10 +162,28 @@ impl FilePickerApp {
             .unwrap_or_else(|| self.current_dir.clone())
     }
 
+    fn preview_active(&self) -> bool {
+        self.mode == PickerMode::Open
+            && self
+                .selected_idx
+                .and_then(|i| self.entries.get(i))
+                .is_some_and(|item| !item.is_dir && is_thumbnail_supported(&item.path))
+    }
+
+    fn list_width(&self, width: f32) -> f32 {
+        let cx = 196.0 + 12.0;
+        let full_cw = (width - cx - 14.0).max(200.0);
+        if self.preview_active() && full_cw >= 380.0 {
+            full_cw - 172.0
+        } else {
+            full_cw
+        }
+    }
+
     fn sidebar_targets(&self) -> Vec<(String, IconKind, Option<PathBuf>)> {
         let mut out = vec![("##FAVORITES".into(), IconKind::Home, None)];
         for p in ViewPlace::ALL {
-            if p != ViewPlace::Trash {
+            if !matches!(p, ViewPlace::Trash | ViewPlace::Recent) {
                 out.push((p.label().into(), p.icon(), Some(p.resolve_path())));
             }
         }
@@ -178,10 +208,10 @@ impl FilePickerApp {
         out
     }
 
-    fn reload(&mut self) {
+    pub(crate) fn reload(&mut self) {
         self.selected_idx = None;
         self.scroll_row = 0;
-        let raw = read_directory_sorted_opts(&self.current_dir, &self.search, false);
+        let raw = read_directory_sorted_opts(&self.current_dir, &self.search, self.show_hidden);
         self.entries = if self.mode == PickerMode::SelectDir {
             raw.into_iter().filter(|item| item.is_dir).collect()
         } else {
@@ -198,6 +228,20 @@ impl FilePickerApp {
         if dir.is_dir() {
             self.current_dir = dir;
             self.reload();
+        }
+    }
+
+    pub(crate) fn commit_new_folder(&mut self) {
+        let Some(raw) = self.creating_folder.take() else {
+            return;
+        };
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
+            return;
+        }
+        let target = self.current_dir.join(trimmed);
+        if fs::create_dir(&target).is_ok() {
+            self.navigate_to(target);
         }
     }
 
@@ -239,8 +283,8 @@ impl FilePickerApp {
         let sb_w = 196.0;
         let top = self.theme.geometry.titlebar_height + 8.0;
         let cx = sb_w + 12.0;
-        let cw = (width - cx - 14.0).max(200.0);
-        let list_y = top + 38.0;
+        let cw = self.list_width(width);
+        let list_y = top + if self.creating_folder.is_some() { 74.0 } else { 38.0 };
         let list_h = (height - list_y - 54.0).max(100.0);
         if px < cx || px > cx + cw || py < list_y || py > list_y + list_h {
             return None;
@@ -281,6 +325,18 @@ impl RageApp for FilePickerApp {
         self.pending_op.take()
     }
 
+    fn take_focus_request(&mut self) -> Option<String> {
+        self.pending_focus_input.take()
+    }
+
+    fn has_pending_background(&self) -> bool {
+        self.thumbs.has_pending()
+    }
+
+    fn poll_background(&mut self) -> bool {
+        self.thumbs.poll()
+    }
+
     fn hover_motion_needs_redraw(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
         true
     }
@@ -290,17 +346,18 @@ impl RageApp for FilePickerApp {
         let sb_w = 196.0;
         let top = ctx.titlebar_height + 8.0;
         let cx = sb_w + 12.0;
-        let cw = (ctx.width - cx - 14.0).max(200.0);
+        let full_cw = (ctx.width - cx - 14.0).max(200.0);
+        let list_w = self.list_width(ctx.width);
         let accent = self.theme.palette().accent;
         let sb_items: Vec<(String, IconKind)> = self
             .sidebar_targets()
             .into_iter()
             .map(|(l, i, _)| (l, i))
             .collect();
-        let list_y = top + 38.0;
+        let list_y = top + if self.creating_folder.is_some() { 74.0 } else { 38.0 };
         let list_h = (ctx.height - list_y - 54.0).max(100.0);
 
-        let search_w = (cw - 56.0).max(100.0);
+        let search_w = (full_cw - 208.0).max(90.0);
         let mut widgets = vec![
             Widget::SplitSidebar {
                 rect: Rect::new(0.0, top, sb_w, (ctx.height - top - 8.0).max(140.0)),
@@ -315,7 +372,7 @@ impl RageApp for FilePickerApp {
                 placeholder: format!("Filter in {}...", self.current_dir.display()),
             },
             Widget::GlassButton {
-                rect: Rect::new(cx + search_w + 6.0, top, 50.0, 30.0),
+                rect: Rect::new(cx + search_w + 6.0, top, 42.0, 30.0),
                 id: "pick_up".into(),
                 label: "Up".into(),
                 tint: None,
@@ -323,11 +380,65 @@ impl RageApp for FilePickerApp {
                 destructive: false,
                 loading: false,
             },
+            Widget::GlassButton {
+                rect: Rect::new(cx + search_w + 54.0, top, 84.0, 30.0),
+                id: "pick_new_folder".into(),
+                label: "+ Folder".into(),
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
+            },
+            Widget::GlassButton {
+                rect: Rect::new(cx + search_w + 144.0, top, 64.0, 30.0),
+                id: "pick_hidden".into(),
+                label: if self.show_hidden { "Dot:On" } else { "Dot:Off" }.into(),
+                tint: self.show_hidden.then_some(accent),
+                icon: None,
+                destructive: false,
+                loading: false,
+            },
             Widget::Card {
-                rect: Rect::new(cx, list_y, cw, list_h),
+                rect: Rect::new(cx, list_y, list_w, list_h),
                 children: Vec::new(),
             },
         ];
+
+        if let Some(ref folder_name) = self.creating_folder {
+            widgets.push(Widget::TextInput {
+                rect: Rect::new(cx, top + 38.0, (full_cw - 156.0).max(120.0), 30.0),
+                id: "pick_new_folder_input".into(),
+                text: folder_name.clone(),
+                placeholder: "New folder name (Enter to create)...".into(),
+            });
+            widgets.push(Widget::GlassButton {
+                rect: Rect::new(cx + full_cw - 148.0, top + 38.0, 72.0, 30.0),
+                id: "pick_new_folder_ok".into(),
+                label: "Create".into(),
+                tint: Some(accent),
+                icon: None,
+                destructive: false,
+                loading: false,
+            });
+            widgets.push(Widget::GlassButton {
+                rect: Rect::new(cx + full_cw - 70.0, top + 38.0, 70.0, 30.0),
+                id: "pick_new_folder_cancel".into(),
+                label: "Cancel".into(),
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
+            });
+        }
+
+        if list_w < full_cw {
+            let px = cx + list_w + 10.0;
+            let pw = full_cw - list_w - 10.0;
+            widgets.push(Widget::Card {
+                rect: Rect::new(px, list_y, pw, list_h),
+                children: Vec::new(),
+            });
+        }
 
         let bot_y = ctx.height - 42.0;
         let ok_label: String = self.accept_label.clone().unwrap_or_else(|| match self.mode {
@@ -391,8 +502,9 @@ impl RageApp for FilePickerApp {
         let sb_w = 196.0;
         let top = self.theme.geometry.titlebar_height + 8.0;
         let cx = sb_w + 12.0;
-        let cw = (width - cx - 14.0).max(200.0);
-        let list_y = top + 38.0;
+        let full_cw = (width - cx - 14.0).max(200.0);
+        let cw = self.list_width(width);
+        let list_y = top + if self.creating_folder.is_some() { 74.0 } else { 38.0 };
         let list_h = (height - list_y - 54.0).max(100.0);
         let row_h = 28.0;
         let vis = (list_h / row_h).floor().max(1.0) as usize;
@@ -432,6 +544,46 @@ impl RageApp for FilePickerApp {
             };
             canvas.draw_text_tabular(fonts, &sz, r.x + r.w - 72.0, r.y + 18.0, 12.0, sec, false);
         }
+
+        if cw < full_cw {
+            if let Some(item) = self.selected_idx.and_then(|i| self.entries.get(i)) {
+                let px = cx + cw + 18.0;
+                let pw = full_cw - cw - 26.0;
+                if let Some(img) = self.thumbs.request_or_get(&item.path, item.modified_secs) {
+                    let max_h = (list_h - 76.0).max(64.0);
+                    let scale = (pw / img.width.max(1) as f32)
+                        .min(max_h / img.height.max(1) as f32)
+                        .min(1.0);
+                    let dw = (img.width as f32 * scale).max(24.0);
+                    let dh = (img.height as f32 * scale).max(24.0);
+                    let dx = px + (pw - dw) * 0.5;
+                    let dy = list_y + 14.0;
+                    canvas.fill_image_rounded(dx, dy, dw, dh, 8.0, &img, 1.0);
+                }
+                let lbl_name = fonts.elide_text(&item.name, pw, 12.0, true);
+                canvas.draw_text_bold(
+                    fonts,
+                    &lbl_name,
+                    px,
+                    list_y + list_h - 42.0,
+                    12.0,
+                    palette.text_primary,
+                );
+                let dims = image_dimensions(&item.path)
+                    .map(|(w, h)| format!("{w}×{h} • "))
+                    .unwrap_or_default();
+                let info = format!("{dims}{}", format_size(item.size_bytes));
+                let el_info = fonts.elide_text(&info, pw, 11.5, false);
+                canvas.draw_text(
+                    fonts,
+                    &el_info,
+                    px,
+                    list_y + list_h - 22.0,
+                    11.5,
+                    palette.text_secondary,
+                );
+            }
+        }
     }
 
     fn on_viewport_press(&mut self, px: f32, py: f32, button: u32, width: f32, height: f32) -> bool {
@@ -442,8 +594,8 @@ impl RageApp for FilePickerApp {
             let sb_w = 196.0;
             let top = self.theme.geometry.titlebar_height + 8.0;
             let cx = sb_w + 12.0;
-            let cw = (width - cx - 14.0).max(200.0);
-            let list_y = top + 38.0;
+            let cw = self.list_width(width);
+            let list_y = top + if self.creating_folder.is_some() { 74.0 } else { 38.0 };
             let list_h = (height - list_y - 54.0).max(100.0);
             if px >= cx && px <= cx + cw && py >= list_y && py <= list_y + list_h && self.selected_idx.take().is_some() {
                 return true;
@@ -480,7 +632,8 @@ impl RageApp for FilePickerApp {
     fn on_scroll(&mut self, delta_y: f64) {
         let (_, height) = self.last_view_size;
         let top = self.theme.geometry.titlebar_height + 8.0;
-        let list_h = (height - (top + 38.0) - 54.0).max(100.0);
+        let list_y = top + if self.creating_folder.is_some() { 74.0 } else { 38.0 };
+        let list_h = (height - list_y - 54.0).max(100.0);
         let vis = (list_h / 28.0).floor().max(1.0) as usize;
         let max_s = self.entries.len().saturating_sub(vis);
         if delta_y > 0.0 {
@@ -493,12 +646,29 @@ impl RageApp for FilePickerApp {
     fn on_shortcut_key_ex(
         &mut self,
         sym: Keysym,
-        _ctrl: bool,
-        _shift: bool,
+        ctrl: bool,
+        shift: bool,
         focused_input: Option<&str>,
     ) -> bool {
         if sym == Keysym::Escape {
+            if self.creating_folder.take().is_some() {
+                return true;
+            }
             self.cancel();
+            return true;
+        }
+        if ctrl && (sym == Keysym::h || sym == Keysym::H) {
+            self.show_hidden = !self.show_hidden;
+            self.reload();
+            return true;
+        }
+        if ctrl && shift && (sym == Keysym::n || sym == Keysym::N) {
+            self.creating_folder = Some("New Folder".into());
+            self.pending_focus_input = Some("pick_new_folder_input".into());
+            return true;
+        }
+        if ctrl && (sym == Keysym::f || sym == Keysym::F) {
+            self.pending_focus_input = Some("pick_search".into());
             return true;
         }
         if sym == Keysym::Return && focused_input.is_none() {
@@ -520,11 +690,26 @@ impl RageApp for FilePickerApp {
                     self.navigate_to(parent.to_path_buf());
                 }
             }
+            ("pick_new_folder", ActionValue::Trigger) => {
+                self.creating_folder = Some("New Folder".into());
+                self.pending_focus_input = Some("pick_new_folder_input".into());
+            }
+            ("pick_new_folder_ok", ActionValue::Trigger) => self.commit_new_folder(),
+            ("pick_new_folder_cancel", ActionValue::Trigger) => {
+                self.creating_folder = None;
+            }
+            ("pick_hidden", ActionValue::Trigger) => {
+                self.show_hidden = !self.show_hidden;
+                self.reload();
+            }
             ("pick_cancel", ActionValue::Trigger) => self.cancel(),
             ("pick_ok", ActionValue::Trigger) => self.confirm(),
             ("pick_search", ActionValue::Text(t)) => {
                 self.search = t;
                 self.reload();
+            }
+            ("pick_new_folder_input", ActionValue::Text(t)) => {
+                self.creating_folder = Some(t);
             }
             ("save_name", ActionValue::Text(t)) => {
                 self.save_name = t;
@@ -546,6 +731,17 @@ impl RageApp for FilePickerApp {
                 }
                 KeyInput::Enter => self.confirm(),
             },
+            "pick_new_folder_input" => {
+                if let Some(ref mut name) = self.creating_folder {
+                    match key {
+                        KeyInput::Char(c) => name.push(c),
+                        KeyInput::Backspace => {
+                            name.pop();
+                        }
+                        KeyInput::Enter => self.commit_new_folder(),
+                    }
+                }
+            }
             "save_name" => match key {
                 KeyInput::Char(c) => self.save_name.push(c),
                 KeyInput::Backspace => {

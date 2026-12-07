@@ -1,13 +1,19 @@
-//! RageOS File Manager (`rage-files`), supporting grid/list views, tabs, thumbnails, Quick Preview, DnD, and Trash.
+//! RageOS File Manager (`rage-files`), supporting grid/list views, split view, tabs,
+//! XDG thumbnails, Quick Preview, cross-window Wayland DnD, `inotify` watching, and Trash.
 
-mod picker;
+mod context_menu;
+mod dnd;
+mod input;
 mod ops;
+mod pane;
+mod picker;
+mod properties;
 mod thumbs;
+mod view;
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, VecDeque},
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::{
@@ -18,124 +24,39 @@ use std::{
 };
 
 use rage_sys::{
-    archive::{compress_to_zip, extract_archive, is_archive_path, ArchiveError},
+    archive::{
+        compress_to_tar_gz, compress_to_tar_zst, compress_to_zip, extract_archive,
+        extract_archive_to_subfolder, is_archive_path, ArchiveError,
+    },
+    fs_watch::DirWatcher,
+    recent::{read_recent_files, record_recent_file},
     system_info::{
-        mount_volume, scan_mounted_volumes, scan_unmounted_volumes, unmount_volume, MountedVolume,
-        UnmountedVolume,
+        mount_volume, query_fs_space, scan_mounted_volumes, scan_unmounted_volumes, FsSpaceInfo,
+        MountedVolume, UnmountedVolume,
     },
-    trash::{empty_trash, list_trash, move_to_trash, restore_from_trash, TrashEntry},
+    trash::{list_trash, move_to_trash, restore_from_trash, TrashEntry},
 };
-use rage_theme::{Color, RageTheme, ThemeMode};
+use rage_theme::RageTheme;
 use rage_ui::{
-    apply_theme_snapshot, clipboard_get_file_uris, clipboard_set, ctx_menu_disabled,
-    draw_glyph_icon, draw_squircle_icon, run_app, split_sidebar_hit_index, ActionValue, Canvas,
-    FontCache, IconKind, KeyInput, Keysym, RageApp, Rect, ThemeSnapshot, UiContext, UiInteraction,
-    Widget, WidgetAction,
+    apply_theme_snapshot, clipboard_get_file_uris, clipboard_set, run_app, Canvas, FontCache,
+    IconKind, KeyInput, Keysym, OutgoingDnd, RageApp, Rect, ThemeSnapshot, UiContext,
+    UiInteraction, Widget, WidgetAction,
 };
-use thumbs::{is_thumbnail_image, QuickPreviewState, ThumbnailCache};
 
+use dnd::{DropTarget, ItemDrag};
 use ops::*;
-
-#[derive(Debug, Clone, Copy)]
-struct DragSelect {
-    button: u32,
-    start_x: f32,
-    start_y: f32,
-    cur_x: f32,
-    cur_y: f32,
-    active: bool,
-    additive: bool,
-}
-
-impl DragSelect {
-    fn rect(self) -> Rect {
-        let x0 = self.start_x.min(self.cur_x);
-        let y0 = self.start_y.min(self.cur_y);
-        let x1 = self.start_x.max(self.cur_x);
-        let y1 = self.start_y.max(self.cur_y);
-        Rect::new(x0, y0, (x1 - x0).max(1.0), (y1 - y0).max(1.0))
-    }
-}
-
-fn rects_intersect(a: Rect, b: Rect) -> bool {
-    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
-}
-
-#[derive(Debug, Clone)]
-struct TabState {
-    current_dir: PathBuf,
-    history: Vec<PathBuf>,
-    history_pos: usize,
-    in_trash: bool,
-    search: String,
-    scroll_row: usize,
-    scroll_accum: f32,
-}
-
-#[derive(Debug, Clone)]
-enum DropTarget {
-    Folder {
-        dir: PathBuf,
-        rect: Rect,
-        label: String,
-    },
-    Trash {
-        rect: Rect,
-    },
-}
-
-impl DropTarget {
-    fn rect(&self) -> Rect {
-        match self {
-            Self::Folder { rect, .. } | Self::Trash { rect } => *rect,
-        }
-    }
-
-    fn label(&self) -> &str {
-        match self {
-            Self::Folder { label, .. } => label,
-            Self::Trash { .. } => "Trash",
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-struct ItemDrag {
-    paths: Vec<PathBuf>,
-    start_x: f32,
-    start_y: f32,
-    cur_x: f32,
-    cur_y: f32,
-    active: bool,
-    drop_target: Option<DropTarget>,
-}
+use pane::*;
+use properties::PropertiesApp;
+use thumbs::{QuickPreviewState, ThumbnailCache};
 
 type ContextMenuItems = Vec<(String, bool)>;
-type FinishedFileOp = (FileOpKind, PathBuf, Vec<(PathBuf, PathBuf)>, Option<String>, bool);
-
-#[derive(Debug, Clone)]
-struct BatchRenameState {
-    targets: Vec<PathBuf>,
-    pattern: String,
-}
-
-struct DirLoadJob {
-    gen: u64,
-    cancel: Arc<AtomicBool>,
-    rx: mpsc::Receiver<Vec<FileItem>>,
-    root: PathBuf,
-    query: String,
-}
-
-struct MountJob {
-    label: String,
-    rx: mpsc::Receiver<Result<PathBuf, String>>,
-}
-
-enum BgPollResult {
-    Volumes(Vec<MountedVolume>, Vec<UnmountedVolume>),
-    DirChanged(PathBuf, Option<(i64, usize)>),
-}
+type FinishedFileOp = (
+    FileOpKind,
+    PathBuf,
+    Vec<(PathBuf, PathBuf)>,
+    Option<String>,
+    bool,
+);
 
 fn execute_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
     let active: Vec<(PathBuf, PathBuf)> = pairs
@@ -198,65 +119,82 @@ fn execute_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<Vec<(PathBuf, Pa
     Ok(active)
 }
 
-struct FilesApp {
-    theme: RageTheme,
-    measure_fonts: FontCache,
-    sidebar_idx: usize,
-    bookmarks: Vec<PathBuf>,
-    volumes: Vec<MountedVolume>,
-    unmounted_volumes: Vec<UnmountedVolume>,
-    last_volume_poll: Instant,
-    sidebar_context_menu: Option<(f32, f32, SidebarEntry)>,
-    tabs: Vec<TabState>,
-    active_tab: usize,
-    current_dir: PathBuf,
-    history: Vec<PathBuf>,
-    history_pos: usize,
-    in_trash: bool,
-    list_mode: bool,
-    show_hidden: bool,
-    sort_field: SortField,
-    sort_asc: bool,
-    search: String,
-    search_recursive: bool,
-    entries: Vec<FileItem>,
-    trash_entries: Vec<TrashEntry>,
-    selected_idx: Option<usize>,
-    selected_indices: BTreeSet<usize>,
-    drag_select: Option<DragSelect>,
-    drag_base_selection: BTreeSet<usize>,
-    item_drag: Option<ItemDrag>,
-    last_pointer: (f32, f32),
-    ctrl_down: bool,
-    shift_down: bool,
-    last_click: Option<(usize, Instant)>,
-    clipboard: Option<ClipboardOp>,
-    undo_stack: Vec<UndoAction>,
-    renaming: Option<(PathBuf, String)>,
-    batch_rename: Option<BatchRenameState>,
-    path_bar: Option<String>,
-    pending_focus_input: Option<String>,
-    context_menu: Option<(f32, f32, ContextMenuItems)>,
-    last_hover_list_row: Option<usize>,
-    scroll_row: usize,
-    scroll_accum: f32,
-    scrollbar_drag: bool,
-    last_view_size: (f32, f32),
-    archive_job: Option<ArchiveJob>,
-    file_op_job: Option<FileOpJob>,
-    dir_load_job: Option<DirLoadJob>,
-    dir_load_gen: u64,
-    mount_job: Option<MountJob>,
-    bg_poll_in_flight: bool,
-    bg_poll_rx: Option<mpsc::Receiver<BgPollResult>>,
-    thumbs: ThumbnailCache,
-    quick_preview: Option<QuickPreviewState>,
-    confirm_empty_trash: bool,
-    confirm_delete_permanent: bool,
-    confirm_run_executable: Option<PathBuf>,
-    dir_fingerprint: Option<(i64, usize)>,
-    last_dir_poll: Instant,
-    status: String,
+pub(crate) struct FilesApp {
+    pub(crate) theme: RageTheme,
+    pub(crate) measure_fonts: FontCache,
+    pub(crate) sidebar_idx: usize,
+    pub(crate) bookmarks: Vec<PathBuf>,
+    pub(crate) volumes: Vec<MountedVolume>,
+    pub(crate) unmounted_volumes: Vec<UnmountedVolume>,
+    pub(crate) volume_spaces: HashMap<PathBuf, FsSpaceInfo>,
+    pub(crate) dir_space: Option<FsSpaceInfo>,
+    pub(crate) last_volume_poll: Instant,
+    pub(crate) sidebar_context_menu: Option<(f32, f32, SidebarEntry)>,
+    pub(crate) tabs: Vec<TabState>,
+    pub(crate) active_tab: usize,
+    pub(crate) secondary_pane: Option<PaneState>,
+    pub(crate) active_pane: usize,
+    pub(crate) current_dir: PathBuf,
+    pub(crate) history: Vec<PathBuf>,
+    pub(crate) history_pos: usize,
+    pub(crate) in_trash: bool,
+    pub(crate) in_recent: bool,
+    pub(crate) list_mode: bool,
+    pub(crate) show_hidden: bool,
+    pub(crate) sort_field: SortField,
+    pub(crate) sort_asc: bool,
+    pub(crate) search: String,
+    pub(crate) search_recursive: bool,
+    pub(crate) search_filter: SearchFilterKind,
+    pub(crate) entries: Vec<FileItem>,
+    pub(crate) trash_entries: Vec<TrashEntry>,
+    pub(crate) selected_idx: Option<usize>,
+    pub(crate) selected_indices: BTreeSet<usize>,
+    pub(crate) drag_select: Option<DragSelect>,
+    pub(crate) drag_base_selection: BTreeSet<usize>,
+    pub(crate) item_drag: Option<ItemDrag>,
+    pub(crate) pending_dnd_start: Option<OutgoingDnd>,
+    pub(crate) external_dnd_target: Option<DropTarget>,
+    pub(crate) last_pointer: (f32, f32),
+    pub(crate) ctrl_down: bool,
+    pub(crate) shift_down: bool,
+    pub(crate) last_click: Option<(usize, Instant)>,
+    pub(crate) clipboard: Option<ClipboardOp>,
+    pub(crate) undo_stack: Vec<UndoAction>,
+    pub(crate) redo_stack: Vec<UndoAction>,
+    pub(crate) renaming: Option<(PathBuf, String)>,
+    pub(crate) batch_rename: Option<BatchRenameState>,
+    pub(crate) conflict_prompt: Option<ConflictPromptState>,
+    pub(crate) open_with: Option<OpenWithState>,
+    pub(crate) path_bar: Option<String>,
+    pub(crate) pending_focus_input: Option<String>,
+    pub(crate) context_menu: Option<(f32, f32, ContextMenuItems)>,
+    pub(crate) last_hover_list_row: Option<usize>,
+    pub(crate) scroll_row: usize,
+    pub(crate) scroll_accum: f32,
+    pub(crate) scrollbar_drag: bool,
+    pub(crate) last_view_size: (f32, f32),
+    pub(crate) archive_job: Option<ArchiveJob>,
+    pub(crate) file_op_job: Option<FileOpJob>,
+    pub(crate) file_op_queue: VecDeque<QueuedFileOp>,
+    pub(crate) dir_load_job: Option<DirLoadJob>,
+    pub(crate) dir_load_gen: u64,
+    pub(crate) mount_job: Option<MountJob>,
+    pub(crate) unmount_job: Option<UnmountJob>,
+    pub(crate) bg_poll_in_flight: bool,
+    pub(crate) bg_poll_rx: Option<mpsc::Receiver<BgPollResult>>,
+    pub(crate) dir_watcher: Option<DirWatcher>,
+    pub(crate) secondary_watcher: Option<DirWatcher>,
+    pub(crate) thumbs: ThumbnailCache,
+    pub(crate) quick_preview: Option<QuickPreviewState>,
+    pub(crate) confirm_empty_trash: bool,
+    pub(crate) confirm_delete_permanent: bool,
+    pub(crate) confirm_run_executable: Option<PathBuf>,
+    pub(crate) dir_fingerprint: Option<(i64, usize)>,
+    pub(crate) last_dir_poll: Instant,
+    pub(crate) typeahead_buf: String,
+    pub(crate) typeahead_at: Instant,
+    pub(crate) status: String,
 }
 
 impl FilesApp {
@@ -286,7 +224,10 @@ impl FilesApp {
                     place = ViewPlace::ALL
                         .iter()
                         .copied()
-                        .find(|p| *p != ViewPlace::Trash && p.resolve_path() == start_dir)
+                        .find(|p| {
+                            !matches!(p, ViewPlace::Trash | ViewPlace::Recent)
+                                && p.resolve_path() == start_dir
+                        })
                         .unwrap_or(ViewPlace::Home);
                 } else if resolved.is_file() {
                     if let Some(parent) = resolved.parent() {
@@ -308,6 +249,7 @@ impl FilesApp {
             history: vec![start_dir.clone()],
             history_pos: 0,
             in_trash: start_in_trash,
+            in_recent: false,
             search: String::new(),
             scroll_row: 0,
             scroll_accum: 0.0,
@@ -319,20 +261,26 @@ impl FilesApp {
             bookmarks,
             volumes,
             unmounted_volumes: Vec::new(),
+            volume_spaces: HashMap::new(),
+            dir_space: None,
             last_volume_poll: Instant::now() - Duration::from_millis(2850),
             sidebar_context_menu: None,
             tabs: vec![init_tab],
             active_tab: 0,
+            secondary_pane: None,
+            active_pane: 0,
             current_dir: start_dir.clone(),
             history: vec![start_dir],
             history_pos: 0,
             in_trash: start_in_trash,
+            in_recent: false,
             list_mode: false,
             show_hidden: false,
             sort_field: SortField::Name,
             sort_asc: true,
             search: String::new(),
             search_recursive: false,
+            search_filter: SearchFilterKind::All,
             entries: Vec::new(),
             trash_entries: Vec::new(),
             selected_idx: None,
@@ -340,14 +288,19 @@ impl FilesApp {
             drag_select: None,
             drag_base_selection: BTreeSet::new(),
             item_drag: None,
+            pending_dnd_start: None,
+            external_dnd_target: None,
             last_pointer: (-1.0, -1.0),
             ctrl_down: false,
             shift_down: false,
             last_click: None,
             clipboard: None,
             undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             renaming: None,
             batch_rename: None,
+            conflict_prompt: None,
+            open_with: None,
             path_bar: None,
             pending_focus_input: None,
             context_menu: None,
@@ -358,11 +311,15 @@ impl FilesApp {
             last_view_size: (828.0, 520.0),
             archive_job: None,
             file_op_job: None,
+            file_op_queue: VecDeque::new(),
             dir_load_job: None,
             dir_load_gen: 0,
             mount_job: None,
+            unmount_job: None,
             bg_poll_in_flight: false,
             bg_poll_rx: None,
+            dir_watcher: DirWatcher::new().ok(),
+            secondary_watcher: DirWatcher::new().ok(),
             thumbs: ThumbnailCache::new(),
             quick_preview: None,
             confirm_empty_trash: false,
@@ -370,6 +327,8 @@ impl FilesApp {
             confirm_run_executable: None,
             dir_fingerprint: None,
             last_dir_poll: Instant::now(),
+            typeahead_buf: String::new(),
+            typeahead_at: Instant::now() - Duration::from_secs(10),
             status: String::new(),
         };
         app.sync_sidebar_idx();
@@ -384,7 +343,24 @@ impl FilesApp {
         app
     }
 
-    fn build_sidebar_entries(&self) -> Vec<SidebarEntry> {
+    pub(crate) fn status_with_space(&self) -> String {
+        if self.in_trash || self.in_recent || self.file_op_job.is_some() || self.archive_job.is_some() {
+            return self.status.clone();
+        }
+        if let Some(space) = self.dir_space {
+            if space.total_bytes > 0 && !self.status.contains("free") {
+                return format!(
+                    "{}   •   {} free of {}",
+                    self.status,
+                    format_size(space.available_bytes),
+                    format_size(space.total_bytes)
+                );
+            }
+        }
+        self.status.clone()
+    }
+
+    pub(crate) fn build_sidebar_entries(&self) -> Vec<SidebarEntry> {
         let mut out = Vec::new();
         out.push(SidebarEntry::Header("FAVORITES"));
         for p in ViewPlace::ALL {
@@ -404,7 +380,7 @@ impl FilesApp {
         out
     }
 
-    fn sidebar_widget_items(&self) -> Vec<(String, IconKind)> {
+    pub(crate) fn sidebar_widget_items(&self) -> Vec<(String, IconKind)> {
         self.build_sidebar_entries()
             .into_iter()
             .map(|entry| match entry {
@@ -439,18 +415,26 @@ impl FilesApp {
             .collect()
     }
 
-    fn sync_sidebar_idx(&mut self) {
+    pub(crate) fn sync_sidebar_idx(&mut self) {
         let entries = self.build_sidebar_entries();
         self.sidebar_idx = if self.in_trash {
             entries
                 .iter()
                 .position(|e| matches!(e, SidebarEntry::Place(ViewPlace::Trash)))
                 .unwrap_or(usize::MAX)
+        } else if self.in_recent {
+            entries
+                .iter()
+                .position(|e| matches!(e, SidebarEntry::Place(ViewPlace::Recent)))
+                .unwrap_or(usize::MAX)
         } else {
             entries
                 .iter()
                 .position(|e| match e {
-                    SidebarEntry::Place(p) => *p != ViewPlace::Trash && p.resolve_path() == self.current_dir,
+                    SidebarEntry::Place(p) => {
+                        !matches!(p, ViewPlace::Trash | ViewPlace::Recent)
+                            && p.resolve_path() == self.current_dir
+                    }
                     SidebarEntry::Bookmark(p) => *p == self.current_dir,
                     SidebarEntry::Root => self.current_dir == Path::new("/"),
                     SidebarEntry::Volume(v) => v.mount == self.current_dir,
@@ -460,13 +444,13 @@ impl FilesApp {
         };
     }
 
-    fn pin_bookmark(&mut self, dir: PathBuf) {
+    pub(crate) fn pin_bookmark(&mut self, dir: PathBuf) {
         if !dir.is_dir() {
             return;
         }
         if ViewPlace::ALL
             .iter()
-            .any(|p| *p != ViewPlace::Trash && p.resolve_path() == dir)
+            .any(|p| !matches!(p, ViewPlace::Trash | ViewPlace::Recent) && p.resolve_path() == dir)
             || dir == Path::new("/")
         {
             self.status = "Already in sidebar".into();
@@ -481,7 +465,7 @@ impl FilesApp {
         }
     }
 
-    fn unpin_bookmark(&mut self, dir: &Path) {
+    pub(crate) fn unpin_bookmark(&mut self, dir: &Path) {
         if let Some(pos) = self.bookmarks.iter().position(|p| p == dir) {
             self.bookmarks.remove(pos);
             save_bookmarks_to(&bookmarks_config_path(), &self.bookmarks);
@@ -490,7 +474,7 @@ impl FilesApp {
         }
     }
 
-    fn request_empty_trash(&mut self) {
+    pub(crate) fn request_empty_trash(&mut self) {
         if self.entries.is_empty() {
             self.status = "Trash is already empty".into();
         } else {
@@ -498,12 +482,12 @@ impl FilesApp {
         }
     }
 
-    fn is_selected(&self, idx: usize) -> bool {
+    pub(crate) fn is_selected(&self, idx: usize) -> bool {
         self.selected_indices.contains(&idx)
             || (self.selected_indices.is_empty() && self.selected_idx == Some(idx))
     }
 
-    fn selected_count(&self) -> usize {
+    pub(crate) fn selected_count(&self) -> usize {
         if !self.selected_indices.is_empty() {
             self.selected_indices
                 .iter()
@@ -516,14 +500,14 @@ impl FilesApp {
         }
     }
 
-    fn selected_item(&self) -> Option<&FileItem> {
+    pub(crate) fn selected_item(&self) -> Option<&FileItem> {
         self.selected_idx
             .filter(|&i| i < self.entries.len())
             .or_else(|| self.selected_indices.iter().next().copied().filter(|&i| i < self.entries.len()))
             .and_then(|i| self.entries.get(i))
     }
 
-    fn selected_items(&self) -> Vec<FileItem> {
+    pub(crate) fn selected_items(&self) -> Vec<FileItem> {
         if !self.selected_indices.is_empty() {
             self.selected_indices
                 .iter()
@@ -537,7 +521,7 @@ impl FilesApp {
         }
     }
 
-    fn select_single(&mut self, idx: usize) {
+    pub(crate) fn select_single(&mut self, idx: usize) {
         self.selected_indices.clear();
         if idx < self.entries.len() {
             self.selected_indices.insert(idx);
@@ -547,7 +531,7 @@ impl FilesApp {
         }
     }
 
-    fn toggle_select(&mut self, idx: usize) {
+    pub(crate) fn toggle_select(&mut self, idx: usize) {
         if idx >= self.entries.len() {
             return;
         }
@@ -567,7 +551,7 @@ impl FilesApp {
         }
     }
 
-    fn select_range(&mut self, to: usize) {
+    pub(crate) fn select_range(&mut self, to: usize) {
         if self.entries.is_empty() || to >= self.entries.len() {
             return;
         }
@@ -580,24 +564,26 @@ impl FilesApp {
         self.selected_idx = Some(anchor);
     }
 
-    fn select_all(&mut self) {
+    pub(crate) fn select_all(&mut self) {
         self.selected_indices = (0..self.entries.len()).collect();
         self.selected_idx = (!self.entries.is_empty()).then_some(0);
         self.update_selection_status();
     }
 
-    fn clear_selection(&mut self) {
+    pub(crate) fn clear_selection(&mut self) {
         self.selected_indices.clear();
         self.selected_idx = None;
         self.last_click = None;
     }
 
-    fn update_selection_status(&mut self) {
+    pub(crate) fn update_selection_status(&mut self) {
         let items = self.selected_items();
         match items.len() {
             0 => {
                 self.status = if self.in_trash {
                     format!("Trash — {} items", self.entries.len())
+                } else if self.in_recent {
+                    format!("Recent — {} items", self.entries.len())
                 } else {
                     format!("{} — {} items", self.current_dir.display(), self.entries.len())
                 };
@@ -605,7 +591,19 @@ impl FilesApp {
             1 => {
                 let item = &items[0];
                 if self.in_trash {
-                    self.status = format!("{} — in Trash (Restore or Empty Trash)", item.name);
+                    if let Some(ref orig) = item.trash_origin {
+                        self.status = format!(
+                            "{} — from {} ({})",
+                            item.name,
+                            orig.display(),
+                            item.trash_deleted.as_deref().unwrap_or("")
+                        );
+                    } else {
+                        self.status = format!("{} — in Trash (Restore or Empty Trash)", item.name);
+                    }
+                } else if let Some(ref target) = item.symlink_target {
+                    let state = if item.is_broken_symlink { " [broken]" } else { "" };
+                    self.status = format!("{} → {}{state}", item.name, target.display());
                 } else if item.is_dir {
                     self.status = item.path.display().to_string();
                 } else {
@@ -623,17 +621,17 @@ impl FilesApp {
         }
     }
 
-    fn ensure_selected_visible(&mut self) {
+    pub(crate) fn ensure_selected_visible(&mut self) {
         let Some(idx) = self.selected_idx.filter(|&i| i < self.entries.len()) else {
             return;
         };
         let (w, h) = self.last_view_size;
-        let (_, _, content_w, _, grid_h) = self.content_layout(w, h);
+        let pane = self.active_pane_rect(w, h);
         let (row, visible_rows) = if !self.list_mode {
-            let (cols, _, _, vis) = Self::grid_metrics(content_w, grid_h);
+            let (cols, _, _, vis) = Self::grid_metrics(pane.w, pane.h);
             (idx / cols.max(1), vis.max(1))
         } else {
-            let vis = ((grid_h - 32.0) / 28.0).floor().max(1.0) as usize;
+            let vis = ((pane.h - 32.0) / 28.0).floor().max(1.0) as usize;
             (idx, vis)
         };
         if row < self.scroll_row {
@@ -643,7 +641,7 @@ impl FilesApp {
         }
     }
 
-    fn handle_item_click(&mut self, idx: usize) {
+    pub(crate) fn handle_item_click(&mut self, idx: usize) {
         let Some(item) = self.entries.get(idx).cloned() else {
             return;
         };
@@ -672,7 +670,7 @@ impl FilesApp {
         }
     }
 
-    fn set_sort(&mut self, field: SortField) {
+    pub(crate) fn set_sort(&mut self, field: SortField) {
         if self.sort_field == field {
             self.sort_asc = !self.sort_asc;
         } else {
@@ -682,39 +680,42 @@ impl FilesApp {
         self.reload_preserving_selection();
     }
 
-    fn cycle_sort(&mut self) {
+    pub(crate) fn cycle_sort(&mut self) {
         let next = self.sort_field.next();
         self.sort_field = next;
         self.sort_asc = matches!(next, SortField::Name | SortField::Type);
         self.reload_preserving_selection();
     }
 
-    fn push_undo(&mut self, act: UndoAction) {
+    pub(crate) fn push_undo(&mut self, act: UndoAction) {
+        self.redo_stack.clear();
         self.undo_stack.push(act);
         if self.undo_stack.len() > 32 {
             self.undo_stack.remove(0);
         }
     }
 
-    fn undo_last(&mut self) {
-        let Some(act) = self.undo_stack.pop() else {
-            self.status = "Nothing to undo".into();
-            return;
-        };
+    fn execute_undo_or_redo(&mut self, act: UndoAction, is_redo: bool) {
+        let verb = if is_redo { "Redid" } else { "Undid" };
+        let mut inverse: Option<UndoAction> = None;
         match act {
             UndoAction::Rename { old_path, new_path } => {
                 match fs::rename(&new_path, &old_path) {
                     Ok(()) => {
+                        inverse = Some(UndoAction::Rename {
+                            old_path: new_path,
+                            new_path: old_path.clone(),
+                        });
                         self.reload();
                         if let Some(idx) = self.entries.iter().position(|e| e.path == old_path) {
                             self.select_single(idx);
                         }
                         self.status = format!(
-                            "Undid rename -> {}",
+                            "{verb} rename -> {}",
                             old_path.file_name().map(|n| n.to_string_lossy()).unwrap_or_default()
                         );
                     }
-                    Err(e) => self.status = format!("Undo rename failed: {e}"),
+                    Err(e) => self.status = format!("Rename undo/redo failed: {e}"),
                 }
             }
             UndoAction::BatchRename { pairs } => {
@@ -722,62 +723,123 @@ impl FilesApp {
                     pairs.into_iter().rev().map(|(old_p, new_p)| (new_p, old_p)).collect();
                 match execute_rename_pairs(&rev_pairs) {
                     Ok(undone) => {
+                        inverse = Some(UndoAction::BatchRename { pairs: undone.clone() });
                         self.reload_preserving_selection();
-                        self.status = format!("Undid batch rename ({} item(s))", undone.len());
+                        self.status = format!("{verb} batch rename ({} item(s))", undone.len());
                     }
-                    Err(e) => self.status = format!("Undo batch rename failed: {e}"),
+                    Err(e) => self.status = format!("Batch rename undo/redo failed: {e}"),
                 }
             }
             UndoAction::Move { pairs } => {
-                let mut undone = 0usize;
+                let mut moved_pairs = Vec::new();
                 for (orig, dst) in pairs.into_iter().rev() {
                     if !(dst.exists() || fs::symlink_metadata(&dst).is_ok()) || orig.exists() {
                         continue;
                     }
                     let res = fs::rename(&dst, &orig).or_else(|_| {
                         copy_path_recursive(&dst, &orig)?;
-                        let meta = fs::symlink_metadata(&dst)?;
-                        if meta.is_dir() && !meta.file_type().is_symlink() {
-                            fs::remove_dir_all(&dst)
-                        } else {
-                            fs::remove_file(&dst)
-                        }
+                        remove_existing_path(&dst).map_err(std::io::Error::other)
                     });
                     if res.is_ok() {
-                        undone += 1;
+                        moved_pairs.push((dst, orig));
                     }
                 }
+                if !moved_pairs.is_empty() {
+                    inverse = Some(UndoAction::Move { pairs: moved_pairs.clone() });
+                }
                 self.reload_preserving_selection();
-                self.status = format!("Undid move ({undone} item(s))");
+                self.status = format!("{verb} move ({} item(s))", moved_pairs.len());
             }
             UndoAction::Trash { trash_paths } => {
                 let trash = list_trash().unwrap_or_default();
-                let mut restored = 0usize;
+                let mut restored_origs = Vec::new();
                 for tp in trash_paths {
                     if let Some(entry) = trash.iter().find(|e| e.file_path == tp) {
-                        if restore_from_trash(entry).is_ok() {
-                            restored += 1;
+                        if let Ok(orig) = restore_from_trash(entry) {
+                            restored_origs.push(orig);
                         }
                     }
                 }
-                self.reload_preserving_selection();
-                self.status = format!("Restored {restored} item(s) (Undo)");
-            }
-            UndoAction::Created { paths } => {
-                let mut trashed = 0usize;
-                for p in paths {
-                    if (p.exists() || fs::symlink_metadata(&p).is_ok()) && move_to_trash(&p).is_ok() {
-                        trashed += 1;
-                    }
+                let n = restored_origs.len();
+                if !restored_origs.is_empty() {
+                    inverse = Some(UndoAction::Restore {
+                        orig_paths: restored_origs,
+                    });
                 }
                 self.reload_preserving_selection();
-                self.status = format!("Undid creation ({trashed} item(s) moved to Trash)");
+                self.status = format!("Restored {n} item(s) ({verb})");
+            }
+            UndoAction::Restore { orig_paths } => {
+                let mut trash_paths = Vec::new();
+                for p in orig_paths {
+                    if let Ok(entry) = move_to_trash(&p) {
+                        trash_paths.push(entry.file_path);
+                    }
+                }
+                let n = trash_paths.len();
+                if !trash_paths.is_empty() {
+                    inverse = Some(UndoAction::Trash { trash_paths });
+                }
+                self.reload_preserving_selection();
+                self.status = format!("{verb} move to Trash ({n} item(s))");
+            }
+            UndoAction::Created { paths } => {
+                let mut trash_paths = Vec::new();
+                for p in paths {
+                    if p.exists() || fs::symlink_metadata(&p).is_ok() {
+                        if let Ok(entry) = move_to_trash(&p) {
+                            trash_paths.push(entry.file_path);
+                        }
+                    }
+                }
+                let n = trash_paths.len();
+                if !trash_paths.is_empty() {
+                    inverse = Some(UndoAction::Trash { trash_paths });
+                }
+                self.reload_preserving_selection();
+                self.status = format!("{verb} creation ({n} item(s) moved to Trash)");
+            }
+            UndoAction::Symlink { link_path, target } => {
+                if fs::symlink_metadata(&link_path).is_ok() {
+                    if fs::remove_file(&link_path).is_ok() {
+                        inverse = Some(UndoAction::Symlink { link_path, target });
+                        self.reload_preserving_selection();
+                        self.status = format!("{verb} symlink removal");
+                    }
+                } else if std::os::unix::fs::symlink(&target, &link_path).is_ok() {
+                    inverse = Some(UndoAction::Symlink { link_path, target });
+                    self.reload_preserving_selection();
+                    self.status = format!("{verb} symlink creation");
+                }
+            }
+        }
+        if let Some(inv) = inverse {
+            if is_redo {
+                self.undo_stack.push(inv);
+            } else {
+                self.redo_stack.push(inv);
             }
         }
     }
 
-    fn create_new_folder(&mut self) {
-        if self.in_trash {
+    pub(crate) fn undo_last(&mut self) {
+        let Some(act) = self.undo_stack.pop() else {
+            self.status = "Nothing to undo".into();
+            return;
+        };
+        self.execute_undo_or_redo(act, false);
+    }
+
+    pub(crate) fn redo_last(&mut self) {
+        let Some(act) = self.redo_stack.pop() else {
+            self.status = "Nothing to redo".into();
+            return;
+        };
+        self.execute_undo_or_redo(act, true);
+    }
+
+    pub(crate) fn create_new_folder(&mut self) {
+        if self.in_trash || self.in_recent {
             return;
         }
         let target = unique_dest_path(&self.current_dir, "New Folder");
@@ -800,8 +862,8 @@ impl FilesApp {
         }
     }
 
-    fn create_new_file(&mut self) {
-        if self.in_trash {
+    pub(crate) fn create_new_file(&mut self) {
+        if self.in_trash || self.in_recent {
             return;
         }
         let target = unique_dest_path(&self.current_dir, "New File.txt");
@@ -828,7 +890,7 @@ impl FilesApp {
         }
     }
 
-    fn copy_selected_to_clipboard(&mut self, cut: bool) {
+    pub(crate) fn copy_selected_to_clipboard(&mut self, cut: bool) {
         let paths: Vec<PathBuf> = self.selected_items().into_iter().map(|i| i.path).collect();
         if paths.is_empty() {
             return;
@@ -852,13 +914,13 @@ impl FilesApp {
         };
     }
 
-    fn has_paste_clipboard(&self) -> bool {
+    pub(crate) fn has_paste_clipboard(&self) -> bool {
         self.clipboard.is_some()
             || read_shared_file_clipboard().is_some()
             || clipboard_get_file_uris().is_some_and(|v| !v.is_empty())
     }
 
-    fn resolve_clipboard_for_paste(&self) -> Option<ClipboardOp> {
+    pub(crate) fn resolve_clipboard_for_paste(&self) -> Option<ClipboardOp> {
         self.clipboard
             .clone()
             .or_else(read_shared_file_clipboard)
@@ -869,13 +931,114 @@ impl FilesApp {
             })
     }
 
-    fn start_file_op_job(&mut self, kind: FileOpKind, ops: Vec<(PathBuf, PathBuf)>, target_dir: PathBuf) {
+    pub(crate) fn dispatch_prepared_ops(
+        &mut self,
+        kind: FileOpKind,
+        prep: PreparedFileOps,
+        target_dir: PathBuf,
+    ) {
+        if prep.collisions.is_empty() {
+            self.enqueue_or_start_file_op(kind, prep.ready, target_dir);
+        } else {
+            self.conflict_prompt = Some(ConflictPromptState {
+                kind,
+                target_dir,
+                ready_ops: prep.ready,
+                pending_collisions: prep.collisions,
+                apply_all: false,
+            });
+        }
+    }
+
+    pub(crate) fn resolve_conflict_step(&mut self, choice: ConflictPolicy) {
+        let Some(mut state) = self.conflict_prompt.take() else {
+            return;
+        };
+        if state.apply_all {
+            let remaining: Vec<PathBuf> = state
+                .pending_collisions
+                .into_iter()
+                .map(|(src, _)| src)
+                .collect();
+            let resolved = prepare_file_ops(
+                &remaining,
+                &state.target_dir,
+                state.kind == FileOpKind::Move,
+                choice,
+            );
+            state.ready_ops.extend(resolved.ready);
+            if !state.ready_ops.is_empty() {
+                self.enqueue_or_start_file_op(state.kind, state.ready_ops, state.target_dir);
+            } else {
+                self.status = "Skipped conflicting items".into();
+            }
+            return;
+        }
+        if let Some((src, dst)) = state.pending_collisions.first().cloned() {
+            state.pending_collisions.remove(0);
+            match choice {
+                ConflictPolicy::Replace => state.ready_ops.push((src, dst, true)),
+                ConflictPolicy::Skip => {}
+                ConflictPolicy::KeepBoth => {
+                    let name = dst
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("item");
+                    let alt = unique_dest_path(&state.target_dir, name);
+                    state.ready_ops.push((src, alt, false));
+                }
+                ConflictPolicy::Ask => {}
+            }
+        }
+        if state.pending_collisions.is_empty() {
+            if !state.ready_ops.is_empty() {
+                self.enqueue_or_start_file_op(state.kind, state.ready_ops, state.target_dir);
+            } else {
+                self.status = "Skipped conflicting items".into();
+            }
+        } else {
+            self.conflict_prompt = Some(state);
+        }
+    }
+
+    pub(crate) fn enqueue_or_start_file_op(
+        &mut self,
+        kind: FileOpKind,
+        ops: Vec<(PathBuf, PathBuf, bool)>,
+        target_dir: PathBuf,
+    ) {
+        if ops.is_empty() {
+            return;
+        }
+        if self.file_op_job.is_some() || self.archive_job.is_some() {
+            self.file_op_queue.push_back(QueuedFileOp {
+                kind,
+                ops,
+                target_dir,
+            });
+            self.status = format!("Queued operation ({} pending)", self.file_op_queue.len());
+            return;
+        }
+        self.start_file_op_job(kind, ops, target_dir);
+    }
+
+    pub(crate) fn start_file_op_job(
+        &mut self,
+        kind: FileOpKind,
+        ops: Vec<(PathBuf, PathBuf, bool)>,
+        target_dir: PathBuf,
+    ) {
         if ops.is_empty() || self.file_op_job.is_some() || self.archive_job.is_some() {
             return;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = cancel.clone();
         let (tx, rx) = mpsc::channel();
+        let total_bytes: u64 = ops
+            .iter()
+            .map(|(s, _, _)| measure_path_bytes(s))
+            .sum::<u64>()
+            .max(1);
         self.status = format!("{} {} item(s)...", kind.label(), ops.len());
         self.file_op_job = Some(FileOpJob {
             kind,
@@ -885,16 +1048,16 @@ impl FilesApp {
             pct: 0,
             current_entry: String::new(),
             target_dir,
+            started_at: Instant::now(),
+            done_bytes: 0,
+            total_bytes,
+            speed_bps: 0.0,
+            eta_secs: None,
         });
         std::thread::spawn(move || {
-            let total_bytes: u64 = ops
-                .iter()
-                .map(|(s, _)| measure_path_bytes(s))
-                .sum::<u64>()
-                .max(1);
             let mut copied_bytes = 0u64;
             let mut done_pairs = Vec::with_capacity(ops.len());
-            for (src, dst) in ops {
+            for (src, dst, overwrite) in ops {
                 if cancel_bg.load(Ordering::Relaxed) {
                     let _ = tx.send(FileOpEvent::Finished {
                         pairs: done_pairs,
@@ -902,6 +1065,16 @@ impl FilesApp {
                         canceled: true,
                     });
                     return;
+                }
+                if overwrite && src != dst {
+                    if let Err(e) = remove_existing_path(&dst) {
+                        let _ = tx.send(FileOpEvent::Finished {
+                            pairs: done_pairs,
+                            err: Some(e),
+                            canceled: false,
+                        });
+                        return;
+                    }
                 }
                 let entry_name = src
                     .file_name()
@@ -931,14 +1104,7 @@ impl FilesApp {
                                 });
                             },
                         )
-                        .and_then(|()| {
-                            let meta = fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
-                            if meta.is_dir() && !meta.file_type().is_symlink() {
-                                fs::remove_dir_all(&src).map_err(|e| e.to_string())
-                            } else {
-                                fs::remove_file(&src).map_err(|e| e.to_string())
-                            }
-                        })
+                        .and_then(|()| remove_existing_path(&src))
                     }
                 } else {
                     copy_path_with_progress(
@@ -983,16 +1149,18 @@ impl FilesApp {
         });
     }
 
-    fn cancel_file_op_job(&mut self) {
+    pub(crate) fn cancel_file_op_job(&mut self) {
+        self.file_op_queue.clear();
         if let Some(job) = &self.file_op_job {
             job.cancel.store(true, Ordering::Relaxed);
             self.status = format!("Canceling {}...", job.kind.label().to_ascii_lowercase());
         }
     }
 
-    fn poll_file_op_job(&mut self) -> bool {
+    pub(crate) fn poll_file_op_job(&mut self) -> bool {
         let mut changed = false;
         let mut finished: Option<FinishedFileOp> = None;
+        let q_len = self.file_op_queue.len();
         if let Some(job) = &mut self.file_op_job {
             while let Ok(ev) = job.rx.try_recv() {
                 changed = true;
@@ -1005,14 +1173,36 @@ impl FilesApp {
                         let ratio = (done_bytes as f32 / total_bytes.max(1) as f32).clamp(0.0, 1.0);
                         job.progress = ratio;
                         job.pct = (ratio * 100.0).round() as u8;
+                        job.done_bytes = done_bytes;
+                        job.total_bytes = total_bytes;
+                        let elapsed = job.started_at.elapsed().as_secs_f64().max(0.05);
+                        job.speed_bps = done_bytes as f64 / elapsed;
+                        job.eta_secs = if job.speed_bps > 1.0 && total_bytes > done_bytes {
+                            Some(((total_bytes - done_bytes) as f64 / job.speed_bps).ceil() as u64)
+                        } else {
+                            None
+                        };
                         if !entry.is_empty() {
                             job.current_entry = entry;
                         }
-                        self.status = if job.current_entry.is_empty() {
-                            format!("{}... {}%", job.kind.label(), job.pct)
+                        let q_suffix = if q_len > 0 {
+                            format!(" [+{q_len} queued]")
                         } else {
-                            format!("{}... {}% ({})", job.kind.label(), job.pct, job.current_entry)
+                            String::new()
                         };
+                        let eta_part = job
+                            .eta_secs
+                            .map(|s| format!(" • ETA {}", format_eta(s)))
+                            .unwrap_or_default();
+                        self.status = format!(
+                            "{} {} — {}% ({} / {} • {}{eta_part}){q_suffix}",
+                            job.kind.label(),
+                            job.current_entry,
+                            job.pct,
+                            format_size(job.done_bytes),
+                            format_size(job.total_bytes),
+                            format_speed(job.speed_bps),
+                        );
                     }
                     FileOpEvent::Finished {
                         pairs,
@@ -1040,7 +1230,7 @@ impl FilesApp {
                     }),
                 }
             }
-            if !self.in_trash && self.current_dir == target_dir {
+            if !self.in_trash && !self.in_recent && self.current_dir == target_dir {
                 self.reload();
                 self.selected_indices.clear();
                 for (_, dst) in &pairs {
@@ -1050,6 +1240,12 @@ impl FilesApp {
                             self.selected_idx = Some(idx);
                         }
                     }
+                }
+            }
+            if let Some(ref mut sec) = self.secondary_pane {
+                if !sec.in_trash && !sec.in_recent && sec.current_dir == target_dir {
+                    sec.entries = read_directory_sorted_opts(&sec.current_dir, "", self.show_hidden);
+                    sort_file_items(&mut sec.entries, sec.sort_field, sec.sort_asc);
                 }
             }
             if canceled {
@@ -1101,12 +1297,15 @@ impl FilesApp {
                     );
                 }
             }
+            if let Some(next_job) = self.file_op_queue.pop_front() {
+                self.start_file_op_job(next_job.kind, next_job.ops, next_job.target_dir);
+            }
         }
         changed
     }
 
-    fn duplicate_selected(&mut self) {
-        if self.in_trash {
+    pub(crate) fn duplicate_selected(&mut self) {
+        if self.in_trash || self.in_recent {
             return;
         }
         let items = self.selected_items();
@@ -1125,13 +1324,13 @@ impl FilesApp {
                 dst = unique_dest_path(&self.current_dir, &format!("{next_name}_copy"));
             }
             reserved.insert(dst.clone());
-            ops.push((item.path.clone(), dst));
+            ops.push((item.path.clone(), dst, false));
         }
-        self.start_file_op_job(FileOpKind::Duplicate, ops, self.current_dir.clone());
+        self.enqueue_or_start_file_op(FileOpKind::Duplicate, ops, self.current_dir.clone());
     }
 
-    fn paste_clipboard(&mut self) {
-        if self.in_trash {
+    pub(crate) fn paste_clipboard(&mut self) {
+        if self.in_trash || self.in_recent {
             return;
         }
         let Some(op) = self.resolve_clipboard_for_paste() else {
@@ -1144,35 +1343,63 @@ impl FilesApp {
         if srcs.is_empty() {
             return;
         }
-        let mut ops = Vec::new();
-        let mut skipped_same_dir = 0usize;
-        for src in srcs {
-            let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            if is_cut && src.parent() == Some(self.current_dir.as_path()) {
-                skipped_same_dir += 1;
-                continue;
-            }
-            let dst = unique_dest_path(&self.current_dir, name);
-            ops.push((src, dst));
-        }
-        if ops.is_empty() {
-            if skipped_same_dir > 0 {
+        let prep = prepare_file_ops(
+            &srcs,
+            &self.current_dir,
+            is_cut,
+            if is_cut {
+                ConflictPolicy::Ask
+            } else {
+                // Pasting a copy inside the same folder creates a copy cleanly; cross-folder checks conflicts
+                let any_same_dir = srcs.iter().any(|s| s.parent() == Some(self.current_dir.as_path()));
+                if any_same_dir {
+                    ConflictPolicy::KeepBoth
+                } else {
+                    ConflictPolicy::Ask
+                }
+            },
+        );
+        if prep.ready.is_empty() && prep.collisions.is_empty() {
+            if is_cut {
                 self.clipboard = None;
                 clear_shared_file_clipboard();
                 self.status = "Item is already in this folder".into();
             }
             return;
         }
-        self.start_file_op_job(
+        self.dispatch_prepared_ops(
             if is_cut { FileOpKind::Move } else { FileOpKind::Copy },
-            ops,
+            prep,
             self.current_dir.clone(),
         );
     }
 
-    fn commit_rename(&mut self) {
+    pub(crate) fn transfer_to_other_pane(&mut self, is_move: bool) {
+        let Some(ref sec) = self.secondary_pane else {
+            return;
+        };
+        if sec.in_trash || sec.in_recent {
+            self.status = "Destination pane is read-only".into();
+            return;
+        }
+        let target_dir = sec.current_dir.clone();
+        let srcs: Vec<PathBuf> = self.selected_items().into_iter().map(|i| i.path).collect();
+        if srcs.is_empty() {
+            return;
+        }
+        let prep = prepare_file_ops(&srcs, &target_dir, is_move, ConflictPolicy::Ask);
+        if prep.ready.is_empty() && prep.collisions.is_empty() {
+            self.status = "Nothing to transfer".into();
+            return;
+        }
+        self.dispatch_prepared_ops(
+            if is_move { FileOpKind::Move } else { FileOpKind::Copy },
+            prep,
+            target_dir,
+        );
+    }
+
+    pub(crate) fn commit_rename(&mut self) {
         let Some((old_path, new_name)) = self.renaming.clone() else {
             return;
         };
@@ -1210,8 +1437,8 @@ impl FilesApp {
         }
     }
 
-    fn trash_selected_item(&mut self) {
-        if self.in_trash {
+    pub(crate) fn trash_selected_item(&mut self) {
+        if self.in_trash || self.in_recent {
             return;
         }
         let items = self.selected_items();
@@ -1248,8 +1475,8 @@ impl FilesApp {
         };
     }
 
-    fn delete_selected_permanently(&mut self) {
-        if self.in_trash {
+    pub(crate) fn delete_selected_permanently(&mut self) {
+        if self.in_trash || self.in_recent {
             return;
         }
         let items = self.selected_items();
@@ -1259,12 +1486,7 @@ impl FilesApp {
         let mut count = 0usize;
         let mut last_name = String::new();
         for item in &items {
-            let meta = fs::symlink_metadata(&item.path);
-            let res = match meta {
-                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => fs::remove_dir_all(&item.path),
-                _ => fs::remove_file(&item.path),
-            };
-            match res {
+            match remove_existing_path(&item.path) {
                 Ok(()) => {
                     count += 1;
                     last_name = item.name.clone();
@@ -1284,7 +1506,7 @@ impl FilesApp {
         };
     }
 
-    fn restore_selected_trash_item(&mut self) {
+    pub(crate) fn restore_selected_trash_item(&mut self) {
         if !self.in_trash {
             return;
         }
@@ -1325,7 +1547,7 @@ impl FilesApp {
         };
     }
 
-    fn copy_selected_paths(&mut self) {
+    pub(crate) fn copy_selected_paths(&mut self) {
         let items = self.selected_items();
         let text = if items.is_empty() {
             self.current_dir.display().to_string()
@@ -1344,13 +1566,13 @@ impl FilesApp {
         };
     }
 
-    fn properties_target_path(&self) -> PathBuf {
+    pub(crate) fn properties_target_path(&self) -> PathBuf {
         self.selected_item()
             .map(|i| i.path.clone())
             .unwrap_or_else(|| self.current_dir.clone())
     }
 
-    fn open_properties(&mut self) {
+    pub(crate) fn open_properties(&mut self) {
         let target = self.properties_target_path();
         let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rage-files"));
         let name = target
@@ -1363,7 +1585,7 @@ impl FilesApp {
         }
     }
 
-    fn commit_path_bar(&mut self) {
+    pub(crate) fn commit_path_bar(&mut self) {
         let Some(raw) = self.path_bar.take() else {
             return;
         };
@@ -1389,7 +1611,7 @@ impl FilesApp {
         }
     }
 
-    fn try_launch_executable(&mut self, path: &Path) {
+    pub(crate) fn try_launch_executable(&mut self, path: &Path) {
         let name = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1404,21 +1626,26 @@ impl FilesApp {
         }
     }
 
-    fn open_item(&mut self, item: FileItem) {
+    pub(crate) fn open_item(&mut self, item: FileItem) {
         if item.is_dir {
             self.navigate_dir(item.path);
         } else if is_archive_path(&item.path) {
-            self.start_extract(item.path);
+            self.start_extract(item.path, false);
         } else if is_runnable_binary(&item.path) {
             self.try_launch_executable(&item.path);
         } else {
             open_file_path(&item.path);
+            record_recent_file(&item.path);
             self.status = format!("Opened {}", item.name);
         }
     }
 
-    fn start_compress_selected(&mut self) {
-        if self.in_trash || self.archive_job.is_some() {
+    pub(crate) fn start_compress_selected(&mut self) {
+        self.start_compress_selected_format(ArchiveFormat::Zip);
+    }
+
+    pub(crate) fn start_compress_selected_format(&mut self, fmt: ArchiveFormat) {
+        if self.in_trash || self.in_recent || self.archive_job.is_some() {
             return;
         }
         let items = self.selected_items();
@@ -1446,14 +1673,22 @@ impl FilesApp {
             target_dir: dest_dir.clone(),
         });
         std::thread::spawn(move || {
-            let res = compress_to_zip(&paths, &dest_dir, &cancel_bg, |p| {
-                let _ = tx.send(ArchiveEvent::Progress(p));
-            });
+            let res = match fmt {
+                ArchiveFormat::Zip => compress_to_zip(&paths, &dest_dir, &cancel_bg, |p| {
+                    let _ = tx.send(ArchiveEvent::Progress(p));
+                }),
+                ArchiveFormat::TarGz => compress_to_tar_gz(&paths, &dest_dir, &cancel_bg, |p| {
+                    let _ = tx.send(ArchiveEvent::Progress(p));
+                }),
+                ArchiveFormat::TarZst => compress_to_tar_zst(&paths, &dest_dir, &cancel_bg, |p| {
+                    let _ = tx.send(ArchiveEvent::Progress(p));
+                }),
+            };
             let _ = tx.send(ArchiveEvent::Finished(res));
         });
     }
 
-    fn start_extract(&mut self, archive_path: PathBuf) {
+    pub(crate) fn start_extract(&mut self, archive_path: PathBuf, to_subfolder: bool) {
         if self.in_trash || self.archive_job.is_some() || !is_archive_path(&archive_path) {
             return;
         }
@@ -1479,21 +1714,27 @@ impl FilesApp {
             target_dir,
         });
         std::thread::spawn(move || {
-            let res = extract_archive(&archive_path, &cancel_bg, |p| {
-                let _ = tx.send(ArchiveEvent::Progress(p));
-            });
+            let res = if to_subfolder {
+                extract_archive_to_subfolder(&archive_path, &cancel_bg, |p| {
+                    let _ = tx.send(ArchiveEvent::Progress(p));
+                })
+            } else {
+                extract_archive(&archive_path, &cancel_bg, |p| {
+                    let _ = tx.send(ArchiveEvent::Progress(p));
+                })
+            };
             let _ = tx.send(ArchiveEvent::Finished(res));
         });
     }
 
-    fn cancel_archive_job(&mut self) {
+    pub(crate) fn cancel_archive_job(&mut self) {
         if let Some(job) = &self.archive_job {
             job.cancel.store(true, Ordering::Relaxed);
             self.status = format!("Canceling {}...", job.op_label.to_ascii_lowercase());
         }
     }
 
-    fn poll_archive_job(&mut self) -> bool {
+    pub(crate) fn poll_archive_job(&mut self) -> bool {
         let mut changed = false;
         let mut finished: Option<(&'static str, PathBuf, Result<PathBuf, ArchiveError>)> = None;
         if let Some(job) = &mut self.archive_job {
@@ -1529,7 +1770,7 @@ impl FilesApp {
             self.archive_job = None;
             match res {
                 Ok(out_path) => {
-                    if !self.in_trash && self.current_dir == target_dir {
+                    if !self.in_trash && !self.in_recent && self.current_dir == target_dir {
                         self.reload();
                         if let Some(idx) = self.entries.iter().position(|e| e.path == out_path) {
                             self.select_single(idx);
@@ -1582,8 +1823,9 @@ impl FilesApp {
         changed
     }
 
-    fn navigate_dir(&mut self, dir: PathBuf) {
+    pub(crate) fn navigate_dir(&mut self, dir: PathBuf) {
         self.in_trash = false;
+        self.in_recent = false;
         self.renaming = None;
         self.path_bar = None;
         self.context_menu = None;
@@ -1599,45 +1841,76 @@ impl FilesApp {
         self.reload();
     }
 
-    fn cancel_dir_load_job(&mut self) {
+    pub(crate) fn cancel_dir_load_job(&mut self) {
         if let Some(job) = self.dir_load_job.take() {
             job.cancel.store(true, Ordering::Relaxed);
         }
     }
 
-    fn reload_entries(&mut self) {
+    pub(crate) fn reload_entries(&mut self) {
         self.last_dir_poll = Instant::now();
         self.cancel_dir_load_job();
         if self.in_trash {
+            if let Some(ref mut w) = self.dir_watcher {
+                w.unwatch();
+            }
             let trash = list_trash().unwrap_or_default();
             self.entries = trash
                 .iter()
                 .map(|t| {
-                    let meta = fs::symlink_metadata(&t.file_path).ok();
-                    let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-                    let modified_secs = metadata_modified_secs(meta.as_ref());
-                    let size_bytes = if is_dir {
-                        0
-                    } else {
-                        meta.map(|m| m.len()).unwrap_or(0)
-                    };
-                    FileItem {
-                        name: t.name.clone(),
-                        path: t.file_path.clone(),
-                        is_dir,
-                        size_bytes,
-                        modified_secs,
-                    }
+                    let lmeta = fs::symlink_metadata(&t.file_path).ok();
+                    let tmeta = fs::metadata(&t.file_path).ok();
+                    let mut item = FileItem::from_path_meta(
+                        t.name.clone(),
+                        t.file_path.clone(),
+                        lmeta.as_ref(),
+                        tmeta.as_ref(),
+                    );
+                    item.trash_origin = Some(t.original_path.clone());
+                    item.trash_deleted = Some(t.deletion_date.clone());
+                    item
                 })
                 .collect();
             self.trash_entries = trash;
             sort_file_items(&mut self.entries, self.sort_field, self.sort_asc);
             self.dir_fingerprint = None;
+            self.dir_space = None;
             self.status = format!("Trash — {} items", self.entries.len());
+        } else if self.in_recent {
+            if let Some(ref mut w) = self.dir_watcher {
+                w.unwatch();
+            }
+            self.trash_entries.clear();
+            let parsed = parse_search_query(&self.search);
+            let recent = read_recent_files(100);
+            self.entries = recent
+                .into_iter()
+                .filter_map(|r| {
+                    let name = r
+                        .path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| r.path.display().to_string());
+                    let lmeta = fs::symlink_metadata(&r.path).ok();
+                    let tmeta = fs::metadata(&r.path).ok();
+                    let mut item =
+                        FileItem::from_path_meta(name, r.path.clone(), lmeta.as_ref(), tmeta.as_ref());
+                    item.modified_secs = r.modified_secs.max(item.modified_secs);
+                    item.rel_path = r.path.parent().map(|p| p.display().to_string());
+                    matches_search_filter(&item, &parsed, self.search_filter).then_some(item)
+                })
+                .collect();
+            self.dir_fingerprint = None;
+            self.dir_space = None;
+            self.status = format!("Recent — {} items", self.entries.len());
         } else if self.search_recursive && !self.search.trim().is_empty() {
+            if let Some(ref mut w) = self.dir_watcher {
+                let _ = w.watch(&self.current_dir);
+            }
             self.trash_entries.clear();
             self.entries.clear();
             self.dir_fingerprint = dir_fingerprint(&self.current_dir);
+            self.dir_space = query_fs_space(&self.current_dir);
             self.dir_load_gen = self.dir_load_gen.wrapping_add(1);
             let gen = self.dir_load_gen;
             let cancel = Arc::new(AtomicBool::new(false));
@@ -1646,6 +1919,7 @@ impl FilesApp {
             let root = self.current_dir.clone();
             let query = self.search.trim().to_string();
             let show_hidden = self.show_hidden;
+            let filter_kind = self.search_filter;
             self.status = format!("Searching \"{query}\" recursively...");
             self.dir_load_job = Some(DirLoadJob {
                 gen,
@@ -1655,17 +1929,33 @@ impl FilesApp {
                 query: query.clone(),
             });
             std::thread::spawn(move || {
-                let items = search_directory_recursive(&root, &query, show_hidden, 6, 400, &cancel_bg);
+                let items = search_directory_recursive_filtered(
+                    &root,
+                    &query,
+                    show_hidden,
+                    filter_kind,
+                    6,
+                    400,
+                    &cancel_bg,
+                );
                 if !cancel_bg.load(Ordering::Relaxed) {
                     let _ = tx.send(items);
                 }
             });
         } else {
+            if let Some(ref mut w) = self.dir_watcher {
+                let _ = w.watch(&self.current_dir);
+            }
             self.trash_entries.clear();
-            self.entries =
-                read_directory_sorted_opts(&self.current_dir, &self.search, self.show_hidden);
+            self.entries = read_directory_filtered_opts(
+                &self.current_dir,
+                &self.search,
+                self.show_hidden,
+                self.search_filter,
+            );
             sort_file_items(&mut self.entries, self.sort_field, self.sort_asc);
             self.dir_fingerprint = dir_fingerprint(&self.current_dir);
+            self.dir_space = query_fs_space(&self.current_dir);
             self.status = format!(
                 "{} — {} items",
                 self.current_dir.display(),
@@ -1674,8 +1964,8 @@ impl FilesApp {
         }
     }
 
-    fn open_batch_rename(&mut self) {
-        if self.in_trash {
+    pub(crate) fn open_batch_rename(&mut self) {
+        if self.in_trash || self.in_recent {
             return;
         }
         let targets: Vec<PathBuf> = self.selected_items().into_iter().map(|i| i.path).collect();
@@ -1693,7 +1983,7 @@ impl FilesApp {
         self.status = "Edit batch rename pattern and press Enter".into();
     }
 
-    fn commit_batch_rename(&mut self) {
+    pub(crate) fn commit_batch_rename(&mut self) {
         let Some(batch) = self.batch_rename.clone() else {
             return;
         };
@@ -1722,7 +2012,7 @@ impl FilesApp {
         }
     }
 
-    fn start_mount_volume(&mut self, vol: UnmountedVolume) {
+    pub(crate) fn start_mount_volume(&mut self, vol: UnmountedVolume) {
         if self.mount_job.is_some() {
             self.status = "A volume mount is already in progress...".into();
             return;
@@ -1738,7 +2028,7 @@ impl FilesApp {
         });
     }
 
-    fn reload(&mut self) {
+    pub(crate) fn reload(&mut self) {
         self.clear_selection();
         self.context_menu = None;
         self.scroll_row = 0;
@@ -1746,7 +2036,7 @@ impl FilesApp {
         self.reload_entries();
     }
 
-    fn reload_preserving_selection(&mut self) {
+    pub(crate) fn reload_preserving_selection(&mut self) {
         let prev_paths: Vec<PathBuf> = self.selected_items().into_iter().map(|i| i.path).collect();
         let prev_anchor = self.selected_item().map(|i| i.path.clone());
         let prev_scroll = self.scroll_row;
@@ -1767,9 +2057,12 @@ impl FilesApp {
         }
     }
 
-    fn breadcrumb_segments(&self) -> Vec<(String, PathBuf)> {
+    pub(crate) fn breadcrumb_segments(&self) -> Vec<(String, PathBuf)> {
         if self.in_trash {
             return vec![("Trash".into(), ViewPlace::Trash.resolve_path())];
+        }
+        if self.in_recent {
+            return vec![("Recent".into(), ViewPlace::Home.resolve_path())];
         }
         let home = ViewPlace::Home.resolve_path();
         if let Ok(rel) = self.current_dir.strip_prefix(&home) {
@@ -1794,33 +2087,112 @@ impl FilesApp {
         segs
     }
 
-    fn tab_bar_height(&self) -> f32 {
-        if self.tabs.len() > 1 { 34.0 } else { 0.0 }
+    fn snapshot_active_pane(&self) -> PaneState {
+        PaneState {
+            current_dir: self.current_dir.clone(),
+            history: self.history.clone(),
+            history_pos: self.history_pos,
+            in_trash: self.in_trash,
+            in_recent: self.in_recent,
+            sort_field: self.sort_field,
+            sort_asc: self.sort_asc,
+            entries: self.entries.clone(),
+            trash_entries: self.trash_entries.clone(),
+            selected_idx: self.selected_idx,
+            selected_indices: self.selected_indices.clone(),
+            scroll_row: self.scroll_row,
+            scroll_accum: self.scroll_accum,
+            dir_fingerprint: self.dir_fingerprint,
+        }
     }
 
-    fn content_layout(&self, width: f32, height: f32) -> (f32, f32, f32, f32, f32) {
-        let sidebar_w = 220.0;
-        let top = self.theme.geometry.titlebar_height + 6.0;
-        let content_x = sidebar_w + 16.0;
-        let content_w = (width - content_x - 16.0).max(240.0);
-        let grid_y = top + 40.0 + self.tab_bar_height();
-        let grid_h = (height - grid_y - 32.0).max(120.0);
-        (sidebar_w, content_x, content_w, grid_y, grid_h)
+    pub(crate) fn toggle_split_view(&mut self) {
+        if self.secondary_pane.is_some() {
+            if self.active_pane == 1 {
+                self.focus_pane(0);
+            }
+            self.secondary_pane = None;
+            if let Some(ref mut w) = self.secondary_watcher {
+                w.unwatch();
+            }
+            self.status = "Split View closed".into();
+        } else {
+            let snap = self.snapshot_active_pane();
+            if let Some(ref mut w) = self.secondary_watcher {
+                if !snap.in_trash && !snap.in_recent {
+                    let _ = w.watch(&snap.current_dir);
+                }
+            }
+            self.secondary_pane = Some(snap);
+            self.active_pane = 0;
+            self.status = "Split View opened (F3 / Ctrl+\\ to toggle, F5 Copy, F6 Move)".into();
+        }
     }
 
-    fn save_active_tab(&mut self) {
+    pub(crate) fn focus_pane(&mut self, idx: usize) {
+        if idx > 1 || idx == self.active_pane {
+            return;
+        }
+        let Some(sec) = self.secondary_pane.take() else {
+            return;
+        };
+        let old_active = self.snapshot_active_pane();
+        self.current_dir = sec.current_dir;
+        self.history = sec.history;
+        self.history_pos = sec.history_pos;
+        self.in_trash = sec.in_trash;
+        self.in_recent = sec.in_recent;
+        self.sort_field = sec.sort_field;
+        self.sort_asc = sec.sort_asc;
+        self.entries = sec.entries;
+        self.trash_entries = sec.trash_entries;
+        self.selected_idx = sec.selected_idx;
+        self.selected_indices = sec.selected_indices;
+        self.scroll_row = sec.scroll_row;
+        self.scroll_accum = sec.scroll_accum;
+        self.dir_fingerprint = sec.dir_fingerprint;
+        self.renaming = None;
+        self.path_bar = None;
+        self.context_menu = None;
+        self.secondary_pane = Some(old_active);
+        self.active_pane = idx;
+        if let Some(ref mut w) = self.dir_watcher {
+            if !self.in_trash && !self.in_recent {
+                let _ = w.watch(&self.current_dir);
+            } else {
+                w.unwatch();
+            }
+        }
+        if let Some(ref mut w) = self.secondary_watcher {
+            if let Some(ref s) = self.secondary_pane {
+                if !s.in_trash && !s.in_recent {
+                    let _ = w.watch(&s.current_dir);
+                } else {
+                    w.unwatch();
+                }
+            }
+        }
+        self.dir_space = (!self.in_trash && !self.in_recent)
+            .then(|| query_fs_space(&self.current_dir))
+            .flatten();
+        self.sync_sidebar_idx();
+        self.update_selection_status();
+    }
+
+    pub(crate) fn save_active_tab(&mut self) {
         if let Some(t) = self.tabs.get_mut(self.active_tab) {
             t.current_dir = self.current_dir.clone();
             t.history = self.history.clone();
             t.history_pos = self.history_pos;
             t.in_trash = self.in_trash;
+            t.in_recent = self.in_recent;
             t.search = self.search.clone();
             t.scroll_row = self.scroll_row;
             t.scroll_accum = self.scroll_accum;
         }
     }
 
-    fn switch_to_tab(&mut self, idx: usize) {
+    pub(crate) fn switch_to_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() || idx == self.active_tab {
             return;
         }
@@ -1831,6 +2203,7 @@ impl FilesApp {
         self.history = t.history;
         self.history_pos = t.history_pos;
         self.in_trash = t.in_trash;
+        self.in_recent = t.in_recent;
         self.search = t.search;
         self.renaming = None;
         self.path_bar = None;
@@ -1846,7 +2219,7 @@ impl FilesApp {
         self.scroll_accum = t.scroll_accum;
     }
 
-    fn open_new_tab(&mut self, dir: PathBuf) {
+    pub(crate) fn open_new_tab(&mut self, dir: PathBuf) {
         self.save_active_tab();
         let target = if dir.is_dir() {
             dir
@@ -1858,6 +2231,7 @@ impl FilesApp {
             history: vec![target],
             history_pos: 0,
             in_trash: false,
+            in_recent: false,
             search: String::new(),
             scroll_row: 0,
             scroll_accum: 0.0,
@@ -1866,7 +2240,7 @@ impl FilesApp {
         self.switch_to_tab(new_idx);
     }
 
-    fn close_tab(&mut self, idx: usize) {
+    pub(crate) fn close_tab(&mut self, idx: usize) {
         if self.tabs.len() <= 1 || idx >= self.tabs.len() {
             return;
         }
@@ -1888,7 +2262,7 @@ impl FilesApp {
         }
     }
 
-    fn toggle_or_update_quick_preview(&mut self, toggle: bool) {
+    pub(crate) fn toggle_or_update_quick_preview(&mut self, toggle: bool) {
         if toggle && self.quick_preview.is_some() {
             self.quick_preview = None;
             return;
@@ -1915,262 +2289,13 @@ impl FilesApp {
         ));
     }
 
-    fn begin_item_drag_at(&mut self, idx: usize, sx: f32, sy: f32) {
-        if self.in_trash || self.ctrl_down || self.shift_down {
-            return;
-        }
-        let paths: Vec<PathBuf> = if self.is_selected(idx) && self.selected_count() > 1 {
-            self.selected_items().into_iter().map(|i| i.path).collect()
-        } else if let Some(item) = self.entries.get(idx) {
-            vec![item.path.clone()]
-        } else {
-            Vec::new()
-        };
-        if !paths.is_empty() {
-            self.item_drag = Some(ItemDrag {
-                paths,
-                start_x: sx,
-                start_y: sy,
-                cur_x: sx,
-                cur_y: sy,
-                active: false,
-                drop_target: None,
-            });
-        }
-    }
-
-    fn resolve_drop_target(
-        &self,
-        px: f32,
-        py: f32,
-        drag_paths: &[PathBuf],
+    pub(crate) fn apply_marquee_selection(
+        &mut self,
+        marquee: Rect,
         width: f32,
         height: f32,
-    ) -> Option<DropTarget> {
-        let (sidebar_w, _, _, _, _) = self.content_layout(width, height);
-        let top = self.theme.geometry.titlebar_height + 6.0;
-        if px < sidebar_w && py >= top {
-            let sb_rect = Rect::new(0.0, top, sidebar_w, (height - top - 8.0).max(180.0));
-            let sb_items = self.sidebar_widget_items();
-            if let Some(sb_idx) = split_sidebar_hit_index(sb_rect, &sb_items, px, py) {
-                let target_rect = Rect::new(
-                    10.0,
-                    top + 6.0 + sb_idx as f32 * 34.0,
-                    sidebar_w - 20.0,
-                    34.0,
-                );
-                if let Some(entry) = self.build_sidebar_entries().get(sb_idx) {
-                    return match entry {
-                        SidebarEntry::Place(ViewPlace::Trash) => Some(DropTarget::Trash {
-                            rect: sb_rect,
-                        }),
-                        SidebarEntry::Place(p) => {
-                            let dir = p.resolve_path();
-                            (!drag_paths.contains(&dir)).then(|| DropTarget::Folder {
-                                dir,
-                                rect: target_rect,
-                                label: p.label().into(),
-                            })
-                        }
-                        SidebarEntry::Bookmark(dir) => (!drag_paths.contains(dir)).then(|| {
-                            let lbl = dir
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("Folder")
-                                .to_string();
-                            DropTarget::Folder {
-                                dir: dir.clone(),
-                                rect: target_rect,
-                                label: lbl,
-                            }
-                        }),
-                        SidebarEntry::Root => Some(DropTarget::Folder {
-                            dir: PathBuf::from("/"),
-                            rect: target_rect,
-                            label: "Root (/)".into(),
-                        }),
-                        SidebarEntry::Volume(v) => (!drag_paths.contains(&v.mount)).then(|| {
-                            DropTarget::Folder {
-                                dir: v.mount.clone(),
-                                rect: target_rect,
-                                label: v.label.clone(),
-                            }
-                        }),
-                        SidebarEntry::UnmountedVolume(_) | SidebarEntry::Header(_) => None,
-                    };
-                }
-            }
-            return None;
-        }
-
-        if let Some(hit) = self.hit_item_at(px, py, width, height) {
-            if let Some(item) = self.entries.get(hit) {
-                if item.is_dir && !drag_paths.contains(&item.path) {
-                    if let Some(r) = self.item_rect_at(hit, width, height) {
-                        return Some(DropTarget::Folder {
-                            dir: item.path.clone(),
-                            rect: r,
-                            label: item.name.clone(),
-                        });
-                    }
-                }
-            }
-        }
-        None
-    }
-
-    fn execute_item_drop(&mut self, paths: Vec<PathBuf>, target: DropTarget) {
-        match target {
-            DropTarget::Trash { .. } => {
-                let mut trashed = Vec::new();
-                for p in &paths {
-                    if let Ok(entry) = move_to_trash(p) {
-                        trashed.push(entry.file_path);
-                    }
-                }
-                let n = trashed.len();
-                if !trashed.is_empty() {
-                    self.push_undo(UndoAction::Trash { trash_paths: trashed });
-                }
-                self.reload();
-                self.status = format!("Moved {n} item(s) to Trash");
-            }
-            DropTarget::Folder { dir, label, .. } => {
-                let is_copy = self.ctrl_down;
-                let mut ops = Vec::new();
-                for src in paths {
-                    if !is_copy && src.parent() == Some(dir.as_path()) {
-                        continue;
-                    }
-                    if src == dir {
-                        continue;
-                    }
-                    if let Some(name) = src.file_name().and_then(|n| n.to_str()) {
-                        let dst = unique_dest_path(&dir, name);
-                        ops.push((src, dst));
-                    }
-                }
-                if ops.is_empty() {
-                    self.status = format!("Already in {label}");
-                    return;
-                }
-                self.start_file_op_job(
-                    if is_copy {
-                        FileOpKind::Copy
-                    } else {
-                        FileOpKind::Move
-                    },
-                    ops,
-                    self.current_dir.clone(),
-                );
-            }
-        }
-    }
-
-    fn grid_metrics(content_w: f32, grid_h: f32) -> (usize, f32, f32, usize) {
-        let cols = ((content_w - 10.0) / 112.0).floor().clamp(3.0, 7.0) as usize;
-        let cell_h = 88.0;
-        let gap = 10.0;
-        let visible_rows = ((grid_h + gap) / (cell_h + gap)).floor().max(1.0) as usize;
-        (cols, cell_h, gap, visible_rows)
-    }
-
-    fn current_max_scroll(&self, width: f32, height: f32) -> usize {
-        let (_, _, content_w, _, grid_h) = self.content_layout(width, height);
-        if !self.list_mode {
-            let (cols, _, _, visible_rows) = Self::grid_metrics(content_w, grid_h);
-            self.entries.len().div_ceil(cols).saturating_sub(visible_rows)
-        } else {
-            let visible_rows = ((grid_h - 32.0) / 28.0).floor().max(1.0) as usize;
-            self.entries.len().saturating_sub(visible_rows)
-        }
-    }
-
-    fn hit_item_at(&self, px: f32, py: f32, width: f32, height: f32) -> Option<usize> {
-        let (_, content_x, content_w, grid_y, grid_h) = self.content_layout(width, height);
-
-        if !self.list_mode {
-            let area_w = content_w - 12.0;
-            if px < content_x || px > content_x + area_w || py < grid_y || py > grid_y + grid_h {
-                return None;
-            }
-            let (cols, cell_h, gap, visible_rows) = Self::grid_metrics(content_w, grid_h);
-            let cell_w = ((area_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(1.0);
-            let rel_x = px - content_x;
-            let rel_y = py - grid_y;
-            let col = (rel_x / (cell_w + gap)).floor() as usize;
-            let row = (rel_y / (cell_h + gap)).floor() as usize;
-            if col >= cols || row >= visible_rows {
-                return None;
-            }
-            let tx = col as f32 * (cell_w + gap);
-            let ty = row as f32 * (cell_h + gap);
-            if rel_x > tx + cell_w || rel_y > ty + cell_h {
-                return None;
-            }
-            let idx = (self.scroll_row + row) * cols + col;
-            (idx < self.entries.len()).then_some(idx)
-        } else {
-            let list_w = content_w - 10.0;
-            let visible_rows = ((grid_h - 32.0) / 28.0).floor().max(1.0) as usize;
-            if px < content_x || px > content_x + list_w || py < grid_y + 30.0 || py > grid_y + grid_h {
-                return None;
-            }
-            let row_idx = ((py - grid_y - 30.0) / 28.0).floor() as usize;
-            if row_idx >= visible_rows {
-                return None;
-            }
-            let idx = self.scroll_row + row_idx;
-            (idx < self.entries.len()).then_some(idx)
-        }
-    }
-
-    fn item_rect_at(&self, idx: usize, width: f32, height: f32) -> Option<Rect> {
-        if idx >= self.entries.len() {
-            return None;
-        }
-        let (_, content_x, content_w, grid_y, grid_h) = self.content_layout(width, height);
-        if !self.list_mode {
-            let area_w = content_w - 12.0;
-            let (cols, cell_h, gap, visible_rows) = Self::grid_metrics(content_w, grid_h);
-            let start_idx = self.scroll_row * cols;
-            if idx < start_idx {
-                return None;
-            }
-            let rel = idx - start_idx;
-            let row = rel / cols;
-            let col = rel % cols;
-            if row >= visible_rows {
-                return None;
-            }
-            let cell_w = ((area_w - gap * (cols.saturating_sub(1) as f32)) / cols as f32).max(1.0);
-            Some(Rect::new(
-                content_x + col as f32 * (cell_w + gap),
-                grid_y + row as f32 * (cell_h + gap),
-                cell_w,
-                cell_h,
-            ))
-        } else {
-            let row_h = 28.0;
-            let visible_rows = ((grid_h - 32.0) / row_h).floor().max(1.0) as usize;
-            if idx < self.scroll_row {
-                return None;
-            }
-            let row_idx = idx - self.scroll_row;
-            if row_idx >= visible_rows {
-                return None;
-            }
-            let list_w = content_w - 10.0;
-            Some(Rect::new(
-                content_x + 6.0,
-                grid_y + 30.0 + row_idx as f32 * row_h,
-                list_w - 12.0,
-                row_h - 2.0,
-            ))
-        }
-    }
-
-    fn apply_marquee_selection(&mut self, marquee: Rect, width: f32, height: f32, additive: bool) {
+        additive: bool,
+    ) {
         let mut next = if additive {
             self.drag_base_selection.clone()
         } else {
@@ -2190,146 +2315,7 @@ impl FilesApp {
         self.update_selection_status();
     }
 
-    fn sidebar_ctx_items(entry: &SidebarEntry) -> Vec<(String, bool)> {
-        match entry {
-            SidebarEntry::Bookmark(_) => vec![
-                ("Open".into(), false),
-                ("Copy Path".into(), false),
-                ("---".into(), false),
-                ("Remove from Sidebar".into(), true),
-            ],
-            SidebarEntry::Volume(vol) => vec![
-                ("Open".into(), false),
-                ("Copy Mount Path".into(), false),
-                ("---".into(), false),
-                (
-                    if vol.removable {
-                        "Eject"
-                    } else {
-                        "Unmount"
-                    }
-                    .into(),
-                    true,
-                ),
-            ],
-            SidebarEntry::UnmountedVolume(_) => vec![
-                ("Mount".into(), false),
-                ("Copy Device Path".into(), false),
-            ],
-            _ => Vec::new(),
-        }
-    }
-
-    fn context_menu_items(&self) -> Vec<(String, bool)> {
-        let count = self.selected_count();
-        let has_clip = self.has_paste_clipboard();
-        let paste_entry = if has_clip {
-            ("Paste".into(), false)
-        } else {
-            ctx_menu_disabled("Paste")
-        };
-        let undo_entry = match self.undo_stack.last() {
-            Some(act) => (format!("Undo {}", act.label()), false),
-            None => ctx_menu_disabled("Undo"),
-        };
-        if self.in_trash {
-            if count > 0 {
-                vec![
-                    ("Restore".into(), false),
-                    ("---".into(), false),
-                    ("Empty Trash".into(), true),
-                ]
-            } else {
-                vec![("Empty Trash".into(), true)]
-            }
-        } else if let Some(item) = self.selected_item() {
-            let is_archive = count == 1 && !item.is_dir && is_archive_path(&item.path);
-            let is_binary = count == 1 && !item.is_dir && is_runnable_binary(&item.path);
-            let is_script = count == 1 && !item.is_dir && is_shebang_script(&item.path);
-            let is_dir_single = count == 1 && item.is_dir;
-            let mut items = Vec::new();
-            if is_binary || is_script {
-                items.push(("Run".into(), false));
-                if !has_exec_bit(&item.path) {
-                    items.push(("Make Executable".into(), false));
-                }
-            }
-            if count == 1 {
-                items.push(("Open".into(), false));
-                if item.is_dir {
-                    items.push(("Open in New Tab".into(), false));
-                }
-                if is_archive {
-                    items.push(("Extract Here".into(), false));
-                }
-                if !item.is_dir && rage_theme::is_supported_wallpaper_path(&item.path) {
-                    items.push(("Set as Wallpaper".into(), false));
-                }
-            }
-            items.push(("Open in Terminal".into(), false));
-            if is_dir_single {
-                items.push((
-                    if self.bookmarks.contains(&item.path) {
-                        "Unpin from Sidebar".into()
-                    } else {
-                        "Pin to Sidebar".into()
-                    },
-                    false,
-                ));
-            }
-            items.push(("---".into(), false));
-            items.push(("Copy".into(), false));
-            items.push(("Cut".into(), false));
-            items.push(paste_entry);
-            items.push(("Duplicate".into(), false));
-            items.push(undo_entry);
-            items.push(if count == 1 {
-                ("Rename".into(), false)
-            } else {
-                ctx_menu_disabled("Rename")
-            });
-            if count > 1 {
-                items.push((format!("Batch Rename ({count})..."), false));
-            }
-            items.push(("Copy Path".into(), false));
-            items.push(("Compress to ZIP".into(), false));
-            items.push(("Properties".into(), false));
-            items.push(("---".into(), false));
-            items.push(("Move to Trash".into(), true));
-            items.push(("Delete Permanently...".into(), true));
-            items
-        } else {
-            let pinned_cur = self.bookmarks.contains(&self.current_dir);
-            vec![
-                ("New Folder".into(), false),
-                ("New File".into(), false),
-                paste_entry,
-                undo_entry,
-                ("---".into(), false),
-                (
-                    if pinned_cur {
-                        "Unpin from Sidebar".into()
-                    } else {
-                        "Pin Current Folder".into()
-                    },
-                    false,
-                ),
-                ("Refresh".into(), false),
-                ("Open in Terminal".into(), false),
-                (
-                    if self.show_hidden {
-                        "Hide Dotfiles".into()
-                    } else {
-                        "Show Hidden Files".into()
-                    },
-                    false,
-                ),
-                ("Properties".into(), false),
-            ]
-        }
-    }
-
-    fn poll_dir_load_job(&mut self) -> bool {
+    pub(crate) fn poll_dir_load_job(&mut self) -> bool {
         let Some(ref job) = self.dir_load_job else {
             return false;
         };
@@ -2360,7 +2346,7 @@ impl FilesApp {
         }
     }
 
-    fn poll_mount_job(&mut self) -> bool {
+    pub(crate) fn poll_mount_job(&mut self) -> bool {
         let Some(ref job) = self.mount_job else {
             return false;
         };
@@ -2389,7 +2375,40 @@ impl FilesApp {
         }
     }
 
-    fn poll_bg_worker(&mut self) -> bool {
+    pub(crate) fn poll_unmount_job(&mut self) -> bool {
+        let Some(ref job) = self.unmount_job else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(res) => {
+                let job = self.unmount_job.take().unwrap();
+                match res {
+                    Ok(()) => {
+                        self.volumes = scan_mounted_volumes();
+                        self.unmounted_volumes = scan_unmounted_volumes();
+                        self.last_volume_poll = Instant::now();
+                        if self.current_dir.starts_with(&job.mount) {
+                            self.navigate_dir(ViewPlace::Home.resolve_path());
+                        } else {
+                            self.sync_sidebar_idx();
+                        }
+                        self.status = format!("Unmounted {}", job.label);
+                    }
+                    Err(e) => {
+                        self.status = format!("Unmount failed: {e}");
+                    }
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.unmount_job = None;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    pub(crate) fn poll_bg_worker(&mut self) -> bool {
         let Some(rx) = self.bg_poll_rx.take() else {
             return false;
         };
@@ -2413,26 +2432,37 @@ impl FilesApp {
         let mut dirty = false;
         for msg in msgs {
             match msg {
-                BgPollResult::Volumes(vols, unmounted) => {
-                    if vols != self.volumes || unmounted != self.unmounted_volumes {
+                BgPollResult::Volumes(vols, unmounted, spaces) => {
+                    if vols != self.volumes
+                        || unmounted != self.unmounted_volumes
+                        || spaces != self.volume_spaces
+                    {
                         self.volumes = vols;
                         self.unmounted_volumes = unmounted;
+                        self.volume_spaces = spaces;
                         self.sync_sidebar_idx();
                         dirty = true;
                     }
                 }
-                BgPollResult::DirChanged(dir, fp) => {
+                BgPollResult::DirChanged(dir, fp, space) => {
                     if !self.in_trash
+                        && !self.in_recent
                         && !self.search_recursive
                         && dir == self.current_dir
-                        && fp != self.dir_fingerprint
-                        && self.renaming.is_none()
-                        && self.batch_rename.is_none()
-                        && self.path_bar.is_none()
-                        && self.drag_select.is_none()
                     {
-                        self.reload_preserving_selection();
-                        dirty = true;
+                        if space != self.dir_space {
+                            self.dir_space = space;
+                            dirty = true;
+                        }
+                        if fp != self.dir_fingerprint
+                            && self.renaming.is_none()
+                            && self.batch_rename.is_none()
+                            && self.path_bar.is_none()
+                            && self.drag_select.is_none()
+                        {
+                            self.reload_preserving_selection();
+                            dirty = true;
+                        }
                     }
                 }
             }
@@ -2440,16 +2470,16 @@ impl FilesApp {
         dirty
     }
 
-    fn update_scroll_from_pointer(&mut self, py: f32, width: f32, height: f32) -> bool {
-        let (_, _, _, grid_y, grid_h) = self.content_layout(width, height);
+    pub(crate) fn update_scroll_from_pointer(&mut self, py: f32, width: f32, height: f32) -> bool {
+        let pane = self.active_pane_rect(width, height);
         let max_scroll = self.current_max_scroll(width, height);
         if max_scroll == 0 {
             return false;
         }
         let (track_y, track_h) = if self.list_mode {
-            (grid_y + 28.0, (grid_h - 32.0).max(20.0))
+            (pane.y + 28.0, (pane.h - 32.0).max(20.0))
         } else {
-            (grid_y, grid_h.max(20.0))
+            (pane.y, pane.h.max(20.0))
         };
         let frac = ((py - track_y) / track_h).clamp(0.0, 1.0);
         let new_row = ((frac * max_scroll as f32).round() as usize).min(max_scroll);
@@ -2492,10 +2522,10 @@ impl RageApp for FilesApp {
             self.last_hover_list_row = None;
             return false;
         }
-        let (_, content_x, content_w, grid_y, grid_h) = self.content_layout(w, h);
-        let row_w = (content_w - 10.0) - 12.0;
+        let pane = self.active_pane_rect(w, h);
+        let row_w = (pane.w - 10.0) - 12.0;
         let row_h = 28.0_f32;
-        let visible_rows = ((grid_h - 32.0) / row_h).floor().max(1.0) as usize;
+        let visible_rows = ((pane.h - 32.0) / row_h).floor().max(1.0) as usize;
         let new_row = self
             .entries
             .iter()
@@ -2504,8 +2534,8 @@ impl RageApp for FilesApp {
             .take(visible_rows)
             .find_map(|(i, _)| {
                 let row_idx = i - self.scroll_row;
-                let ry = grid_y + 30.0 + row_idx as f32 * row_h;
-                let row_r = Rect::new(content_x + 6.0, ry, row_w, row_h - 2.0);
+                let ry = pane.y + 30.0 + row_idx as f32 * row_h;
+                let row_r = Rect::new(pane.x + 6.0, ry, row_w, row_h - 2.0);
                 row_r.contains(px, py).then_some(i)
             });
         let changed = new_row != self.last_hover_list_row;
@@ -2518,6 +2548,7 @@ impl RageApp for FilesApp {
             || self.file_op_job.is_some()
             || self.dir_load_job.is_some()
             || self.mount_job.is_some()
+            || self.unmount_job.is_some()
     }
 
     fn has_pending_background(&self) -> bool {
@@ -2525,21 +2556,54 @@ impl RageApp for FilesApp {
             || self.file_op_job.is_some()
             || self.dir_load_job.is_some()
             || self.mount_job.is_some()
+            || self.unmount_job.is_some()
             || self.bg_poll_rx.is_some()
             || self.thumbs.has_pending()
             || !self.in_trash
     }
 
     fn poll_background(&mut self) -> bool {
-        let dirty = self.poll_archive_job()
+        let mut dirty = self.poll_archive_job()
             | self.poll_file_op_job()
             | self.poll_dir_load_job()
             | self.poll_mount_job()
+            | self.poll_unmount_job()
             | self.poll_bg_worker()
             | self.thumbs.poll();
 
+        if !self.in_trash
+            && !self.in_recent
+            && !self.search_recursive
+            && self.renaming.is_none()
+            && self.batch_rename.is_none()
+            && self.path_bar.is_none()
+            && self.drag_select.is_none()
+        {
+            if let Some(ref mut watcher) = self.dir_watcher {
+                if watcher.poll_changed() {
+                    self.reload_preserving_selection();
+                    dirty = true;
+                }
+            }
+        }
+        if let Some(ref mut sec_w) = self.secondary_watcher {
+            if sec_w.poll_changed() {
+                if let Some(ref mut sec) = self.secondary_pane {
+                    if !sec.in_trash && !sec.in_recent {
+                        sec.entries =
+                            read_directory_sorted_opts(&sec.current_dir, "", self.show_hidden);
+                        sort_file_items(&mut sec.entries, sec.sort_field, sec.sort_asc);
+                        sec.dir_fingerprint = dir_fingerprint(&sec.current_dir);
+                        dirty = true;
+                    }
+                }
+            }
+        }
+
         let need_vols = self.last_volume_poll.elapsed() >= Duration::from_millis(3000);
-        let need_dir = !self.in_trash
+        let need_dir = self.dir_watcher.is_none()
+            && !self.in_trash
+            && !self.in_recent
             && !self.search_recursive
             && self.renaming.is_none()
             && self.batch_rename.is_none()
@@ -2562,11 +2626,18 @@ impl RageApp for FilesApp {
                 if need_vols {
                     let vols = scan_mounted_volumes();
                     let unmounted = scan_unmounted_volumes();
-                    let _ = tx.send(BgPollResult::Volumes(vols, unmounted));
+                    let mut spaces = HashMap::new();
+                    for v in &vols {
+                        if let Some(sp) = query_fs_space(&v.mount) {
+                            spaces.insert(v.mount.clone(), sp);
+                        }
+                    }
+                    let _ = tx.send(BgPollResult::Volumes(vols, unmounted, spaces));
                 }
                 if let Some(dir) = check_dir {
                     let fp = dir_fingerprint(&dir);
-                    let _ = tx.send(BgPollResult::DirChanged(dir, fp));
+                    let space = query_fs_space(&dir);
+                    let _ = tx.send(BgPollResult::DirChanged(dir, fp, space));
                 }
             });
         }
@@ -2577,519 +2648,48 @@ impl RageApp for FilesApp {
         self.pending_focus_input.take()
     }
 
+    fn take_dnd_start(&mut self) -> Option<OutgoingDnd> {
+        self.pending_dnd_start.take()
+    }
+
+    fn on_external_dnd_enter(&mut self, px: f32, py: f32, w: f32, h: f32) -> bool {
+        self.external_dnd_target = self.resolve_drop_target(px, py, &[], w, h, true);
+        true
+    }
+
+    fn on_external_dnd_motion(&mut self, px: f32, py: f32, w: f32, h: f32) -> bool {
+        let next = self.resolve_drop_target(px, py, &[], w, h, true);
+        let changed = next.as_ref().map(|t| t.rect()) != self.external_dnd_target.as_ref().map(|t| t.rect());
+        self.external_dnd_target = next;
+        changed
+    }
+
+    fn on_external_dnd_leave(&mut self) -> bool {
+        self.external_dnd_target.take().is_some()
+    }
+
+    fn on_external_dnd_drop(
+        &mut self,
+        paths: Vec<PathBuf>,
+        px: f32,
+        py: f32,
+        w: f32,
+        h: f32,
+        is_move: bool,
+    ) -> bool {
+        self.execute_external_drop(paths, px, py, w, h, is_move)
+    }
+
+    fn on_outgoing_dnd_finished(&mut self, moved: bool) {
+        self.item_drag = None;
+        self.pending_dnd_start = None;
+        if moved {
+            self.reload_preserving_selection();
+        }
+    }
+
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
-        self.poll_archive_job();
-        self.poll_file_op_job();
-        self.last_view_size = (ctx.width, ctx.height);
-        let sidebar_w = 220.0;
-        let top = ctx.titlebar_height + 6.0;
-        let content_x = sidebar_w + 16.0;
-        let content_w = (ctx.width - content_x - 16.0).max(240.0);
-
-        let wide = content_w >= 480.0;
-        let sort_arrow = if self.sort_asc { "↑" } else { "↓" };
-        let sort_lbl = format!("{} {sort_arrow}", self.sort_field.label());
-        let sel_count = self.selected_count();
-        let mut toolbar_specs: Vec<(String, String, f32, bool)> = Vec::new();
-        if self.in_trash {
-            if sel_count > 0 {
-                toolbar_specs.push((
-                    "restore_trash".into(),
-                    if wide { "Restore" } else { "Rest" }.into(),
-                    if wide { 70.0 } else { 52.0 },
-                    false,
-                ));
-            }
-            toolbar_specs.push((
-                "empty_trash".into(),
-                "Empty".into(),
-                if wide { 70.0 } else { 54.0 },
-                true,
-            ));
-        } else {
-            toolbar_specs.push((
-                "new_folder".into(),
-                if wide { "+ Folder" } else { "+" }.into(),
-                if wide { 76.0 } else { 36.0 },
-                false,
-            ));
-            toolbar_specs.push((
-                "refresh".into(),
-                if wide { "Refresh" } else { "Ref" }.into(),
-                if wide { 66.0 } else { 42.0 },
-                false,
-            ));
-            if self.archive_job.is_some() {
-                toolbar_specs.push((
-                    "cancel_archive".into(),
-                    if wide { "Cancel" } else { "Stop" }.into(),
-                    if wide { 62.0 } else { 44.0 },
-                    true,
-                ));
-            } else if self.file_op_job.is_some() {
-                toolbar_specs.push((
-                    "cancel_file_op".into(),
-                    if wide { "Cancel" } else { "Stop" }.into(),
-                    if wide { 62.0 } else { 44.0 },
-                    true,
-                ));
-            } else if sel_count == 1 {
-                if let Some(item) = self.selected_item() {
-                    if !item.is_dir && is_runnable_binary(&item.path) {
-                        toolbar_specs.push((
-                            "run_selected".into(),
-                            "Run".into(),
-                            if wide { 48.0 } else { 36.0 },
-                            true,
-                        ));
-                    } else if !item.is_dir && is_archive_path(&item.path) {
-                        toolbar_specs.push((
-                            "extract_selected".into(),
-                            if wide { "Unzip" } else { "Ext" }.into(),
-                            if wide { 56.0 } else { 38.0 },
-                            true,
-                        ));
-                    }
-                }
-            }
-            toolbar_specs.push((
-                "search_deep".into(),
-                if wide { "Deep" } else { "Rec" }.into(),
-                if wide { 48.0 } else { 36.0 },
-                self.search_recursive,
-            ));
-            toolbar_specs.push(("sort_cycle".into(), sort_lbl, if wide { 76.0 } else { 58.0 }, false));
-            if sel_count > 0 {
-                toolbar_specs.push((
-                    "trash_selected".into(),
-                    if wide { "Trash" } else { "Tr" }.into(),
-                    if wide { 58.0 } else { 36.0 },
-                    false,
-                ));
-            }
-        }
-        let gap_tb = 6.0;
-        let btns_total_w: f32 = toolbar_specs.iter().map(|(_, _, w, _)| *w).sum::<f32>()
-            + gap_tb * toolbar_specs.len() as f32;
-        let search_w = (content_w - btns_total_w).max(90.0);
-
-        let seg_x = (ctx.width - ctx.titlebar_right_inset - 114.0).max(sidebar_w + 76.0);
-        let mut widgets = vec![
-            Widget::NavigationButtons {
-                rect: Rect::new(sidebar_w + 12.0, 6.0, 56.0, 28.0),
-                id: "nav".into(),
-                can_back: !self.in_trash && self.history_pos > 0,
-                can_forward: !self.in_trash && self.history_pos + 1 < self.history.len(),
-            },
-            Widget::SegmentedControl {
-                rect: Rect::new(seg_x, 6.0, 114.0, 28.0),
-                id: "view_mode".into(),
-                items: vec!["Grid".into(), "List".into()],
-                selected: usize::from(self.list_mode),
-            },
-            Widget::SplitSidebar {
-                rect: Rect::new(0.0, top, sidebar_w, (ctx.height - top - 8.0).max(180.0)),
-                id: "places".into(),
-                items: self.sidebar_widget_items(),
-                selected: self.sidebar_idx,
-            },
-            Widget::TextInput {
-                rect: Rect::new(content_x, top, search_w, 30.0),
-                id: if self.path_bar.is_some() {
-                    "path_input"
-                } else {
-                    "search"
-                }
-                .into(),
-                text: self
-                    .path_bar
-                    .clone()
-                    .unwrap_or_else(|| self.search.clone()),
-                placeholder: if self.path_bar.is_some() {
-                    "Enter path (Enter to open, Esc to cancel)..."
-                } else if self.search_recursive {
-                    "Recursive search... (Ctrl+L for path)"
-                } else {
-                    "Search files... (Ctrl+L for path)"
-                }
-                .into(),
-            },
-        ];
-
-        // Clickable breadcrumbs in TitleBar between Nav and SegmentedControl
-        let segs = self.breadcrumb_segments();
-        let avail_crumb_w = (seg_x - 8.0 - (sidebar_w + 76.0)).max(0.0);
-        let mut chosen = Vec::new();
-        let mut used_w = 0.0_f32;
-        for (i, (lbl, _)) in segs.iter().enumerate().rev() {
-            let text_w = self.measure_fonts.measure_width(lbl, 12.5).ceil();
-            let bw = (text_w + 24.0).clamp(38.0, avail_crumb_w.max(38.0));
-            let sep_w = if chosen.is_empty() { 0.0 } else { 12.0 };
-            if !chosen.is_empty() && used_w + bw + sep_w > avail_crumb_w {
-                break;
-            }
-            used_w += bw + sep_w;
-            chosen.push((i, lbl.clone(), bw));
-        }
-        chosen.reverse();
-        let mut cx_crumb = sidebar_w + 76.0;
-        for (pos, (seg_idx, lbl, bw)) in chosen.into_iter().enumerate() {
-            if pos > 0 {
-                widgets.push(Widget::Label {
-                    rect: Rect::new(cx_crumb + 2.0, 10.0, 8.0, 20.0),
-                    text: "›".into(),
-                    size: 13.0,
-                    secondary: true,
-                });
-                cx_crumb += 12.0;
-            }
-            widgets.push(Widget::Button {
-                rect: Rect::new(cx_crumb, 7.0, bw, 26.0),
-                id: format!("crumb_{seg_idx}"),
-                label: lbl,
-                primary: false,
-            });
-            cx_crumb += bw;
-        }
-
-        let accent = self.theme.palette().accent;
-        let mut bx = content_x + search_w + gap_tb;
-        for (id, label, bw, primary) in toolbar_specs {
-            let destructive = id == "empty_trash" || id == "cancel_archive" || id == "cancel_file_op";
-            let tint = if primary && !destructive { Some(accent) } else { None };
-            widgets.push(Widget::GlassButton {
-                rect: Rect::new(bx, top, bw, 30.0),
-                id,
-                label,
-                tint,
-                icon: None,
-                destructive,
-                loading: false,
-            });
-            bx += bw + gap_tb;
-        }
-
-        let grid_y = top + 40.0 + self.tab_bar_height();
-        let grid_h = (ctx.height - grid_y - 32.0).max(120.0);
-
-        if self.tabs.len() > 1 {
-            let tab_y = top + 36.0;
-            let count = self.tabs.len();
-            let plus_w = 28.0;
-            let gap_t = 6.0;
-            let avail = (content_w - plus_w - gap_t * count as f32).max(120.0);
-            let tw = (avail / count as f32).clamp(90.0, 178.0);
-            for i in 0..count {
-                let tx = content_x + i as f32 * (tw + gap_t);
-                let lbl = if self.tabs[i].in_trash {
-                    "Trash".into()
-                } else {
-                    self.tabs[i]
-                        .current_dir
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or("/")
-                        .to_string()
-                };
-                widgets.push(Widget::Button {
-                    rect: Rect::new(tx, tab_y, (tw - 22.0).max(60.0), 26.0),
-                    id: format!("tab_{i}"),
-                    label: lbl,
-                    primary: i == self.active_tab,
-                });
-                widgets.push(Widget::Button {
-                    rect: Rect::new(tx + tw - 20.0, tab_y + 2.0, 20.0, 22.0),
-                    id: format!("tab_close_{i}"),
-                    label: "×".into(),
-                    primary: false,
-                });
-            }
-            let plus_x = content_x + count as f32 * (tw + gap_t);
-            if plus_x + plus_w <= content_x + content_w {
-                widgets.push(Widget::Button {
-                    rect: Rect::new(plus_x, tab_y, plus_w, 26.0),
-                    id: "tab_new".into(),
-                    label: "+".into(),
-                    primary: false,
-                });
-            }
-        }
-
-        if !self.list_mode {
-            let (cols, cell_h, gap, visible_rows) = Self::grid_metrics(content_w, grid_h);
-            let total_rows = self.entries.len().div_ceil(cols);
-            let max_scroll = total_rows.saturating_sub(visible_rows);
-            if self.scroll_row > max_scroll {
-                self.scroll_row = max_scroll;
-            }
-            let start_idx = self.scroll_row * cols;
-            let visible_count = visible_rows * cols;
-
-            let grid_children: Vec<Widget> = self
-                .entries
-                .iter()
-                .enumerate()
-                .skip(start_idx)
-                .take(visible_count)
-                .map(|(i, item)| {
-                    let is_renaming = self
-                        .renaming
-                        .as_ref()
-                        .is_some_and(|(rp, _)| rp == &item.path);
-                    Widget::IconTile {
-                        rect: Rect::new(0.0, 0.0, 0.0, 0.0),
-                        id: format!("item_{i}"),
-                        label: if is_renaming {
-                            String::new()
-                        } else {
-                            item.name.clone()
-                        },
-                        icon: icon_for_file(item),
-                        selected: self.is_selected(i),
-                    }
-                })
-                .collect();
-
-            let scroll_ratio = if max_scroll == 0 {
-                0.0
-            } else {
-                self.scroll_row as f32 / max_scroll as f32
-            };
-            let visible_frac = if total_rows == 0 {
-                1.0
-            } else {
-                (visible_rows as f32 / total_rows as f32).min(1.0)
-            };
-
-            widgets.push(Widget::Grid {
-                rect: Rect::new(content_x, grid_y, content_w - 12.0, grid_h),
-                columns: cols,
-                gap,
-                cell_height: cell_h,
-                children: grid_children,
-            });
-            widgets.push(Widget::ScrollBar {
-                rect: Rect::new(ctx.width - 10.0, grid_y, 4.0, grid_h),
-                ratio: scroll_ratio,
-                visible_fraction: visible_frac,
-            });
-        } else {
-            let row_h = 28.0;
-            let visible_rows = ((grid_h - 32.0) / row_h).floor().max(1.0) as usize;
-            let max_scroll = self.entries.len().saturating_sub(visible_rows);
-            if self.scroll_row > max_scroll {
-                self.scroll_row = max_scroll;
-            }
-            widgets.push(Widget::Card {
-                rect: Rect::new(content_x, grid_y, content_w - 10.0, grid_h),
-                children: vec![],
-            });
-            let scroll_ratio = if max_scroll == 0 {
-                0.0
-            } else {
-                self.scroll_row as f32 / max_scroll as f32
-            };
-            let visible_frac = if self.entries.is_empty() {
-                1.0
-            } else {
-                (visible_rows as f32 / self.entries.len() as f32).min(1.0)
-            };
-            widgets.push(Widget::ScrollBar {
-                rect: Rect::new(ctx.width - 10.0, grid_y + 28.0, 4.0, (grid_h - 32.0).max(20.0)),
-                ratio: scroll_ratio,
-                visible_fraction: visible_frac,
-            });
-        }
-
-        if let Some((ref target_path, ref new_name)) = self.renaming {
-            let rename_rect = self
-                .entries
-                .iter()
-                .position(|e| &e.path == target_path)
-                .and_then(|idx| self.item_rect_at(idx, ctx.width, ctx.height))
-                .map(|r| {
-                    if self.list_mode {
-                        Rect::new(
-                            r.x + 28.0,
-                            r.y + 1.0,
-                            (r.w - 34.0).clamp(140.0, 320.0),
-                            (r.h - 2.0).max(22.0),
-                        )
-                    } else {
-                        Rect::new(r.x + 2.0, r.y + r.h - 28.0, (r.w - 4.0).max(96.0), 26.0)
-                    }
-                })
-                .unwrap_or_else(|| Rect::new(content_x, grid_y, 260.0, 28.0));
-            widgets.push(Widget::TextInput {
-                rect: rename_rect,
-                id: "rename_input".into(),
-                text: new_name.clone(),
-                placeholder: "New name...".into(),
-            });
-        }
-
-        let has_job = self.archive_job.is_some() || self.file_op_job.is_some();
-        let status_w = if has_job {
-            (content_w - 188.0).max(80.0)
-        } else {
-            content_w
-        };
-        widgets.push(Widget::Label {
-            rect: Rect::new(content_x, ctx.height - 24.0, status_w, 18.0),
-            text: self.status.clone(),
-            size: 12.0,
-            secondary: true,
-        });
-        if let Some(progress) = self
-            .file_op_job
-            .as_ref()
-            .map(|j| j.progress)
-            .or_else(|| self.archive_job.as_ref().map(|j| j.progress))
-        {
-            widgets.push(Widget::ProgressBar {
-                rect: Rect::new(content_x + content_w - 176.0, ctx.height - 19.0, 166.0, 8.0),
-                value: progress,
-            });
-        }
-        if let Some((mx, my, ref entry)) = self.sidebar_context_menu {
-            let items = Self::sidebar_ctx_items(entry);
-            if !items.is_empty() {
-                widgets.push(Widget::ContextMenu {
-                    rect: Rect::new(mx, my, 196.0, 0.0),
-                    id: "sidebar_ctx".into(),
-                    items,
-                });
-            }
-        }
-        if let Some((mx, my, ref items)) = self.context_menu {
-            widgets.push(Widget::ContextMenu {
-                rect: Rect::new(mx, my, 208.0, 0.0),
-                id: "ctx_menu".into(),
-                items: items.clone(),
-            });
-        }
-        if self.confirm_delete_permanent {
-            let dw = 332.0_f32.min((ctx.width - 32.0).max(240.0));
-            let dh = 148.0;
-            let count = self.selected_count().max(1);
-            widgets.push(Widget::ConfirmDialog {
-                rect: Rect::new((ctx.width - dw) * 0.5, (ctx.height - dh) * 0.5, dw, dh),
-                id: "confirm_delete_perm".into(),
-                title: "Delete Permanently?".into(),
-                message: format!("Permanently delete {count} item(s)? This cannot be undone."),
-                confirm_label: "Delete".into(),
-                cancel_label: "Cancel".into(),
-                destructive: true,
-            });
-        }
-        if self.confirm_empty_trash {
-            let dw = 316.0_f32.min((ctx.width - 32.0).max(240.0));
-            let dh = 148.0;
-            widgets.push(Widget::ConfirmDialog {
-                rect: Rect::new((ctx.width - dw) * 0.5, (ctx.height - dh) * 0.5, dw, dh),
-                id: "confirm_empty_trash".into(),
-                title: "Empty Trash?".into(),
-                message: format!("Permanently delete {} item(s)?", self.entries.len()),
-                confirm_label: "Empty Trash".into(),
-                cancel_label: "Cancel".into(),
-                destructive: true,
-            });
-        }
-        if let Some(ref exe_path) = self.confirm_run_executable {
-            let dw = 340.0_f32.min((ctx.width - 32.0).max(240.0));
-            let dh = 152.0;
-            let name = exe_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("file");
-            widgets.push(Widget::ConfirmDialog {
-                rect: Rect::new((ctx.width - dw) * 0.5, (ctx.height - dh) * 0.5, dw, dh),
-                id: "confirm_run_exec".into(),
-                title: "Make Executable & Run?".into(),
-                message: format!(
-                    "\"{name}\" is not marked executable. Grant execute permission and run it?"
-                ),
-                confirm_label: "Allow & Run".into(),
-                cancel_label: "Cancel".into(),
-                destructive: false,
-            });
-        }
-        if let Some(ref batch) = self.batch_rename {
-            let mw = 420.0_f32.min((ctx.width - 32.0).max(280.0));
-            let mh = 266.0;
-            let mx = (ctx.width - mw) * 0.5;
-            let my = (ctx.height - mh) * 0.5;
-            let mut children = vec![
-                Widget::Label {
-                    rect: Rect::new(mx + 20.0, my + 48.0, mw - 40.0, 18.0),
-                    text: "Pattern: {name}, {ext}, {n}, {nn} or old->new".into(),
-                    size: 11.5,
-                    secondary: true,
-                },
-                Widget::TextInput {
-                    rect: Rect::new(mx + 20.0, my + 70.0, mw - 40.0, 30.0),
-                    id: "batch_rename_input".into(),
-                    text: batch.pattern.clone(),
-                    placeholder: "{name}_{nn}{ext} or old->new".into(),
-                },
-            ];
-            match plan_batch_rename(&batch.targets, &batch.pattern) {
-                Ok(pairs) => {
-                    for (i, (src, dst)) in pairs.iter().take(4).enumerate() {
-                        let sname = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        let dname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("");
-                        children.push(Widget::Label {
-                            rect: Rect::new(mx + 20.0, my + 110.0 + i as f32 * 22.0, mw - 40.0, 18.0),
-                            text: format!("{sname}  ->  {dname}"),
-                            size: 11.5,
-                            secondary: i > 0,
-                        });
-                    }
-                    if pairs.len() > 4 {
-                        children.push(Widget::Label {
-                            rect: Rect::new(mx + 20.0, my + 198.0, mw - 40.0, 16.0),
-                            text: format!("... and {} more item(s)", pairs.len() - 4),
-                            size: 11.0,
-                            secondary: true,
-                        });
-                    }
-                }
-                Err(err) => {
-                    children.push(Widget::Label {
-                        rect: Rect::new(mx + 20.0, my + 114.0, mw - 40.0, 20.0),
-                        text: err,
-                        size: 12.0,
-                        secondary: false,
-                    });
-                }
-            }
-            children.push(Widget::GlassButton {
-                rect: Rect::new(mx + mw - 196.0, my + mh - 44.0, 84.0, 30.0),
-                id: "batch_rename_cancel".into(),
-                label: "Cancel".into(),
-                tint: None,
-                icon: None,
-                destructive: false,
-                loading: false,
-            });
-            children.push(Widget::GlassButton {
-                rect: Rect::new(mx + mw - 104.0, my + mh - 44.0, 84.0, 30.0),
-                id: "batch_rename_apply".into(),
-                label: "Rename".into(),
-                tint: Some(accent),
-                icon: None,
-                destructive: false,
-                loading: false,
-            });
-            widgets.push(Widget::Modal {
-                rect: Rect::new(mx, my, mw, mh),
-                id: "batch_rename_modal".into(),
-                title: format!("Batch Rename ({} items)", batch.targets.len()),
-                children,
-            });
-        }
-        widgets
+        self.build_view_widgets(ctx)
     }
 
     fn paint_overlay(
@@ -3100,517 +2700,41 @@ impl RageApp for FilesApp {
         width: f32,
         height: f32,
     ) {
-        let palette = self.theme.palette();
-        let (_, content_x, content_w, grid_y, grid_h) = self.content_layout(width, height);
-        if !self.list_mode {
-            let (cols, cell_h, _gap, visible_rows) = Self::grid_metrics(content_w, grid_h);
-            let start_idx = self.scroll_row * cols;
-            let visible_count = visible_rows * cols;
-            let max_i = (start_idx + visible_count).min(self.entries.len());
-            for i in start_idx..max_i {
-                let item = &self.entries[i];
-                if item.is_dir || !is_thumbnail_image(&item.path) {
-                    continue;
-                }
-                let Some(img) = self.thumbs.request_or_get(&item.path, item.modified_secs) else {
-                    continue;
-                };
-                let Some(r) = self.item_rect_at(i, width, height) else {
-                    continue;
-                };
-                let icon_sz = (cell_h - 26.0).clamp(24.0, 48.0);
-                let bg_cover = Rect::new(r.x + (r.w - icon_sz - 6.0) * 0.5, r.y + 4.0, icon_sz + 6.0, icon_sz + 4.0);
-                let cover_col = palette.window_bg;
-                canvas.fill_rounded_rect(bg_cover.x, bg_cover.y, bg_cover.w, bg_cover.h, 6.0, cover_col);
-                if self.is_selected(i) {
-                    canvas.fill_rounded_rect(
-                        bg_cover.x,
-                        bg_cover.y,
-                        bg_cover.w,
-                        bg_cover.h,
-                        6.0,
-                        palette.accent.with_alpha(0.16),
-                    );
-                }
-                let box_w = 56.0_f32;
-                let box_h = 46.0_f32;
-                let scale = (box_w / img.width.max(1) as f32)
-                    .min(box_h / img.height.max(1) as f32)
-                    .min(1.0);
-                let dw = (img.width as f32 * scale).max(16.0);
-                let dh = (img.height as f32 * scale).max(16.0);
-                let dx = r.x + (r.w - dw) * 0.5;
-                let dy = r.y + 6.0 + (box_h - dh) * 0.5;
-                canvas.fill_image_rounded(dx, dy, dw, dh, 7.0, &img, 1.0);
-                canvas.stroke_continuous_rect(dx, dy, dw, dh, 7.0, 0.75, palette.separator);
-            }
-        } else {
-            let content_w = content_w - 10.0;
-
-            let show_mod = content_w >= 540.0;
-            let mod_x = content_x + content_w - 310.0;
-            let type_x = content_x + content_w - 175.0;
-            let size_x = content_x + content_w - 86.0;
-
-            let hdr_lbl = |field: SortField, base: &str| {
-                if self.sort_field == field {
-                    format!("{base} {}", if self.sort_asc { "↑" } else { "↓" })
-                } else {
-                    base.to_string()
-                }
-            };
-            let hdr_col = |field: SortField| {
-                if self.sort_field == field {
-                    palette.text_primary
-                } else {
-                    palette.text_secondary
-                }
-            };
-
-            canvas.draw_text_bold(
-                fonts,
-                &hdr_lbl(SortField::Name, "Name"),
-                content_x + 36.0,
-                grid_y + 19.0,
-                12.0,
-                hdr_col(SortField::Name),
-            );
-            if show_mod {
-                canvas.draw_text_bold(
-                    fonts,
-                    &hdr_lbl(SortField::Modified, "Modified"),
-                    mod_x,
-                    grid_y + 19.0,
-                    12.0,
-                    hdr_col(SortField::Modified),
-                );
-            }
-            canvas.draw_text_bold(
-                fonts,
-                &hdr_lbl(SortField::Type, "Type"),
-                type_x,
-                grid_y + 19.0,
-                12.0,
-                hdr_col(SortField::Type),
-            );
-            canvas.draw_text_bold(
-                fonts,
-                &hdr_lbl(SortField::Size, "Size"),
-                size_x,
-                grid_y + 19.0,
-                12.0,
-                hdr_col(SortField::Size),
-            );
-            canvas.fill_rounded_rect(content_x + 8.0, grid_y + 26.0, content_w - 16.0, 1.0, 0.0, palette.separator);
-
-            let row_h = 28.0;
-            let visible_rows = ((grid_h - 32.0) / row_h).floor().max(1.0) as usize;
-            let white = Color::from_rgb_hex(0xFFFFFF);
-            let name_max_w = if show_mod {
-                (content_w - 360.0).max(80.0)
-            } else {
-                (content_w - 230.0).max(80.0)
-            };
-
-            for (i, item) in self
-                .entries
-                .iter()
-                .enumerate()
-                .skip(self.scroll_row)
-                .take(visible_rows)
-            {
-                let row_idx = i - self.scroll_row;
-                let ry = grid_y + 30.0 + row_idx as f32 * row_h;
-                let row_r = Rect::new(content_x + 6.0, ry, content_w - 12.0, row_h - 2.0);
-                let sel = self.is_selected(i);
-                let hov = row_r.contains(ui.pointer_x, ui.pointer_y);
-                if sel {
-                    canvas.fill_continuous_rect(row_r.x, row_r.y, row_r.w, row_r.h, 7.0, palette.accent);
-                } else if hov {
-                    canvas.fill_continuous_rect(row_r.x, row_r.y, row_r.w, row_r.h, 7.0, palette.separator);
-                } else if row_idx % 2 == 1 {
-                    canvas.fill_continuous_rect(
-                        row_r.x,
-                        row_r.y,
-                        row_r.w,
-                        row_r.h,
-                        7.0,
-                        palette.alt_surface_bg.with_alpha(0.55),
-                    );
-                }
-
-                let icon = icon_for_file(item);
-                if sel {
-                    draw_glyph_icon(canvas, row_r.x + 14.0, row_r.y + row_r.h * 0.5, 16.0, icon, white);
-                } else {
-                    draw_squircle_icon(canvas, Rect::new(row_r.x + 6.0, row_r.y + 4.0, 18.0, 18.0), icon);
-                }
-                let fg = if sel { white } else { palette.text_primary };
-                let sec_fg = if sel { white.with_alpha(0.85) } else { palette.text_secondary };
-                let is_renaming = self
-                    .renaming
-                    .as_ref()
-                    .is_some_and(|(rp, _)| rp == &item.path);
-                if !is_renaming {
-                    let name = fonts.elide_text(&item.name, name_max_w, 12.5, false);
-                    canvas.draw_text(fonts, &name, row_r.x + 30.0, row_r.y + 18.0, 12.5, fg);
-                }
-                if show_mod {
-                    let mod_str = format_modified(item.modified_secs);
-                    canvas.draw_text_tabular(fonts, &mod_str, mod_x, row_r.y + 18.0, 11.5, sec_fg, false);
-                }
-                canvas.draw_text(fonts, item_kind_label(item), type_x, row_r.y + 18.0, 12.0, sec_fg);
-                let sz_lbl = if item.is_dir {
-                    "—".into()
-                } else {
-                    format_size(item.size_bytes)
-                };
-                canvas.draw_text_tabular(fonts, &sz_lbl, size_x, row_r.y + 18.0, 12.0, sec_fg, false);
-            }
-        }
-
-        if let Some(drag) = self.drag_select {
-            if drag.active {
-                let r = drag.rect();
-                canvas.fill_continuous_rect(
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                    6.0,
-                    palette.accent.with_alpha(0.18),
-                );
-                canvas.stroke_continuous_rect(
-                    r.x,
-                    r.y,
-                    r.w,
-                    r.h,
-                    6.0,
-                    1.0,
-                    palette.accent.with_alpha(0.85),
-                );
-            }
-        }
-        if let Some(drag) = &self.item_drag {
-            if drag.active {
-                if let Some(target) = &drag.drop_target {
-                    let tr = target.rect();
-                    canvas.fill_continuous_rect(
-                        tr.x,
-                        tr.y,
-                        tr.w,
-                        tr.h,
-                        8.0,
-                        palette.accent.with_alpha(0.20),
-                    );
-                    canvas.stroke_continuous_rect(
-                        tr.x,
-                        tr.y,
-                        tr.w,
-                        tr.h,
-                        8.0,
-                        1.5,
-                        palette.accent,
-                    );
-                }
-                let verb = if self.ctrl_down { "Copy" } else { "Move" };
-                let badge_txt = match &drag.drop_target {
-                    Some(t) => format!("{verb} {} → {}", drag.paths.len(), t.label()),
-                    None => format!("{verb} {} item(s)", drag.paths.len()),
-                };
-                let bw = (fonts.measure_width(&badge_txt, 12.0) + 20.0).clamp(90.0, 260.0);
-                let bx = (drag.cur_x + 14.0).min((width - bw - 8.0).max(8.0));
-                let by = (drag.cur_y + 14.0).min((height - 34.0).max(8.0));
-                let is_dark = matches!(self.theme.mode, ThemeMode::Dark);
-                let bg = if is_dark {
-                    Color::from_rgba8(32, 34, 42, 232)
-                } else {
-                    Color::from_rgba8(252, 252, 255, 240)
-                };
-                canvas.fill_continuous_rect(bx, by, bw, 26.0, 10.0, bg);
-                canvas.stroke_continuous_rect(bx, by, bw, 26.0, 10.0, 1.0, palette.accent);
-                let elided = fonts.elide_text(&badge_txt, bw - 14.0, 12.0, true);
-                canvas.draw_text_bold(fonts, &elided, bx + 9.0, by + 17.0, 12.0, palette.text_primary);
-            }
-        }
-        if let Some(ql) = &self.quick_preview {
-            ql.paint(canvas, fonts, &self.theme, width, height);
-        }
+        self.render_overlay(canvas, fonts, ui, width, height);
     }
 
-    fn on_viewport_press(&mut self, px: f32, py: f32, button: u32, width: f32, height: f32) -> bool {
-        self.last_pointer = (px, py);
-        if self.batch_rename.is_some() {
-            return false;
-        }
-        if self.quick_preview.is_some() {
-            self.quick_preview = None;
-            return true;
-        }
-        let (sidebar_w, content_x, content_w, grid_y, grid_h) = self.content_layout(width, height);
-        let top = self.theme.geometry.titlebar_height + 6.0;
-
-        if button == 0x110
-            && px >= width - 16.0
-            && py >= grid_y
-            && py <= grid_y + grid_h
-            && self.current_max_scroll(width, height) > 0
-        {
-            self.scrollbar_drag = true;
-            return self.update_scroll_from_pointer(py, width, height);
-        }
-
-        if button == 0x112 {
-            // Middle-click opens folder or sidebar bookmark in a new tab
-            if px < sidebar_w && py >= top {
-                let sb_rect = Rect::new(0.0, top, sidebar_w, (height - top - 8.0).max(180.0));
-                let sb_items = self.sidebar_widget_items();
-                if let Some(idx) = split_sidebar_hit_index(sb_rect, &sb_items, px, py) {
-                    if let Some(entry) = self.build_sidebar_entries().get(idx).cloned() {
-                        match entry {
-                            SidebarEntry::Place(p) if p != ViewPlace::Trash => {
-                                self.open_new_tab(p.resolve_path());
-                                return true;
-                            }
-                            SidebarEntry::Bookmark(dir) => {
-                                self.open_new_tab(dir);
-                                return true;
-                            }
-                            SidebarEntry::Root => {
-                                self.open_new_tab(PathBuf::from("/"));
-                                return true;
-                            }
-                            SidebarEntry::Volume(v) => {
-                                self.open_new_tab(v.mount);
-                                return true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            } else if let Some(hit) = self.hit_item_at(px, py, width, height) {
-                if let Some(item) = self.entries.get(hit).filter(|i| i.is_dir).cloned() {
-                    self.open_new_tab(item.path);
-                    return true;
-                }
-            }
-            return false;
-        }
-
-        if button == 0x111 {
-            if px < sidebar_w && py >= top {
-                let sb_rect = Rect::new(0.0, top, sidebar_w, (height - top - 8.0).max(180.0));
-                let sb_items = self.sidebar_widget_items();
-                if let Some(idx) = split_sidebar_hit_index(sb_rect, &sb_items, px, py) {
-                    if let Some(entry) = self.build_sidebar_entries().get(idx).cloned() {
-                        if !Self::sidebar_ctx_items(&entry).is_empty() {
-                            self.context_menu = None;
-                            self.sidebar_context_menu = Some((px, py, entry));
-                            return true;
-                        }
-                    }
-                }
-                return false;
-            }
-            self.sidebar_context_menu = None;
-            if px >= content_x && py >= grid_y && py <= grid_y + grid_h {
-                let additive = self.ctrl_down || self.shift_down;
-                self.drag_base_selection = if additive {
-                    self.selected_indices.clone()
-                } else {
-                    BTreeSet::new()
-                };
-                if let Some(hit) = self.hit_item_at(px, py, width, height) {
-                    if !self.is_selected(hit) {
-                        if additive {
-                            self.toggle_select(hit);
-                        } else {
-                            self.select_single(hit);
-                        }
-                    }
-                } else if !additive {
-                    self.clear_selection();
-                }
-                self.update_selection_status();
-                self.context_menu = None;
-                self.drag_select = Some(DragSelect {
-                    button,
-                    start_x: px,
-                    start_y: py,
-                    cur_x: px,
-                    cur_y: py,
-                    active: false,
-                    additive,
-                });
-                return true;
-            }
-            return false;
-        }
-        if self.list_mode
-            && px >= content_x
-            && px <= content_x + content_w - 10.0
-            && py >= grid_y
-            && py < grid_y + 28.0
-        {
-            let lw = content_w - 10.0;
-            let show_mod = lw >= 540.0;
-            let mod_x = content_x + lw - 310.0;
-            let type_x = content_x + lw - 175.0;
-            let size_x = content_x + lw - 86.0;
-            let field = if px >= size_x - 8.0 {
-                SortField::Size
-            } else if px >= type_x - 8.0 {
-                SortField::Type
-            } else if show_mod && px >= mod_x - 8.0 {
-                SortField::Modified
-            } else {
-                SortField::Name
-            };
-            self.set_sort(field);
-            return true;
-        }
-        if !self.list_mode {
-            if px >= content_x && px <= content_x + content_w && py >= grid_y && py <= grid_y + grid_h {
-                let additive = self.ctrl_down || self.shift_down;
-                self.drag_base_selection = if additive {
-                    self.selected_indices.clone()
-                } else {
-                    BTreeSet::new()
-                };
-                if !additive {
-                    self.clear_selection();
-                }
-                self.update_selection_status();
-                self.drag_select = Some(DragSelect {
-                    button,
-                    start_x: px,
-                    start_y: py,
-                    cur_x: px,
-                    cur_y: py,
-                    active: false,
-                    additive,
-                });
-                return true;
-            }
-            return false;
-        }
-        if let Some(idx) = self.hit_item_at(px, py, width, height) {
-            self.handle_item_click(idx);
-            self.begin_item_drag_at(idx, px, py);
-            return true;
-        } else if px >= content_x && px <= content_x + content_w - 10.0 && py >= grid_y + 30.0 && py <= grid_y + grid_h {
-            let additive = self.ctrl_down || self.shift_down;
-            self.drag_base_selection = if additive {
-                self.selected_indices.clone()
-            } else {
-                BTreeSet::new()
-            };
-            if !additive {
-                self.clear_selection();
-            }
-            self.update_selection_status();
-            self.drag_select = Some(DragSelect {
-                button,
-                start_x: px,
-                start_y: py,
-                cur_x: px,
-                cur_y: py,
-                active: false,
-                additive,
-            });
-            return true;
-        }
-        false
+    fn on_viewport_press(
+        &mut self,
+        px: f32,
+        py: f32,
+        button: u32,
+        width: f32,
+        height: f32,
+    ) -> bool {
+        self.handle_viewport_press(px, py, button, width, height)
     }
 
     fn on_viewport_motion(&mut self, px: f32, py: f32, width: f32, height: f32) -> bool {
-        self.last_pointer = (px, py);
-        if self.scrollbar_drag {
-            return self.update_scroll_from_pointer(py, width, height);
-        }
-        if let Some(mut item_drag) = self.item_drag.take() {
-            item_drag.cur_x = px;
-            item_drag.cur_y = py;
-            if !item_drag.active && (px - item_drag.start_x).hypot(py - item_drag.start_y) >= 8.0 {
-                item_drag.active = true;
-            }
-            let active = item_drag.active;
-            if active {
-                item_drag.drop_target =
-                    self.resolve_drop_target(px, py, &item_drag.paths, width, height);
-            }
-            self.item_drag = Some(item_drag);
-            return active;
-        }
-        let Some(mut drag) = self.drag_select else {
-            return false;
-        };
-        drag.cur_x = px;
-        drag.cur_y = py;
-        if !drag.active && (px - drag.start_x).hypot(py - drag.start_y) >= 6.0 {
-            drag.active = true;
-            self.context_menu = None;
-        }
-        self.drag_select = Some(drag);
-        if drag.active {
-            let marquee = drag.rect();
-            self.apply_marquee_selection(marquee, width, height, drag.additive);
-            return true;
-        }
-        false
+        self.handle_viewport_motion(px, py, width, height)
     }
 
-    fn on_viewport_release(&mut self, px: f32, py: f32, button: u32, width: f32, height: f32) -> bool {
-        if button == 0x110 && self.scrollbar_drag {
-            self.scrollbar_drag = false;
-            return true;
-        }
-        if button == 0x110 {
-            if let Some(drag) = self.item_drag.take() {
-                if drag.active {
-                    let target = self
-                        .resolve_drop_target(px, py, &drag.paths, width, height)
-                        .or(drag.drop_target);
-                    if let Some(t) = target {
-                        self.execute_item_drop(drag.paths, t);
-                    }
-                    return true;
-                }
-            }
-        }
-        if self.drag_select.is_some_and(|d| d.button == button) {
-            let drag = self.drag_select.take().unwrap();
-            if drag.active {
-                self.update_selection_status();
-                return true;
-            }
-            if button == 0x111 {
-                let items = self.context_menu_items();
-                self.context_menu = Some((drag.start_x, drag.start_y, items));
-                return true;
-            }
-        }
-        false
+    fn on_viewport_release(
+        &mut self,
+        px: f32,
+        py: f32,
+        button: u32,
+        width: f32,
+        height: f32,
+    ) -> bool {
+        self.handle_viewport_release(px, py, button, width, height)
     }
 
     fn on_scroll(&mut self, delta_y: f64) {
-        self.scroll_accum += delta_y as f32;
-        while self.scroll_accum >= 16.0 {
-            self.scroll_row = self.scroll_row.saturating_add(1);
-            self.scroll_accum -= 16.0;
-        }
-        while self.scroll_accum <= -16.0 {
-            self.scroll_row = self.scroll_row.saturating_sub(1);
-            self.scroll_accum += 16.0;
-        }
-        let max_s = self.current_max_scroll(self.last_view_size.0, self.last_view_size.1);
-        if self.scroll_row > max_s {
-            self.scroll_row = max_s;
-            self.scroll_accum = 0.0;
-        }
-        if self.scroll_row == 0 && self.scroll_accum < 0.0 {
-            self.scroll_accum = 0.0;
-        }
+        self.handle_scroll(delta_y);
+    }
+
+    fn on_scroll_at(&mut self, delta_y: f64, px: f32, py: f32) {
+        self.handle_scroll_at(delta_y, px, py);
     }
 
     fn on_shortcut_key_ex(
@@ -3620,979 +2744,15 @@ impl RageApp for FilesApp {
         shift: bool,
         focused_input: Option<&str>,
     ) -> bool {
-        if sym == Keysym::Escape {
-            if self.item_drag.take().is_some() {
-                return true;
-            }
-            if self.quick_preview.take().is_some() {
-                return true;
-            }
-            if self.drag_select.take().is_some() {
-                return true;
-            }
-            if self.sidebar_context_menu.take().is_some() {
-                return true;
-            }
-            if self.context_menu.take().is_some() {
-                return true;
-            }
-            if self.confirm_delete_permanent {
-                self.confirm_delete_permanent = false;
-                return true;
-            }
-            if self.confirm_empty_trash {
-                self.confirm_empty_trash = false;
-                return true;
-            }
-            if self.confirm_run_executable.take().is_some() {
-                return true;
-            }
-            if self.batch_rename.take().is_some() {
-                self.status = "Batch rename canceled".into();
-                return true;
-            }
-            if self.path_bar.take().is_some() {
-                self.status = "Path edit canceled".into();
-                return true;
-            }
-            if self.renaming.is_some() {
-                self.renaming = None;
-                self.status = "Rename canceled".into();
-                return true;
-            }
-            if self.archive_job.is_some() {
-                self.cancel_archive_job();
-                return true;
-            }
-            if self.file_op_job.is_some() {
-                self.cancel_file_op_job();
-                return true;
-            }
-            if !self.search.is_empty() {
-                self.search.clear();
-                self.reload();
-                return true;
-            }
-        }
-        if ctrl {
-            if sym == Keysym::f || sym == Keysym::F {
-                if shift {
-                    self.search_recursive = !self.search_recursive;
-                    if !self.search.trim().is_empty() {
-                        self.reload();
-                    } else {
-                        self.status = if self.search_recursive {
-                            "Recursive search enabled (Ctrl+Shift+F)".into()
-                        } else {
-                            "Folder-only search enabled (Ctrl+Shift+F)".into()
-                        };
-                    }
-                }
-                self.pending_focus_input = Some("search".into());
-                return true;
-            }
-            if (sym == Keysym::z || sym == Keysym::Z) && focused_input.is_none() {
-                self.undo_last();
-                return true;
-            }
-            if (sym == Keysym::l || sym == Keysym::L) && !self.in_trash {
-                self.renaming = None;
-                self.path_bar = Some(self.current_dir.display().to_string());
-                self.pending_focus_input = Some("path_input".into());
-                return true;
-            }
-            if (sym == Keysym::a || sym == Keysym::A) && focused_input.is_none() {
-                self.select_all();
-                return true;
-            }
-            if (sym == Keysym::c || sym == Keysym::C)
-                && focused_input.is_none()
-                && self.selected_count() > 0
-            {
-                self.copy_selected_to_clipboard(false);
-                return true;
-            }
-            if (sym == Keysym::x || sym == Keysym::X)
-                && focused_input.is_none()
-                && self.selected_count() > 0
-            {
-                self.copy_selected_to_clipboard(true);
-                return true;
-            }
-            if (sym == Keysym::v || sym == Keysym::V) && focused_input.is_none() {
-                self.paste_clipboard();
-                return true;
-            }
-            if (sym == Keysym::d || sym == Keysym::D) && focused_input.is_none() {
-                self.duplicate_selected();
-                return true;
-            }
-            if (sym == Keysym::i || sym == Keysym::I) && focused_input.is_none() {
-                self.open_properties();
-                return true;
-            }
-            if sym == Keysym::t || sym == Keysym::T {
-                let dir = self.current_dir.clone();
-                self.open_new_tab(dir);
-                return true;
-            }
-            if (sym == Keysym::w || sym == Keysym::W) && self.tabs.len() > 1 {
-                self.close_tab(self.active_tab);
-                return true;
-            }
-            if matches!(sym, Keysym::Tab | Keysym::Page_Down) && self.tabs.len() > 1 {
-                let next = if shift {
-                    (self.active_tab + self.tabs.len() - 1) % self.tabs.len()
-                } else {
-                    (self.active_tab + 1) % self.tabs.len()
-                };
-                self.switch_to_tab(next);
-                return true;
-            }
-            if sym == Keysym::Page_Up && self.tabs.len() > 1 {
-                let prev = (self.active_tab + self.tabs.len() - 1) % self.tabs.len();
-                self.switch_to_tab(prev);
-                return true;
-            }
-            if sym == Keysym::r || sym == Keysym::R {
-                self.reload_preserving_selection();
-                self.status = "Refreshed".into();
-                return true;
-            }
-            if sym == Keysym::n || sym == Keysym::N {
-                self.create_new_folder();
-                return true;
-            }
-            if sym == Keysym::h || sym == Keysym::H {
-                self.show_hidden = !self.show_hidden;
-                self.reload();
-                self.status = if self.show_hidden {
-                    "Showing hidden files (Ctrl+H)".into()
-                } else {
-                    "Hiding dotfiles (Ctrl+H)".into()
-                };
-                return true;
-            }
-        }
-        if sym == Keysym::F5 {
-            self.reload_preserving_selection();
-            self.status = "Refreshed".into();
-            return true;
-        }
-        if focused_input.is_some()
-            || self.batch_rename.is_some()
-            || self.confirm_delete_permanent
-            || self.confirm_empty_trash
-            || self.confirm_run_executable.is_some()
-        {
-            return false;
-        }
-        if sym == Keysym::space && self.renaming.is_none() && !self.in_trash {
-            self.toggle_or_update_quick_preview(true);
-            return true;
-        }
-        if sym == Keysym::Return && self.renaming.is_none() && !self.in_trash {
-            self.quick_preview = None;
-            if let Some(item) = self.selected_item().cloned() {
-                self.open_item(item);
-                return true;
-            }
-        }
-        if sym == Keysym::BackSpace && !self.in_trash && self.renaming.is_none() {
-            if let Some(parent) = self.current_dir.parent() {
-                self.navigate_dir(parent.to_path_buf());
-                return true;
-            }
-        }
-        if sym == Keysym::F2 && !self.in_trash {
-            if self.selected_count() > 1 {
-                self.open_batch_rename();
-                return true;
-            } else if let Some(item) = self.selected_item().cloned() {
-                self.path_bar = None;
-                self.renaming = Some((item.path, item.name));
-                self.pending_focus_input = Some("rename_input".into());
-                return true;
-            }
-        }
-        if sym == Keysym::Delete
-            && !self.in_trash
-            && self.renaming.is_none()
-            && self.selected_count() > 0
-        {
-            if shift {
-                self.confirm_delete_permanent = true;
-            } else {
-                self.trash_selected_item();
-            }
-            return true;
-        }
-        if !self.entries.is_empty()
-            && matches!(
-                sym,
-                Keysym::Up
-                    | Keysym::Down
-                    | Keysym::Left
-                    | Keysym::Right
-                    | Keysym::Home
-                    | Keysym::End
-            )
-        {
-            let cols = if self.list_mode {
-                1
-            } else {
-                let cw = (self.last_view_size.0 - 252.0).max(240.0);
-                let gh = (self.last_view_size.1 - 92.0).max(120.0);
-                Self::grid_metrics(cw, gh).0.max(1)
-            };
-            let len = self.entries.len();
-            let cur = self.selected_idx.unwrap_or(0).min(len - 1);
-            let next = if self.selected_idx.is_none() {
-                match sym {
-                    Keysym::End => len - 1,
-                    _ => 0,
-                }
-            } else {
-                match sym {
-                    Keysym::Left => cur.saturating_sub(1),
-                    Keysym::Right => (cur + 1).min(len - 1),
-                    Keysym::Up => cur.saturating_sub(cols),
-                    Keysym::Down => (cur + cols).min(len - 1),
-                    Keysym::Home => 0,
-                    Keysym::End => len - 1,
-                    _ => cur,
-                }
-            };
-            if shift {
-                self.select_range(next);
-            } else {
-                self.select_single(next);
-            }
-            self.update_selection_status();
-            self.ensure_selected_visible();
-            if self.quick_preview.is_some() {
-                self.toggle_or_update_quick_preview(false);
-            }
-            return true;
-        }
-        false
+        self.handle_shortcut_key_ex(sym, ctrl, shift, focused_input)
     }
 
     fn on_action(&mut self, action: WidgetAction) {
-        match (action.id.as_str(), action.value) {
-            ("search", ActionValue::Text(t)) => {
-                self.search = t;
-                self.reload();
-            }
-            ("view_mode", ActionValue::Index(i)) => {
-                self.list_mode = i == 1;
-                self.scroll_row = 0;
-            }
-            ("nav", ActionValue::Index(0)) if !self.in_trash && self.history_pos > 0 => {
-                self.history_pos -= 1;
-                self.current_dir = self.history[self.history_pos].clone();
-                self.sync_sidebar_idx();
-                self.reload();
-            }
-            ("nav", ActionValue::Index(1))
-                if !self.in_trash && self.history_pos + 1 < self.history.len() =>
-            {
-                self.history_pos += 1;
-                self.current_dir = self.history[self.history_pos].clone();
-                self.sync_sidebar_idx();
-                self.reload();
-            }
-            (id, ActionValue::Trigger) if id.starts_with("crumb_") => {
-                if let Ok(idx) = id[6..].parse::<usize>() {
-                    if let Some((_, path)) = self.breadcrumb_segments().get(idx).cloned() {
-                        if path != self.current_dir {
-                            self.navigate_dir(path);
-                        }
-                    }
-                }
-            }
-            ("places", ActionValue::Index(i)) => {
-                if let Some(entry) = self.build_sidebar_entries().get(i).cloned() {
-                    self.sidebar_idx = i;
-                    self.renaming = None;
-                    self.path_bar = None;
-                    self.context_menu = None;
-                    self.sidebar_context_menu = None;
-                    self.drag_select = None;
-                    self.confirm_empty_trash = false;
-                    self.confirm_delete_permanent = false;
-                    self.confirm_run_executable = None;
-                    match entry {
-                        SidebarEntry::Place(place) => {
-                            self.in_trash = place == ViewPlace::Trash;
-                            let dir = place.resolve_path();
-                            if !self.in_trash {
-                                self.navigate_dir(dir);
-                            } else {
-                                self.current_dir = dir;
-                                self.sync_sidebar_idx();
-                                self.reload();
-                            }
-                        }
-                        SidebarEntry::Bookmark(dir) => {
-                            self.navigate_dir(dir);
-                        }
-                        SidebarEntry::Root => {
-                            self.navigate_dir(PathBuf::from("/"));
-                        }
-                        SidebarEntry::Volume(vol) => {
-                            self.navigate_dir(vol.mount);
-                        }
-                        SidebarEntry::UnmountedVolume(vol) => {
-                            self.start_mount_volume(vol);
-                        }
-                        SidebarEntry::Header(_) => {}
-                    }
-                }
-            }
-            ("sidebar_ctx", ActionValue::Bool(false)) => {
-                self.sidebar_context_menu = None;
-            }
-            ("sidebar_ctx", ActionValue::Index(i)) => {
-                if let Some((_, _, entry)) = self.sidebar_context_menu.take() {
-                    let label = Self::sidebar_ctx_items(&entry)
-                        .get(i)
-                        .map(|(l, _)| l.clone())
-                        .unwrap_or_default();
-                    match (entry, label.as_str()) {
-                        (SidebarEntry::Bookmark(dir), "Open") => self.navigate_dir(dir),
-                        (SidebarEntry::Bookmark(dir), "Copy Path") => {
-                            clipboard_set(&dir.display().to_string());
-                            self.status = format!("Copied path: {}", dir.display());
-                        }
-                        (SidebarEntry::Bookmark(dir), "Remove from Sidebar") => {
-                            self.unpin_bookmark(&dir);
-                        }
-                        (SidebarEntry::Volume(vol), "Open") => self.navigate_dir(vol.mount),
-                        (SidebarEntry::Volume(vol), "Copy Mount Path") => {
-                            clipboard_set(&vol.mount.display().to_string());
-                            self.status = format!("Copied path: {}", vol.mount.display());
-                        }
-                        (SidebarEntry::Volume(vol), "Eject" | "Unmount") => {
-                            match unmount_volume(&vol.mount, &vol.device) {
-                                Ok(()) => {
-                                    self.volumes = scan_mounted_volumes();
-                                    self.unmounted_volumes = scan_unmounted_volumes();
-                                    if self.current_dir.starts_with(&vol.mount) {
-                                        self.navigate_dir(ViewPlace::Home.resolve_path());
-                                    } else {
-                                        self.sync_sidebar_idx();
-                                    }
-                                    self.status = format!("Unmounted {}", vol.label);
-                                }
-                                Err(e) => self.status = format!("Unmount failed: {e}"),
-                            }
-                        }
-                        (SidebarEntry::UnmountedVolume(vol), "Mount") => {
-                            self.start_mount_volume(vol);
-                        }
-                        (SidebarEntry::UnmountedVolume(vol), "Copy Device Path") => {
-                            clipboard_set(&vol.device);
-                            self.status = format!("Copied device: {}", vol.device);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            ("ctx_menu", ActionValue::Bool(false)) => {
-                self.context_menu = None;
-            }
-            ("ctx_menu", ActionValue::Index(i)) => {
-                let items = self
-                    .context_menu
-                    .take()
-                    .map(|(_, _, items)| items)
-                    .unwrap_or_else(|| self.context_menu_items());
-                let label = items.get(i).map(|(l, _)| l.clone()).unwrap_or_default();
-                match label.as_str() {
-                    "Restore" => self.restore_selected_trash_item(),
-                    "Empty Trash" => self.request_empty_trash(),
-                    "Run" => {
-                        if let Some(item) = self.selected_item().cloned() {
-                            self.try_launch_executable(&item.path);
-                        }
-                    }
-                    "Make Executable" => {
-                        if let Some(item) = self.selected_item().cloned() {
-                            match make_executable(&item.path) {
-                                Ok(()) => {
-                                    self.status = format!("Marked {} as executable", item.name)
-                                }
-                                Err(err) => self.status = format!("chmod +x failed: {err}"),
-                            }
-                        }
-                    }
-                    "Open" => {
-                        if let Some(item) = self.selected_item().cloned() {
-                            self.open_item(item);
-                        }
-                    }
-                    "Open in New Tab" => {
-                        let target = self
-                            .selected_item()
-                            .filter(|i| i.is_dir)
-                            .map(|i| i.path.clone())
-                            .unwrap_or_else(|| self.current_dir.clone());
-                        self.open_new_tab(target);
-                    }
-                    "Extract Here" => {
-                        if let Some(item) = self.selected_item().cloned() {
-                            self.start_extract(item.path);
-                        }
-                    }
-                    "Set as Wallpaper" => {
-                        if let Some(item) = self.selected_item().cloned() {
-                            if rage_theme::is_supported_wallpaper_path(&item.path) {
-                                let stored = rage_theme::import_custom_wallpaper(&item.path)
-                                    .unwrap_or_else(|_| item.path.clone());
-                                rage_ui::set_desktop_wallpaper(&stored.to_string_lossy());
-                                self.status = format!("Wallpaper set to {}", item.name);
-                            }
-                        }
-                    }
-                    "Open in Terminal" => {
-                        let target_dir = self
-                            .selected_item()
-                            .filter(|item| item.is_dir)
-                            .map(|item| item.path.clone())
-                            .unwrap_or_else(|| self.current_dir.clone());
-                        if let Err(e) = std::process::Command::new("rage-terminal")
-                            .current_dir(&target_dir)
-                            .spawn()
-                        {
-                            self.status = format!("Terminal launch failed: {e}");
-                        }
-                    }
-                    "New Folder" => self.create_new_folder(),
-                    "New File" => self.create_new_file(),
-                    "Copy" => self.copy_selected_to_clipboard(false),
-                    "Cut" => self.copy_selected_to_clipboard(true),
-                    "Paste" => self.paste_clipboard(),
-                    "Duplicate" => self.duplicate_selected(),
-                    l if l.starts_with("Undo ") || l == "Undo" => self.undo_last(),
-                    "Pin to Sidebar" => {
-                        if let Some(item) = self.selected_item().filter(|i| i.is_dir).cloned() {
-                            self.pin_bookmark(item.path);
-                        }
-                    }
-                    "Pin Current Folder" => {
-                        let cur = self.current_dir.clone();
-                        self.pin_bookmark(cur);
-                    }
-                    "Unpin from Sidebar" => {
-                        let target = self
-                            .selected_item()
-                            .filter(|i| i.is_dir)
-                            .map(|i| i.path.clone())
-                            .unwrap_or_else(|| self.current_dir.clone());
-                        self.unpin_bookmark(&target);
-                    }
-                    "Rename" if !self.in_trash => {
-                        if let Some(item) = self.selected_item().cloned() {
-                            self.path_bar = None;
-                            self.renaming = Some((item.path, item.name));
-                            self.pending_focus_input = Some("rename_input".into());
-                            self.status = "Type new name and press Enter".into();
-                        }
-                    }
-                    s if !self.in_trash && s.starts_with("Batch Rename (") => {
-                        self.open_batch_rename();
-                    }
-                    "Copy Path" => self.copy_selected_paths(),
-                    "Compress to ZIP" => self.start_compress_selected(),
-                    "Properties" => self.open_properties(),
-                    "Move to Trash" => self.trash_selected_item(),
-                    "Delete Permanently..." if !self.in_trash => {
-                        if self.selected_count() > 0 {
-                            self.confirm_delete_permanent = true;
-                        }
-                    }
-                    "Refresh" => {
-                        self.reload_preserving_selection();
-                        self.status = "Refreshed".into();
-                    }
-                    "Show Hidden Files" | "Hide Dotfiles" => {
-                        self.show_hidden = !self.show_hidden;
-                        self.reload();
-                    }
-                    _ => {}
-                }
-            }
-            ("new_folder", ActionValue::Trigger) => {
-                self.create_new_folder();
-            }
-            ("refresh", ActionValue::Trigger) => {
-                self.reload_preserving_selection();
-                self.status = "Refreshed".into();
-            }
-            ("sort_cycle", ActionValue::Trigger) => {
-                self.cycle_sort();
-            }
-            ("search_deep", ActionValue::Trigger) => {
-                self.search_recursive = !self.search_recursive;
-                if !self.search.trim().is_empty() {
-                    self.reload();
-                } else {
-                    self.status = if self.search_recursive {
-                        "Recursive search enabled".into()
-                    } else {
-                        "Folder-only search enabled".into()
-                    };
-                }
-            }
-            ("batch_rename_modal" | "batch_rename_cancel", ActionValue::Trigger) => {
-                self.batch_rename = None;
-                self.status = "Batch rename canceled".into();
-            }
-            ("batch_rename_apply", ActionValue::Trigger) => {
-                self.commit_batch_rename();
-            }
-            ("copy", ActionValue::Trigger) => {
-                self.copy_selected_to_clipboard(false);
-            }
-            ("paste", ActionValue::Trigger) => {
-                self.paste_clipboard();
-            }
-            ("rename", ActionValue::Trigger) if !self.in_trash => {
-                if self.renaming.is_some() {
-                    self.commit_rename();
-                } else if let Some(item) = self.selected_item().cloned() {
-                    self.path_bar = None;
-                    self.renaming = Some((item.path, item.name));
-                    self.pending_focus_input = Some("rename_input".into());
-                    self.status = "Type new name and press Enter".into();
-                }
-            }
-            ("run_selected", ActionValue::Trigger) => {
-                if let Some(item) = self.selected_item().cloned() {
-                    self.try_launch_executable(&item.path);
-                }
-            }
-            ("compress_selected", ActionValue::Trigger) => {
-                self.start_compress_selected();
-            }
-            ("extract_selected", ActionValue::Trigger) => {
-                if let Some(item) = self.selected_item().cloned() {
-                    self.start_extract(item.path);
-                }
-            }
-            ("cancel_archive", ActionValue::Trigger) => {
-                self.cancel_archive_job();
-            }
-            ("cancel_file_op", ActionValue::Trigger) => {
-                self.cancel_file_op_job();
-            }
-            ("up", ActionValue::Trigger) => {
-                if !self.in_trash {
-                    if let Some(parent) = self.current_dir.parent() {
-                        self.navigate_dir(parent.to_path_buf());
-                    }
-                }
-            }
-            ("trash_selected", ActionValue::Trigger) => {
-                self.trash_selected_item();
-            }
-            ("restore_trash", ActionValue::Trigger) => {
-                self.restore_selected_trash_item();
-            }
-            ("empty_trash", ActionValue::Trigger) if self.in_trash => {
-                self.request_empty_trash();
-            }
-            ("confirm_empty_trash", ActionValue::Bool(confirmed)) => {
-                self.confirm_empty_trash = false;
-                if confirmed && self.in_trash {
-                    if let Ok(removed) = empty_trash() {
-                        self.reload();
-                        self.status = format!("Emptied Trash ({removed} items removed)");
-                    }
-                }
-            }
-            ("confirm_delete_perm", ActionValue::Bool(confirmed)) => {
-                self.confirm_delete_permanent = false;
-                if confirmed {
-                    self.delete_selected_permanently();
-                }
-            }
-            ("confirm_run_exec", ActionValue::Bool(confirmed)) => {
-                if let Some(path) = self.confirm_run_executable.take() {
-                    if confirmed {
-                        let name = path
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("file")
-                            .to_string();
-                        match make_executable_and_launch(&path) {
-                            Ok(()) => self.status = format!("Launched {name}"),
-                            Err(err) => self.status = format!("Launch failed: {err}"),
-                        }
-                    }
-                }
-            }
-            ("tab_new", ActionValue::Trigger) => {
-                let dir = self.current_dir.clone();
-                self.open_new_tab(dir);
-            }
-            (id, ActionValue::Trigger) if id.starts_with("tab_close_") => {
-                if let Ok(idx) = id[10..].parse::<usize>() {
-                    self.close_tab(idx);
-                }
-            }
-            (id, ActionValue::Trigger) if id.starts_with("tab_") => {
-                if let Ok(idx) = id[4..].parse::<usize>() {
-                    self.switch_to_tab(idx);
-                }
-            }
-            (id, ActionValue::Trigger) if id.starts_with("item_") => {
-                if let Ok(idx) = id[5..].parse::<usize>() {
-                    self.handle_item_click(idx);
-                    let (sx, sy) = self.last_pointer;
-                    self.begin_item_drag_at(idx, sx, sy);
-                }
-            }
-            _ => {}
-        }
+        self.handle_action(action);
     }
 
     fn on_text_input(&mut self, input_id: &str, key: KeyInput) {
-        if input_id == "batch_rename_input" {
-            if let Some(ref mut batch) = self.batch_rename {
-                match key {
-                    KeyInput::Char(c) => batch.pattern.push(c),
-                    KeyInput::Backspace => {
-                        batch.pattern.pop();
-                    }
-                    KeyInput::Enter => self.commit_batch_rename(),
-                }
-            }
-            return;
-        }
-        if input_id == "rename_input" {
-            if let Some((_, ref mut name)) = self.renaming {
-                match key {
-                    KeyInput::Char(c) => name.push(c),
-                    KeyInput::Backspace => {
-                        name.pop();
-                    }
-                    KeyInput::Enter => self.commit_rename(),
-                }
-            }
-            return;
-        }
-        if input_id == "path_input" {
-            if let Some(ref mut path_str) = self.path_bar {
-                match key {
-                    KeyInput::Char(c) => path_str.push(c),
-                    KeyInput::Backspace => {
-                        path_str.pop();
-                    }
-                    KeyInput::Enter => self.commit_path_bar(),
-                }
-            }
-            return;
-        }
-        if input_id != "search" {
-            return;
-        }
-        match key {
-            KeyInput::Char(c) => self.search.push(c),
-            KeyInput::Backspace => {
-                self.search.pop();
-            }
-            KeyInput::Enter => {}
-        }
-        self.reload();
-    }
-}
-
-struct PropertiesApp {
-    theme: RageTheme,
-    target: PathBuf,
-    title: String,
-    name: String,
-    kind: String,
-    size_lbl: String,
-    modified_lbl: String,
-    perm_lbl: String,
-    is_dir: bool,
-    is_exec: bool,
-    icon: IconKind,
-    stats_cancel: Arc<AtomicBool>,
-    stats_rx: Option<mpsc::Receiver<(usize, u64)>>,
-    status: String,
-}
-
-impl PropertiesApp {
-    fn new(target: PathBuf) -> Self {
-        let mut app = Self {
-            theme: RageTheme::default(),
-            target,
-            title: String::from("Properties"),
-            name: String::new(),
-            kind: String::new(),
-            size_lbl: String::new(),
-            modified_lbl: String::new(),
-            perm_lbl: String::new(),
-            is_dir: false,
-            is_exec: false,
-            icon: IconKind::FileDoc,
-            stats_cancel: Arc::new(AtomicBool::new(false)),
-            stats_rx: None,
-            status: String::new(),
-        };
-        app.refresh();
-        app
-    }
-
-    fn refresh(&mut self) {
-        self.stats_cancel.store(true, Ordering::Relaxed);
-        self.stats_cancel = Arc::new(AtomicBool::new(false));
-        self.stats_rx = None;
-
-        let meta = fs::symlink_metadata(&self.target).ok();
-        let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
-        let name = self
-            .target
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| self.target.display().to_string());
-        let item = FileItem {
-            name: name.clone(),
-            path: self.target.clone(),
-            is_dir,
-            size_bytes: if is_dir {
-                0
-            } else {
-                meta.as_ref().map(|m| m.len()).unwrap_or(0)
-            },
-            modified_secs: metadata_modified_secs(meta.as_ref()),
-        };
-        self.icon = icon_for_file(&item);
-        self.is_dir = is_dir;
-        self.is_exec = !is_dir && has_exec_bit(&self.target);
-        self.title = format!("{name} — Properties");
-        self.name = name;
-        self.kind = item_kind_label(&item).to_string();
-        self.size_lbl = if is_dir {
-            let cnt = fs::read_dir(&self.target).map(|rd| rd.count()).unwrap_or(0);
-            let cancel = self.stats_cancel.clone();
-            let dir = self.target.clone();
-            let (tx, rx) = mpsc::channel();
-            self.stats_rx = Some(rx);
-            std::thread::spawn(move || {
-                let stats = measure_dir_stats(&dir, &cancel);
-                if !cancel.load(Ordering::Relaxed) {
-                    let _ = tx.send(stats);
-                }
-            });
-            format!("{cnt} items (calculating size...)")
-        } else {
-            format_size(item.size_bytes)
-        };
-        self.modified_lbl = format_modified(item.modified_secs);
-        let mode = meta.as_ref().map(|m| m.permissions().mode()).unwrap_or(0);
-        self.perm_lbl = format_permissions(mode);
-    }
-}
-
-impl RageApp for PropertiesApp {
-    fn title(&self) -> &str {
-        &self.title
-    }
-
-    fn app_id(&self) -> &str {
-        "org.rageos.Files.Properties"
-    }
-
-    fn theme(&self) -> &RageTheme {
-        &self.theme
-    }
-
-    fn on_theme_sync(&mut self, snap: ThemeSnapshot) {
-        apply_theme_snapshot(&mut self.theme, &snap);
-    }
-
-    fn has_pending_background(&self) -> bool {
-        self.stats_rx.is_some()
-    }
-
-    fn poll_background(&mut self) -> bool {
-        let Some(ref rx) = self.stats_rx else {
-            return false;
-        };
-        match rx.try_recv() {
-            Ok((items, bytes)) => {
-                self.stats_rx = None;
-                self.size_lbl = format!("{items} items, {}", format_size(bytes));
-                true
-            }
-            Err(mpsc::TryRecvError::Disconnected) => {
-                self.stats_rx = None;
-                false
-            }
-            Err(mpsc::TryRecvError::Empty) => false,
-        }
-    }
-
-    fn allow_close(&self) -> bool {
-        self.stats_cancel.store(true, Ordering::Relaxed);
-        true
-    }
-
-    fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
-        let top = ctx.titlebar_height + 10.0;
-        let w = (ctx.width - 28.0).max(260.0);
-        let accent = self.theme.palette().accent;
-        let card_h = if self.is_dir { 114.0 } else { 150.0 };
-        let card_y = top + 60.0;
-
-        let mut card_children = vec![
-            Widget::Label {
-                rect: Rect::new(28.0, card_y + 14.0, w - 28.0, 20.0),
-                text: format!("Location: {}", self.target.display()),
-                size: 12.5,
-                secondary: false,
-            },
-            Widget::Label {
-                rect: Rect::new(28.0, card_y + 42.0, w - 28.0, 20.0),
-                text: format!("Modified: {}", self.modified_lbl),
-                size: 12.5,
-                secondary: true,
-            },
-            Widget::Label {
-                rect: Rect::new(28.0, card_y + 70.0, w - 28.0, 20.0),
-                text: format!("Permissions: {}", self.perm_lbl),
-                size: 12.5,
-                secondary: true,
-            },
-        ];
-        if !self.is_dir {
-            card_children.push(Widget::Label {
-                rect: Rect::new(28.0, card_y + 104.0, w - 92.0, 22.0),
-                text: "Allow executing file as program".into(),
-                size: 13.0,
-                secondary: false,
-            });
-            card_children.push(Widget::Toggle {
-                rect: Rect::new(14.0 + w - 62.0, card_y + 102.0, 48.0, 24.0),
-                id: "props_exec".into(),
-                checked: self.is_exec,
-            });
-        }
-
-        let btn_y = (ctx.height - 46.0).max(card_y + card_h + 14.0);
-        let mut widgets = vec![
-            Widget::Label {
-                rect: Rect::new(74.0, top + 6.0, (ctx.width - 92.0).max(160.0), 22.0),
-                text: self.name.clone(),
-                size: 15.5,
-                secondary: false,
-            },
-            Widget::Label {
-                rect: Rect::new(74.0, top + 28.0, (ctx.width - 92.0).max(160.0), 18.0),
-                text: format!("{}   •   {}", self.kind, self.size_lbl),
-                size: 12.5,
-                secondary: true,
-            },
-            Widget::Card {
-                rect: Rect::new(14.0, card_y, w, card_h),
-                children: card_children,
-            },
-            Widget::GlassButton {
-                rect: Rect::new(14.0, btn_y, 102.0, 30.0),
-                id: "props_copy_path".into(),
-                label: "Copy Path".into(),
-                tint: None,
-                icon: None,
-                destructive: false,
-                loading: false,
-            },
-            Widget::GlassButton {
-                rect: Rect::new(124.0, btn_y, 118.0, 30.0),
-                id: "props_open_parent".into(),
-                label: "Show in Files".into(),
-                tint: None,
-                icon: None,
-                destructive: false,
-                loading: false,
-            },
-            Widget::GlassButton {
-                rect: Rect::new(ctx.width - 98.0, btn_y, 84.0, 30.0),
-                id: "props_refresh".into(),
-                label: "Refresh".into(),
-                tint: Some(accent),
-                icon: None,
-                destructive: false,
-                loading: false,
-            },
-        ];
-        if !self.status.is_empty() {
-            widgets.push(Widget::Label {
-                rect: Rect::new(16.0, card_y + card_h + 8.0, w, 18.0),
-                text: self.status.clone(),
-                size: 12.0,
-                secondary: true,
-            });
-        }
-        widgets
-    }
-
-    fn paint_overlay(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        _fonts: &mut FontCache,
-        _ui: &UiInteraction,
-        _width: f32,
-        _height: f32,
-    ) {
-        let top = self.theme.geometry.titlebar_height + 14.0;
-        draw_squircle_icon(canvas, Rect::new(18.0, top, 44.0, 44.0), self.icon);
-    }
-
-    fn on_action(&mut self, action: WidgetAction) {
-        match (action.id.as_str(), action.value) {
-            ("props_exec", ActionValue::Bool(exec)) => {
-                if let Ok(meta) = fs::metadata(&self.target) {
-                    let mut perms = meta.permissions();
-                    let mut mode = perms.mode();
-                    if exec {
-                        mode |= 0o111;
-                    } else {
-                        mode &= !0o111;
-                    }
-                    perms.set_mode(mode);
-                    match fs::set_permissions(&self.target, perms) {
-                        Ok(()) => {
-                            self.refresh();
-                            self.status = if exec {
-                                "Marked as executable".into()
-                            } else {
-                                "Removed execute permission".into()
-                            };
-                        }
-                        Err(e) => self.status = format!("Permission change failed: {e}"),
-                    }
-                }
-            }
-            ("props_copy_path", ActionValue::Trigger) => {
-                let s = self.target.display().to_string();
-                clipboard_set(&s);
-                self.status = "Path copied to clipboard".into();
-            }
-            ("props_open_parent", ActionValue::Trigger) => {
-                let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("rage-files"));
-                let _ = Command::new(exe).arg(&self.target).spawn();
-            }
-            ("props_refresh", ActionValue::Trigger) => {
-                self.refresh();
-                self.status = "Updated".into();
-            }
-            _ => {}
-        }
+        self.handle_text_input(input_id, key);
     }
 }
 
@@ -4643,7 +2803,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
     if let Some(prop_path) = properties_path {
-        return run_app(PropertiesApp::new(prop_path), 420, 324);
+        return run_app(PropertiesApp::new(prop_path), 440, 460);
     }
     run_app(FilesApp::open(start_in_trash, initial_path), 828, 520)
 }
@@ -4651,6 +2811,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rage_ui::ActionValue;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn test_item(name: &str, path: PathBuf, is_dir: bool, size_bytes: u64, modified_secs: i64) -> FileItem {
+        FileItem {
+            name: name.into(),
+            path,
+            is_dir,
+            size_bytes,
+            modified_secs,
+            is_symlink: false,
+            is_broken_symlink: false,
+            symlink_target: None,
+            rel_path: None,
+            trash_origin: None,
+            trash_deleted: None,
+        }
+    }
 
     fn finish_file_op(app: &mut FilesApp) {
         let start = std::time::Instant::now();
@@ -4695,34 +2873,10 @@ mod tests {
         fs::write(base.join("calendar.txt"), "hello").unwrap();
         fs::write(base.join("existing.txt"), "world").unwrap();
 
-        let dir_item = FileItem {
-            name: "sub".into(),
-            path: base.join("sub"),
-            is_dir: true,
-            size_bytes: 0,
-            modified_secs: 0,
-        };
-        let cal_txt = FileItem {
-            name: "calendar.txt".into(),
-            path: base.join("calendar.txt"),
-            is_dir: false,
-            size_bytes: 5,
-            modified_secs: 0,
-        };
-        let pic = FileItem {
-            name: "vacation.jpg".into(),
-            path: base.join("vacation.jpg"),
-            is_dir: false,
-            size_bytes: 10,
-            modified_secs: 0,
-        };
-        let vid = FileItem {
-            name: "movie.mp4".into(),
-            path: base.join("movie.mp4"),
-            is_dir: false,
-            size_bytes: 20,
-            modified_secs: 0,
-        };
+        let dir_item = test_item("sub", base.join("sub"), true, 0, 0);
+        let cal_txt = test_item("calendar.txt", base.join("calendar.txt"), false, 5, 0);
+        let pic = test_item("vacation.jpg", base.join("vacation.jpg"), false, 10, 0);
+        let vid = test_item("movie.mp4", base.join("movie.mp4"), false, 20, 0);
         assert_eq!(icon_for_file(&dir_item), IconKind::Folder);
         assert_eq!(icon_for_file(&cal_txt), IconKind::FileDoc);
         assert_eq!(icon_for_file(&pic), IconKind::Preview);
@@ -4732,27 +2886,22 @@ mod tests {
         app.navigate_dir(base.clone());
         assert_eq!(app.entries.len(), 3);
 
-        // Right-clicking tile #1 selects tile #1 even if tile #0 was selected (opens menu on release)
         app.selected_idx = Some(0);
-        // Content starts at x=236, y=84; tile 1 in an 828x520 grid sits at x~410, y~120
         assert!(app.on_viewport_press(410.0, 120.0, 0x111, 828.0, 520.0));
         assert!(app.on_viewport_release(410.0, 120.0, 0x111, 828.0, 520.0));
         assert_eq!(app.selected_idx, Some(1));
         assert!(app.context_menu.is_some());
 
-        // Cut + paste into same directory is a safe no-op (no duplicate "calendar (1).txt")
         app.clipboard = Some(ClipboardOp::Cut(vec![base.join("calendar.txt")]));
         app.paste_clipboard();
         assert!(base.join("calendar.txt").exists());
         assert!(!base.join("calendar (1).txt").exists());
         assert!(app.clipboard.is_none());
 
-        // Colliding rename keeps renaming text intact instead of clearing it
         app.renaming = Some((base.join("calendar.txt"), "existing.txt".into()));
         app.commit_rename();
         assert!(app.renaming.is_some());
 
-        // Empty-area left click in grid mode clears selection
         assert!(app.on_viewport_press(400.0, 420.0, 0x110, 828.0, 520.0));
         assert_eq!(app.selected_idx, None);
 
@@ -4777,11 +2926,11 @@ mod tests {
             .map(|(l, _)| l)
             .collect();
         assert!(menu_for_dir.contains(&"Compress to ZIP".to_string()));
+        assert!(menu_for_dir.contains(&"Compress to .tar.gz".to_string()));
         assert!(!menu_for_dir.contains(&"Extract Here".to_string()));
         assert!(!menu_for_dir.contains(&"New Folder".to_string()));
         assert!(!menu_for_dir.contains(&"New File".to_string()));
 
-        // Empty-space context menu keeps New Folder / New File
         let saved_sel = app.selected_idx;
         app.clear_selection();
         let menu_empty: Vec<String> = app
@@ -4795,7 +2944,6 @@ mod tests {
             app.select_single(idx);
         }
 
-        // Start compressing `docs` in background and poll until finished
         app.start_compress_selected();
         let start = std::time::Instant::now();
         while app.archive_job.is_some() && start.elapsed() < std::time::Duration::from_secs(5) {
@@ -4815,9 +2963,9 @@ mod tests {
             .map(|(l, _)| l)
             .collect();
         assert!(menu_for_zip.contains(&"Extract Here".to_string()));
+        assert!(menu_for_zip.contains(&"Extract to Subfolder".to_string()));
         assert!(menu_for_zip.contains(&"Compress to ZIP".to_string()));
 
-        // Double-click / open archive triggers extraction beside itself as `docs (1)`
         let zip_item = app.selected_item().cloned().unwrap();
         app.open_item(zip_item);
         let start = std::time::Instant::now();
@@ -4858,13 +3006,7 @@ mod tests {
         assert!(is_shebang_script(&script_path));
         assert!(!has_exec_bit(&elf_path));
 
-        let elf_item = FileItem {
-            name: "my_app".into(),
-            path: elf_path.clone(),
-            is_dir: false,
-            size_bytes: 8,
-            modified_secs: 0,
-        };
+        let elf_item = test_item("my_app", elf_path.clone(), false, 8, 0);
         assert_eq!(icon_for_file(&elf_item), IconKind::Launcher);
 
         let mut app = FilesApp::new(false);
@@ -4921,9 +3063,9 @@ mod tests {
         assert_eq!(format_permissions(0o100755), "rwxr-xr-x (0755)");
 
         let mut items = vec![
-            FileItem { name: "small.txt".into(), path: PathBuf::from("small.txt"), is_dir: false, size_bytes: 10, modified_secs: 100 },
-            FileItem { name: "folder".into(), path: PathBuf::from("folder"), is_dir: true, size_bytes: 0, modified_secs: 50 },
-            FileItem { name: "big.bin".into(), path: PathBuf::from("big.bin"), is_dir: false, size_bytes: 5000, modified_secs: 200 },
+            test_item("small.txt", PathBuf::from("small.txt"), false, 10, 100),
+            test_item("folder", PathBuf::from("folder"), true, 0, 50),
+            test_item("big.bin", PathBuf::from("big.bin"), false, 5000, 200),
         ];
         sort_file_items(&mut items, SortField::Size, false);
         assert_eq!(items[0].name, "folder");
@@ -4948,17 +3090,14 @@ mod tests {
         app.select_all();
         assert_eq!(app.selected_count(), 2);
 
-        // Context menu disables Rename when multiple items are selected
         let ctx = app.context_menu_items();
         assert!(ctx.iter().any(|(l, _)| l == "~Rename"));
 
-        // Batch duplicate creates copies for both files in background
         app.duplicate_selected();
         finish_file_op(&mut app);
         assert!(base.join("a (1).txt").is_file());
         assert!(base.join("b (1).txt").is_file());
 
-        // Shift+Delete confirms permanent deletion of all selected items
         app.select_all();
         assert!(app.on_shortcut_key_ex(Keysym::Delete, false, true, None));
         assert!(app.confirm_delete_permanent);
@@ -4986,7 +3125,6 @@ mod tests {
         assert!(app.on_shortcut_key_ex(Keysym::Right, false, false, None));
         assert_eq!(app.selected_idx, Some(1));
 
-        // Standalone PropertiesApp reads target metadata and toggles +x bit
         assert_eq!(app.properties_target_path(), fs::canonicalize(&script).unwrap());
         let mut props = PropertiesApp::new(script.clone());
         assert!(!props.is_exec);
@@ -4997,7 +3135,6 @@ mod tests {
         assert!(props.is_exec);
         assert!(has_exec_bit(&script));
 
-        // Ctrl+L path bar navigation into sub-folder
         assert!(app.on_shortcut_key_ex(Keysym::l, true, false, None));
         assert!(app.path_bar.is_some());
         let sub_str = base.join("dir_one").display().to_string();
@@ -5020,7 +3157,6 @@ mod tests {
         let mut app = FilesApp::open(false, Some(deep.clone()));
         assert_eq!(app.entries.len(), 2);
 
-        // Holding RMB and dragging across tile 0 and tile 1 selects both without opening context menu
         assert!(app.on_viewport_press(250.0, 100.0, 0x111, 828.0, 520.0));
         assert!(app.on_viewport_motion(420.0, 130.0, 828.0, 520.0));
         assert_eq!(app.selected_count(), 2);
@@ -5028,14 +3164,12 @@ mod tests {
         assert!(app.context_menu.is_none());
         assert_eq!(app.selected_count(), 2);
 
-        // LMB drag from empty space across tile 0 & tile 1 selects both
         assert!(app.on_viewport_press(400.0, 420.0, 0x110, 828.0, 520.0));
         assert_eq!(app.selected_count(), 0);
         assert!(app.on_viewport_motion(250.0, 110.0, 828.0, 520.0));
         assert_eq!(app.selected_count(), 2);
         assert!(app.on_viewport_release(250.0, 110.0, 0x110, 828.0, 520.0));
 
-        // Breadcrumb button width covers label text without elision
         let ctx = UiContext {
             width: 828.0,
             height: 520.0,
@@ -5089,7 +3223,7 @@ mod tests {
     }
 
     #[test]
-    fn background_copy_move_and_undo_stack() {
+    fn background_copy_move_undo_and_redo_stack() {
         let base = std::env::temp_dir().join("rage_files_bg_undo_test");
         let _ = fs::remove_dir_all(&base);
         let src_dir = base.join("src");
@@ -5100,7 +3234,6 @@ mod tests {
 
         let mut app = FilesApp::open(false, Some(src_dir.clone()));
         app.select_single(0);
-        // Test rename + Ctrl+Z undo rename
         app.renaming = Some((src_dir.join("note.txt"), "renamed.txt".into()));
         app.commit_rename();
         assert!(src_dir.join("renamed.txt").is_file());
@@ -5108,7 +3241,13 @@ mod tests {
         assert!(src_dir.join("note.txt").is_file());
         assert!(!src_dir.join("renamed.txt").is_file());
 
-        // Test background move (cut + paste into dst) + Ctrl+Z undo move back to src
+        // Redo rename with Ctrl+Shift+Z
+        assert!(app.on_shortcut_key_ex(Keysym::z, true, true, None));
+        assert!(src_dir.join("renamed.txt").is_file());
+        // Undo rename back to note.txt
+        assert!(app.on_shortcut_key_ex(Keysym::z, true, false, None));
+        assert!(src_dir.join("note.txt").is_file());
+
         app.select_single(0);
         app.clipboard = Some(ClipboardOp::Cut(vec![src_dir.join("note.txt")]));
         app.navigate_dir(dst_dir.clone());
@@ -5199,7 +3338,6 @@ mod tests {
             }
             _ => panic!("expected text preview"),
         }
-        // Pressing Escape dismisses Quick Preview.
         assert!(app.on_shortcut_key_ex(Keysym::Escape, false, false, None));
         assert!(app.quick_preview.is_none());
 
@@ -5232,7 +3370,6 @@ mod tests {
         fs::write(&doc, b"drag payload").unwrap();
 
         let mut app = FilesApp::open(false, Some(base.clone()));
-        // Drop onto folder (move by default when Ctrl is released).
         app.ctrl_down = false;
         app.execute_item_drop(
             vec![doc.clone()],
@@ -5246,7 +3383,6 @@ mod tests {
         assert!(!doc.exists());
         assert!(folder.join("dragged.txt").is_file());
 
-        // Drop from subfolder back into base while Ctrl is held -> copy.
         app.navigate_dir(folder.clone());
         app.ctrl_down = true;
         app.execute_item_drop(
@@ -5265,15 +3401,17 @@ mod tests {
     }
 
     #[test]
-    fn picker_filters_extensions_and_confirms_paths() {
+    fn picker_filters_extensions_creates_folder_and_toggles_hidden() {
         let base = std::env::temp_dir().join("rage_files_picker_test");
         let _ = fs::remove_dir_all(&base);
         let sub = base.join("sub");
         fs::create_dir_all(&sub).unwrap();
         let img = base.join("photo.png");
         let note = base.join("notes.txt");
+        let hidden = base.join(".secret");
         fs::write(&img, b"png").unwrap();
         fs::write(&note, b"txt").unwrap();
+        fs::write(&hidden, b"hidden").unwrap();
 
         let filtered = picker::filter_picker_items(
             read_directory_sorted_opts(&base, "", false),
@@ -5292,11 +3430,20 @@ mod tests {
             None,
             out.clone(),
         );
-        save_picker.confirm();
-        assert_eq!(out.lock().unwrap().as_ref(), Some(&base.join("draft.md")));
+        // Toggle hidden files via Ctrl+H
+        assert!(!save_picker.entries.iter().any(|e| e.name == ".secret"));
+        assert!(save_picker.on_shortcut_key_ex(Keysym::h, true, false, None));
+        assert!(save_picker.entries.iter().any(|e| e.name == ".secret"));
 
-        // Directory picker filters to folders and selects current_dir when nothing is highlighted,
-        // or the selected subfolder when one is chosen.
+        // Create folder in picker
+        save_picker.creating_folder = Some("exports".into());
+        save_picker.commit_new_folder();
+        assert!(base.join("exports").is_dir());
+        assert_eq!(save_picker.current_dir, base.join("exports"));
+
+        save_picker.confirm();
+        assert_eq!(out.lock().unwrap().as_ref(), Some(&base.join("exports/draft.md")));
+
         let dir_out = std::sync::Arc::new(std::sync::Mutex::new(None));
         let mut dir_picker = picker::FilePickerApp::new(
             picker::PickerMode::SelectDir,
@@ -5318,11 +3465,10 @@ mod tests {
         dir_picker.confirm();
         assert_eq!(dir_out.lock().unwrap().as_ref(), Some(&base));
 
-        // Selecting row 0 ("sub") confirms `sub`
         *dir_out.lock().unwrap() = None;
         assert!(dir_picker.on_viewport_press(240.0, 96.0, 0x110, 740.0, 480.0));
         dir_picker.confirm();
-        assert_eq!(dir_out.lock().unwrap().as_ref(), Some(&sub));
+        assert_eq!(dir_out.lock().unwrap().as_ref(), Some(&base.join("exports")));
 
         let _ = fs::remove_dir_all(&base);
     }
@@ -5377,7 +3523,6 @@ mod tests {
         assert!(base.join("final_one.txt").is_file());
         assert!(base.join("final_two.txt").is_file());
 
-        // Swapping filenames via temp staging must succeed without clobbering
         let swap = vec![
             (base.join("final_one.txt"), base.join("final_two.txt")),
             (base.join("final_two.txt"), base.join("final_one.txt")),
@@ -5401,6 +3546,7 @@ mod tests {
         let visible = search_directory_recursive(&base, "report", false, 6, 50, &cancel);
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].name, "sub/deep/report_alpha.md");
+        assert_eq!(visible[0].rel_path.as_deref(), Some("sub/deep"));
 
         let with_hidden = search_directory_recursive(&base, "report", true, 6, 50, &cancel);
         assert_eq!(with_hidden.len(), 2);
@@ -5419,8 +3565,106 @@ mod tests {
 
         let cancel = AtomicBool::new(false);
         let (items, bytes) = measure_dir_stats(&base, &cancel);
-        assert_eq!(items, 5); // folders `a` and `b` + 3 files
+        assert_eq!(items, 5);
         assert_eq!(bytes, 42);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn split_view_conflict_resolution_and_symlinks_work() {
+        let base = std::env::temp_dir().join("rage_files_split_conflict_test");
+        let _ = fs::remove_dir_all(&base);
+        let left = base.join("left");
+        let right = base.join("right");
+        fs::create_dir_all(&left).unwrap();
+        fs::create_dir_all(&right).unwrap();
+        fs::write(left.join("doc.txt"), b"new content").unwrap();
+        fs::write(right.join("doc.txt"), b"old").unwrap();
+
+        let mut app = FilesApp::open(false, Some(left.clone()));
+        app.toggle_split_view();
+        assert!(app.secondary_pane.is_some());
+        app.focus_pane(1);
+        app.navigate_dir(right.clone());
+        assert_eq!(app.active_pane, 1);
+        app.focus_pane(0);
+        assert_eq!(app.current_dir, left);
+        assert_eq!(
+            app.secondary_pane.as_ref().unwrap().current_dir,
+            right
+        );
+
+        // F5 copy from left to right triggers conflict prompt for `doc.txt`
+        app.select_single(0);
+        assert!(app.on_shortcut_key_ex(Keysym::F5, false, false, None));
+        assert!(app.conflict_prompt.is_some());
+        app.on_action(WidgetAction {
+            id: "conflict_replace".into(),
+            value: ActionValue::Trigger,
+        });
+        finish_file_op(&mut app);
+        assert_eq!(fs::read(right.join("doc.txt")).unwrap(), b"new content");
+
+        // Create symlink and verify metadata + undo
+        app.select_single(0);
+        app.create_symlink_selected();
+        assert!(app.entries.iter().any(|e| e.is_symlink && e.name.contains("(link)")));
+        app.undo_last();
+        assert!(!app.entries.iter().any(|e| e.is_symlink));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn path_completion_typeahead_and_search_filters() {
+        let base = std::env::temp_dir().join("rage_files_typeahead_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("Projects")).unwrap();
+        fs::write(base.join("alpha.png"), b"1").unwrap();
+        fs::write(base.join("zeta.txt"), b"23456").unwrap();
+
+        let prefix = format!("{}/Pro", base.display());
+        let completed = complete_path_input(&prefix).unwrap();
+        assert_eq!(completed, format!("{}/Projects/", base.display()));
+
+        let mut app = FilesApp::open(false, Some(base.clone()));
+        assert!(app.on_shortcut_key_ex(Keysym::z, false, false, None));
+        assert_eq!(app.selected_item().map(|i| i.name.as_str()), Some("zeta.txt"));
+
+        let q = parse_search_query("ext:png");
+        let imgs = read_directory_filtered_opts(&base, "ext:png", false, SearchFilterKind::All);
+        assert_eq!(imgs.len(), 1);
+        assert_eq!(imgs[0].name, "alpha.png");
+        assert_eq!(q.ext.as_deref(), Some("png"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn properties_rwx_and_sha256_work() {
+        let base = std::env::temp_dir().join("rage_files_props_rwx_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let file = base.join("data.bin");
+        fs::write(&file, b"abc").unwrap();
+
+        let mut props = PropertiesApp::new(file.clone());
+        let start = Instant::now();
+        while props.has_pending_background() && start.elapsed() < Duration::from_secs(3) {
+            props.poll_background();
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            props.sha256_hash.as_deref(),
+            Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+        );
+
+        props.on_action(WidgetAction {
+            id: "props_perm_ux".into(),
+            value: ActionValue::Bool(true),
+        });
+        assert!(has_exec_bit(&file));
 
         let _ = fs::remove_dir_all(&base);
     }

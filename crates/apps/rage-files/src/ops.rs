@@ -10,12 +10,12 @@ use std::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     },
-    time::UNIX_EPOCH,
+    time::{Instant, UNIX_EPOCH},
 };
 
 use rage_sys::{
     archive::{is_archive_path, ArchiveError, ArchiveProgress},
-    system_info::{MountedVolume, UnmountedVolume},
+    system_info::{preserve_mtime, MountedVolume, UnmountedVolume},
 };
 use rage_ui::{clipboard_set_file_uris, IconKind};
 
@@ -26,6 +26,50 @@ pub struct FileItem {
     pub is_dir: bool,
     pub size_bytes: u64,
     pub modified_secs: i64,
+    pub is_symlink: bool,
+    pub is_broken_symlink: bool,
+    pub symlink_target: Option<PathBuf>,
+    pub rel_path: Option<String>,
+    pub trash_origin: Option<PathBuf>,
+    pub trash_deleted: Option<String>,
+}
+
+impl FileItem {
+    pub fn from_path_meta(
+        name: String,
+        path: PathBuf,
+        lmeta: Option<&fs::Metadata>,
+        tmeta: Option<&fs::Metadata>,
+    ) -> Self {
+        let is_symlink = lmeta.is_some_and(|m| m.file_type().is_symlink());
+        let symlink_target = if is_symlink {
+            fs::read_link(&path).ok()
+        } else {
+            None
+        };
+        let is_broken_symlink = is_symlink && tmeta.is_none();
+        let eff_meta = tmeta.or(lmeta);
+        let is_dir = eff_meta.map(|m| m.is_dir()).unwrap_or_else(|| path.is_dir());
+        let modified_secs = metadata_modified_secs(eff_meta);
+        let size_bytes = if is_dir {
+            0
+        } else {
+            eff_meta.map(|m| m.len()).unwrap_or(0)
+        };
+        Self {
+            name,
+            path,
+            is_dir,
+            size_bytes,
+            modified_secs,
+            is_symlink,
+            is_broken_symlink,
+            symlink_target,
+            rel_path: None,
+            trash_origin: None,
+            trash_deleted: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,16 +107,18 @@ pub(crate) enum ViewPlace {
     Documents,
     Downloads,
     Pictures,
+    Recent,
     Trash,
 }
 
 impl ViewPlace {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 7] = [
         Self::Home,
         Self::Desktop,
         Self::Documents,
         Self::Downloads,
         Self::Pictures,
+        Self::Recent,
         Self::Trash,
     ];
 
@@ -83,6 +129,7 @@ impl ViewPlace {
             Self::Documents => "Documents",
             Self::Downloads => "Downloads",
             Self::Pictures => "Pictures",
+            Self::Recent => "Recent",
             Self::Trash => "Trash",
         }
     }
@@ -94,6 +141,7 @@ impl ViewPlace {
             Self::Documents => IconKind::FileDoc,
             Self::Downloads => IconKind::Download,
             Self::Pictures => IconKind::Preview,
+            Self::Recent => IconKind::Clock,
             Self::Trash => IconKind::Trash,
         }
     }
@@ -103,7 +151,7 @@ impl ViewPlace {
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
         match self {
-            Self::Home => home,
+            Self::Home | Self::Recent => home,
             Self::Desktop => home.join("Desktop"),
             Self::Documents => home.join("Documents"),
             Self::Downloads => home.join("Downloads"),
@@ -111,6 +159,158 @@ impl ViewPlace {
             Self::Trash => home.join(".local/share/Trash/files"),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchFilterKind {
+    All,
+    Files,
+    Folders,
+    Images,
+    Archives,
+    Docs,
+}
+
+impl SearchFilterKind {
+    pub const ALL: [Self; 6] = [
+        Self::All,
+        Self::Files,
+        Self::Folders,
+        Self::Images,
+        Self::Archives,
+        Self::Docs,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Files => "Files",
+            Self::Folders => "Folders",
+            Self::Images => "Images",
+            Self::Archives => "Archives",
+            Self::Docs => "Docs",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ParsedSearchQuery {
+    pub terms: Vec<String>,
+    pub ext: Option<String>,
+    pub kind_override: Option<SearchFilterKind>,
+    pub min_size: Option<u64>,
+    pub max_size: Option<u64>,
+}
+
+fn parse_size_spec(raw: &str) -> Option<u64> {
+    let s = raw.trim().to_ascii_lowercase();
+    let (num_part, mul) = if let Some(n) = s.strip_suffix("gb").or_else(|| s.strip_suffix('g')) {
+        (n, 1024 * 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix("mb").or_else(|| s.strip_suffix('m')) {
+        (n, 1024 * 1024)
+    } else if let Some(n) = s.strip_suffix("kb").or_else(|| s.strip_suffix('k')) {
+        (n, 1024)
+    } else if let Some(n) = s.strip_suffix('b') {
+        (n, 1)
+    } else {
+        (s.as_str(), 1)
+    };
+    num_part.trim().parse::<u64>().ok().map(|n| n.saturating_mul(mul))
+}
+
+pub fn parse_search_query(raw: &str) -> ParsedSearchQuery {
+    let mut parsed = ParsedSearchQuery::default();
+    for tok in raw.split_whitespace() {
+        let lower = tok.to_ascii_lowercase();
+        if let Some(ext) = lower.strip_prefix("ext:") {
+            let ext = ext.trim_start_matches('.');
+            if !ext.is_empty() {
+                parsed.ext = Some(ext.to_string());
+                continue;
+            }
+        } else if let Some(t) = lower.strip_prefix("type:") {
+            parsed.kind_override = match t {
+                "dir" | "folder" | "folders" => Some(SearchFilterKind::Folders),
+                "file" | "files" => Some(SearchFilterKind::Files),
+                "img" | "image" | "images" => Some(SearchFilterKind::Images),
+                "zip" | "archive" | "archives" => Some(SearchFilterKind::Archives),
+                "doc" | "docs" | "text" => Some(SearchFilterKind::Docs),
+                _ => parsed.kind_override,
+            };
+            continue;
+        } else if let Some(sz) = lower.strip_prefix("size:>") {
+            if let Some(val) = parse_size_spec(sz) {
+                parsed.min_size = Some(val);
+                continue;
+            }
+        } else if let Some(sz) = lower.strip_prefix("size:<") {
+            if let Some(val) = parse_size_spec(sz) {
+                parsed.max_size = Some(val);
+                continue;
+            }
+        }
+        parsed.terms.push(lower);
+    }
+    parsed
+}
+
+fn is_doc_extension(ext: &str) -> bool {
+    matches!(
+        ext,
+        "txt" | "md" | "pdf" | "doc" | "docx" | "odt" | "rtf" | "csv" | "rs" | "py" | "toml"
+            | "json" | "yaml" | "yml" | "xml" | "html" | "sh" | "log"
+    )
+}
+
+fn is_image_extension(ext: &str) -> bool {
+    matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "svg" | "bmp" | "gif")
+}
+
+pub fn matches_search_filter(
+    item: &FileItem,
+    query: &ParsedSearchQuery,
+    filter_kind: SearchFilterKind,
+) -> bool {
+    let effective_kind = query.kind_override.unwrap_or(filter_kind);
+    let ext = Path::new(&item.name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let kind_ok = match effective_kind {
+        SearchFilterKind::All => true,
+        SearchFilterKind::Files => !item.is_dir,
+        SearchFilterKind::Folders => item.is_dir,
+        SearchFilterKind::Images => !item.is_dir && is_image_extension(&ext),
+        SearchFilterKind::Archives => !item.is_dir && is_archive_path(&item.path),
+        SearchFilterKind::Docs => !item.is_dir && is_doc_extension(&ext),
+    };
+    if !kind_ok {
+        return false;
+    }
+    if let Some(ref want_ext) = query.ext {
+        if ext != *want_ext {
+            return false;
+        }
+    }
+    if let Some(min_sz) = query.min_size {
+        if item.is_dir || item.size_bytes < min_sz {
+            return false;
+        }
+    }
+    if let Some(max_sz) = query.max_size {
+        if item.is_dir || item.size_bytes > max_sz {
+            return false;
+        }
+    }
+    if !query.terms.is_empty() {
+        let hay = item.name.to_lowercase();
+        if !query.terms.iter().all(|t| hay.contains(t)) {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn metadata_modified_secs(meta: Option<&fs::Metadata>) -> i64 {
@@ -140,16 +340,132 @@ pub(crate) fn expand_user_path(raw: &str) -> PathBuf {
     PathBuf::from(trimmed)
 }
 
+/// Tab-completes a user path string against matching filesystem entries.
+pub fn complete_path_input(raw: &str) -> Option<String> {
+    let trimmed = raw.trim_start();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let tilde_prefix = trimmed == "~" || trimmed.starts_with("~/");
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/"));
+    let expanded = expand_user_path(trimmed);
+    let ends_slash = trimmed.ends_with('/');
+    let (search_dir, prefix) = if ends_slash {
+        (expanded.clone(), String::new())
+    } else {
+        let parent = expanded
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("/"))
+            .to_path_buf();
+        let file = expanded
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        (parent, file)
+    };
+    let rd = fs::read_dir(&search_dir).ok()?;
+    let show_hidden = prefix.starts_with('.');
+    let mut matches: Vec<(String, bool)> = rd
+        .flatten()
+        .filter_map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if !show_hidden && name.starts_with('.') && prefix.is_empty() {
+                return None;
+            }
+            let is_dir = e.path().is_dir();
+            Some((name, is_dir))
+        })
+        .filter(|(name, _)| name.starts_with(&prefix))
+        .collect();
+    if matches.is_empty() && !prefix.is_empty() {
+        let low = prefix.to_ascii_lowercase();
+        matches = fs::read_dir(&search_dir)
+            .ok()?
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.to_ascii_lowercase().starts_with(&low) {
+                    Some((name, e.path().is_dir()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+    }
+    if matches.is_empty() {
+        return None;
+    }
+    matches.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let completed_name = if matches.len() == 1 {
+        let (name, is_dir) = &matches[0];
+        if *is_dir {
+            format!("{name}/")
+        } else {
+            name.clone()
+        }
+    } else {
+        let first = &matches[0].0;
+        let mut common = first.clone();
+        for (other, _) in &matches[1..] {
+            let mut end = 0usize;
+            for (c1, c2) in common.chars().zip(other.chars()) {
+                if c1 == c2 {
+                    end += c1.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            common.truncate(end);
+        }
+        if common.len() <= prefix.len() {
+            common = matches[0].0.clone();
+        }
+        common
+    };
+
+    let full = search_dir.join(completed_name);
+    let mut out = full.to_string_lossy().into_owned();
+    if matches.len() == 1 && matches[0].1 && !out.ends_with('/') {
+        out.push('/');
+    }
+    if tilde_prefix {
+        let home_str = home.to_string_lossy();
+        if let Some(rel) = out.strip_prefix(home_str.as_ref()) {
+            let rel = rel.trim_start_matches('/');
+            return Some(if rel.is_empty() {
+                "~/".into()
+            } else {
+                format!("~/{rel}")
+            });
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 pub fn read_directory_sorted(dir: &Path, filter: &str) -> Vec<FileItem> {
     read_directory_sorted_opts(dir, filter, false)
 }
 
 pub fn read_directory_sorted_opts(dir: &Path, filter: &str, show_hidden: bool) -> Vec<FileItem> {
+    read_directory_filtered_opts(dir, filter, show_hidden, SearchFilterKind::All)
+}
+
+pub fn read_directory_filtered_opts(
+    dir: &Path,
+    filter: &str,
+    show_hidden: bool,
+    filter_kind: SearchFilterKind,
+) -> Vec<FileItem> {
     let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
-    let q = filter.trim().to_lowercase();
+    let parsed = parse_search_query(filter);
     let mut items: Vec<FileItem> = entries
         .flatten()
         .filter_map(|e| {
@@ -157,25 +473,14 @@ pub fn read_directory_sorted_opts(dir: &Path, filter: &str, show_hidden: bool) -
             if !show_hidden && name.starts_with('.') {
                 return None;
             }
-            if !q.is_empty() && !name.to_lowercase().contains(&q) {
+            let path = e.path();
+            let lmeta = fs::symlink_metadata(&path).ok();
+            let tmeta = fs::metadata(&path).ok();
+            let item = FileItem::from_path_meta(name, path, lmeta.as_ref(), tmeta.as_ref());
+            if !matches_search_filter(&item, &parsed, filter_kind) {
                 return None;
             }
-            let path = e.path();
-            let meta = e.metadata().ok();
-            let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or_else(|| path.is_dir());
-            let modified_secs = metadata_modified_secs(meta.as_ref());
-            let size_bytes = if is_dir {
-                0
-            } else {
-                meta.map(|m| m.len()).unwrap_or(0)
-            };
-            Some(FileItem {
-                name,
-                path,
-                is_dir,
-                size_bytes,
-                modified_secs,
-            })
+            Some(item)
         })
         .collect();
 
@@ -193,8 +498,34 @@ pub fn search_directory_recursive(
     max_results: usize,
     cancel: &AtomicBool,
 ) -> Vec<FileItem> {
-    let q = filter.trim().to_lowercase();
-    if q.is_empty() {
+    search_directory_recursive_filtered(
+        root,
+        filter,
+        show_hidden,
+        SearchFilterKind::All,
+        max_depth,
+        max_results,
+        cancel,
+    )
+}
+
+pub fn search_directory_recursive_filtered(
+    root: &Path,
+    filter: &str,
+    show_hidden: bool,
+    filter_kind: SearchFilterKind,
+    max_depth: usize,
+    max_results: usize,
+    cancel: &AtomicBool,
+) -> Vec<FileItem> {
+    let parsed = parse_search_query(filter);
+    if parsed.terms.is_empty()
+        && parsed.ext.is_none()
+        && parsed.kind_override.is_none()
+        && parsed.min_size.is_none()
+        && parsed.max_size.is_none()
+        && filter_kind == SearchFilterKind::All
+    {
         return read_directory_sorted_opts(root, filter, show_hidden);
     }
     let mut out = Vec::new();
@@ -215,29 +546,29 @@ pub fn search_directory_recursive(
                 continue;
             }
             let path = e.path();
-            let meta = fs::symlink_metadata(&path).ok();
-            let is_symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
-            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
-            if file_name.to_lowercase().contains(&q) {
-                let rel_name = path
-                    .strip_prefix(root)
-                    .map(|r| r.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| file_name.clone());
-                let modified_secs = metadata_modified_secs(meta.as_ref());
-                let size_bytes = if is_dir {
-                    0
-                } else {
-                    meta.as_ref().map(|m| m.len()).unwrap_or(0)
-                };
-                out.push(FileItem {
-                    name: rel_name,
-                    path: path.clone(),
-                    is_dir,
-                    size_bytes,
-                    modified_secs,
-                });
+            let lmeta = fs::symlink_metadata(&path).ok();
+            let is_symlink = lmeta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+            let tmeta = fs::metadata(&path).ok();
+            let mut item = FileItem::from_path_meta(
+                file_name.clone(),
+                path.clone(),
+                lmeta.as_ref(),
+                tmeta.as_ref(),
+            );
+            let rel_name = path
+                .strip_prefix(root)
+                .map(|r| r.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| file_name.clone());
+            let rel_parent = Path::new(&rel_name)
+                .parent()
+                .map(|p| p.to_string_lossy().into_owned())
+                .filter(|s| !s.is_empty());
+            item.name = rel_name;
+            item.rel_path = rel_parent;
+            if matches_search_filter(&item, &parsed, filter_kind) {
+                out.push(item.clone());
             }
-            if is_dir && !is_symlink && depth < max_depth {
+            if item.is_dir && !is_symlink && depth < max_depth {
                 stack.push((path, depth + 1));
             }
         }
@@ -343,7 +674,13 @@ pub fn measure_dir_stats(dir: &Path, cancel: &AtomicBool) -> (usize, u64) {
 }
 
 pub(crate) fn item_kind_label(item: &FileItem) -> &'static str {
-    if item.is_dir {
+    if item.is_broken_symlink {
+        "Broken Link"
+    } else if item.is_symlink && item.is_dir {
+        "Folder Link"
+    } else if item.is_symlink {
+        "Symlink"
+    } else if item.is_dir {
         "Folder"
     } else if is_runnable_binary(&item.path) {
         "Application"
@@ -385,6 +722,23 @@ pub(crate) fn format_size(bytes: u64) -> String {
     }
 }
 
+pub(crate) fn format_speed(bps: f64) -> String {
+    if bps <= 0.0 {
+        return "0 B/s".into();
+    }
+    format!("{}/s", format_size(bps.round() as u64))
+}
+
+pub(crate) fn format_eta(secs: u64) -> String {
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
+}
+
 pub(crate) fn format_modified(secs: i64) -> String {
     if secs <= 0 {
         return "—".into();
@@ -393,7 +747,6 @@ pub(crate) fn format_modified(secs: i64) -> String {
     let rem = secs.rem_euclid(86_400);
     let hour = rem / 3_600;
     let min = (rem % 3_600) / 60;
-    // Civil date from Unix days
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = (z - era * 146_097) as u64;
@@ -432,9 +785,76 @@ pub(crate) enum ClipboardOp {
     Cut(Vec<PathBuf>),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictPolicy {
+    Ask,
+    Replace,
+    Skip,
+    KeepBoth,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreparedFileOps {
+    /// `(src, dst, overwrite_existing)`
+    pub ready: Vec<(PathBuf, PathBuf, bool)>,
+    /// Pairs `(src, direct_dst)` where `direct_dst` already exists on disk.
+    pub collisions: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Resolves copy/move pairs against `target_dir` under `policy`, separating clean ops from collisions.
+pub fn prepare_file_ops(
+    sources: &[PathBuf],
+    target_dir: &Path,
+    is_move: bool,
+    policy: ConflictPolicy,
+) -> PreparedFileOps {
+    let mut ready = Vec::new();
+    let mut collisions = Vec::new();
+    let mut reserved = std::collections::HashSet::new();
+    for src in sources {
+        let Some(name) = src.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if is_move && src.parent() == Some(target_dir) {
+            continue;
+        }
+        if src == target_dir {
+            continue;
+        }
+        let direct = target_dir.join(name);
+        let exists = direct.exists() || fs::symlink_metadata(&direct).is_ok() || reserved.contains(&direct);
+        if !exists {
+            reserved.insert(direct.clone());
+            ready.push((src.clone(), direct, false));
+        } else {
+            match policy {
+                ConflictPolicy::Ask => collisions.push((src.clone(), direct)),
+                ConflictPolicy::Replace => {
+                    reserved.insert(direct.clone());
+                    ready.push((src.clone(), direct, true));
+                }
+                ConflictPolicy::Skip => {}
+                ConflictPolicy::KeepBoth => {
+                    let mut dst = unique_dest_path(target_dir, name);
+                    while reserved.contains(&dst) {
+                        let next_name = dst
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| name.to_string());
+                        dst = unique_dest_path(target_dir, &format!("{next_name}_copy"));
+                    }
+                    reserved.insert(dst.clone());
+                    ready.push((src.clone(), dst, false));
+                }
+            }
+        }
+    }
+    PreparedFileOps { ready, collisions }
+}
+
 pub fn unique_dest_path(dir: &Path, name: &str) -> PathBuf {
     let candidate = dir.join(name);
-    if !candidate.exists() {
+    if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
         return candidate;
     }
     let path = Path::new(name);
@@ -446,7 +866,7 @@ pub fn unique_dest_path(dir: &Path, name: &str) -> PathBuf {
             None => format!("{stem} ({n})"),
         };
         let p = dir.join(next_name);
-        if !p.exists() {
+        if !p.exists() && fs::symlink_metadata(&p).is_err() {
             return p;
         }
     }
@@ -571,6 +991,7 @@ pub(crate) fn icon_for_file(item: &FileItem) -> IconKind {
         .to_ascii_lowercase();
     match ext.as_str() {
         "png" | "jpg" | "jpeg" | "webp" | "svg" | "bmp" | "gif" | "ppm" | "pdf" => IconKind::Preview,
+        "ttf" | "otf" | "woff" | "woff2" => IconKind::Fonts,
         "mp4" | "mkv" | "webm" | "avi" | "mov" | "mp3" | "wav" | "flac" | "ogg" | "m4a" | "opus" => {
             IconKind::Player
         }
@@ -579,6 +1000,22 @@ pub(crate) fn icon_for_file(item: &FileItem) -> IconKind {
 }
 
 pub(crate) fn open_file_path(path: &Path) {
+    let mime = rage_sys::desktop_apps::guess_mime_type(path);
+    if let Some(def_id) = rage_sys::desktop_apps::default_app_id_for_mime(&mime) {
+        let apps = rage_sys::desktop_apps::scan_applications();
+        let stem = def_id.strip_suffix(".desktop").unwrap_or(&def_id);
+        if let Some(entry) = apps.iter().find(|a| {
+            a.id.eq_ignore_ascii_case(stem)
+                || a.desktop_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case(&def_id))
+        }) {
+            if rage_sys::desktop_apps::launch_desktop_entry(entry, &[path.to_path_buf()]).is_ok() {
+                return;
+            }
+        }
+    }
     let ext = path
         .extension()
         .and_then(|e| e.to_str())
@@ -600,6 +1037,13 @@ pub(crate) fn open_file_path(path: &Path) {
 pub(crate) enum ArchiveEvent {
     Progress(ArchiveProgress),
     Finished(Result<PathBuf, ArchiveError>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArchiveFormat {
+    Zip,
+    TarGz,
+    TarZst,
 }
 
 pub(crate) fn bookmarks_config_path() -> PathBuf {
@@ -691,6 +1135,17 @@ pub(crate) fn clear_shared_file_clipboard() {
     let _ = fs::remove_file(runtime_clipboard_path());
 }
 
+pub(crate) fn remove_existing_path(path: &Path) -> Result<(), String> {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return Ok(());
+    };
+    if meta.is_dir() && !meta.file_type().is_symlink() {
+        fs::remove_dir_all(path).map_err(|e| e.to_string())
+    } else {
+        fs::remove_file(path).map_err(|e| e.to_string())
+    }
+}
+
 pub(crate) fn measure_path_bytes(path: &Path) -> u64 {
     let Ok(meta) = fs::symlink_metadata(path) else {
         return 0;
@@ -752,6 +1207,7 @@ pub(crate) fn copy_path_with_progress(
                 on_progress,
             )?;
         }
+        preserve_mtime(&meta, dst);
         return Ok(());
     }
 
@@ -782,6 +1238,7 @@ pub(crate) fn copy_path_with_progress(
         on_progress(*copied_bytes, &name);
     }
     let _ = fs::set_permissions(dst, meta.permissions());
+    preserve_mtime(&meta, dst);
     Ok(())
 }
 
@@ -833,6 +1290,11 @@ pub(crate) struct FileOpJob {
     pub(crate) pct: u8,
     pub(crate) current_entry: String,
     pub(crate) target_dir: PathBuf,
+    pub(crate) started_at: Instant,
+    pub(crate) done_bytes: u64,
+    pub(crate) total_bytes: u64,
+    pub(crate) speed_bps: f64,
+    pub(crate) eta_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone)]
@@ -841,7 +1303,9 @@ pub(crate) enum UndoAction {
     BatchRename { pairs: Vec<(PathBuf, PathBuf)> },
     Move { pairs: Vec<(PathBuf, PathBuf)> },
     Trash { trash_paths: Vec<PathBuf> },
+    Restore { orig_paths: Vec<PathBuf> },
     Created { paths: Vec<PathBuf> },
+    Symlink { link_path: PathBuf, target: PathBuf },
 }
 
 impl UndoAction {
@@ -851,7 +1315,9 @@ impl UndoAction {
             Self::BatchRename { .. } => "Batch Rename",
             Self::Move { .. } => "Move",
             Self::Trash { .. } => "Move to Trash",
+            Self::Restore { .. } => "Restore",
             Self::Created { .. } => "Create",
+            Self::Symlink { .. } => "Symlink",
         }
     }
 }
@@ -865,5 +1331,3 @@ pub(crate) struct ArchiveJob {
     pub(crate) current_entry: String,
     pub(crate) target_dir: PathBuf,
 }
-
-

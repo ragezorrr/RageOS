@@ -12,7 +12,11 @@ use std::{
 };
 
 use crc32fast::Hasher as Crc32;
-use flate2::{read::DeflateDecoder, write::DeflateEncoder, Compression};
+use flate2::{
+    read::DeflateDecoder,
+    write::{DeflateEncoder, GzEncoder},
+    Compression,
+};
 
 const LOCAL_HEADER_SIG: u32 = 0x0403_4b50;
 const CENTRAL_HEADER_SIG: u32 = 0x0201_4b50;
@@ -43,6 +47,14 @@ pub struct ArchiveProgress {
     pub processed_bytes: u64,
     pub total_bytes: u64,
     pub current_entry: String,
+}
+
+/// Summary metadata for a single entry inside an archive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArchiveEntryInfo {
+    pub name: String,
+    pub size_bytes: u64,
+    pub is_dir: bool,
 }
 
 /// Errors produced by pure-Rust ZIP operations or external unpack helpers.
@@ -954,6 +966,332 @@ fn finalize_extracted_staging(
     Ok(dest_dir)
 }
 
+/// Lists up to `max_entries` inside a ZIP or tar-based archive without extracting payloads.
+pub fn list_archive_entries(
+    path: &Path,
+    max_entries: usize,
+) -> Result<Vec<ArchiveEntryInfo>, ArchiveError> {
+    if !path.is_file() {
+        return Err(ArchiveError::InvalidFormat(format!(
+            "Archive file not found: {}",
+            path.display()
+        )));
+    }
+    if is_zip_file(path) {
+        let mut file = File::open(path)?;
+        let entries = parse_zip_directory(&mut file)?;
+        return Ok(entries
+            .into_iter()
+            .take(max_entries)
+            .map(|e| {
+                let unix_type = (e.external_attrs >> 16) & 0o170_000;
+                let is_dir = e.name.ends_with('/') || unix_type == 0o040_000;
+                ArchiveEntryInfo {
+                    name: e.name,
+                    size_bytes: e.uncomp_size,
+                    is_dir,
+                }
+            })
+            .collect());
+    }
+    let output = Command::new("/usr/bin/bsdtar")
+        .arg("-tvf")
+        .arg(path)
+        .output()
+        .or_else(|_| Command::new("tar").arg("-tvf").arg(path).output())?;
+    if !output.status.success() {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(ArchiveError::ToolFailed(if err.is_empty() {
+            "Failed to list archive".into()
+        } else {
+            err
+        }));
+    }
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let mut out = Vec::new();
+    for line in stdout.lines() {
+        if out.len() >= max_entries {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let is_dir = trimmed.starts_with('d');
+        // bsdtar -tvf / tar -tvf emits 8 whitespace-delimited columns before the path name.
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() >= 9 {
+            let size_bytes = parts[4].parse::<u64>().unwrap_or(0);
+            let name = parts[8..].join(" ");
+            out.push(ArchiveEntryInfo {
+                name,
+                size_bytes,
+                is_dir,
+            });
+        } else {
+            out.push(ArchiveEntryInfo {
+                name: trimmed.to_string(),
+                size_bytes: 0,
+                is_dir,
+            });
+        }
+    }
+    Ok(out)
+}
+
+fn archive_output_stem(sources: &[PathBuf]) -> String {
+    if sources.len() == 1 {
+        sources[0]
+            .file_name()
+            .and_then(|n| n.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Archive")
+            .to_string()
+    } else {
+        "Archive".to_string()
+    }
+}
+
+fn write_tar_header_block(
+    w: &mut impl Write,
+    name_bytes: &[u8],
+    typeflag: u8,
+    mode: u32,
+    size: u64,
+    mtime_secs: u64,
+    linkname_bytes: &[u8],
+) -> Result<(), ArchiveError> {
+    let mut hdr = [0u8; 512];
+    let nlen = name_bytes.len().min(100);
+    hdr[..nlen].copy_from_slice(&name_bytes[..nlen]);
+    hdr[100..108].copy_from_slice(format!("{:07o}\0", mode & 0o7777).as_bytes());
+    hdr[108..116].copy_from_slice(b"0000000\0");
+    hdr[116..124].copy_from_slice(b"0000000\0");
+    hdr[124..136].copy_from_slice(format!("{:011o}\0", size).as_bytes());
+    hdr[136..148].copy_from_slice(format!("{:011o}\0", mtime_secs).as_bytes());
+    hdr[148..156].fill(b' ');
+    hdr[156] = typeflag;
+    let llen = linkname_bytes.len().min(100);
+    hdr[157..157 + llen].copy_from_slice(&linkname_bytes[..llen]);
+    hdr[257..263].copy_from_slice(b"ustar\0");
+    hdr[263..265].copy_from_slice(b"00");
+    let csum: u32 = hdr.iter().map(|&b| u32::from(b)).sum();
+    hdr[148..155].copy_from_slice(format!("{csum:06o}\0").as_bytes());
+    hdr[155] = b' ';
+    w.write_all(&hdr)?;
+    Ok(())
+}
+
+fn write_tar_entry_with_long_name(
+    w: &mut impl Write,
+    name: &str,
+    typeflag: u8,
+    mode: u32,
+    size: u64,
+    mtime_secs: u64,
+) -> Result<(), ArchiveError> {
+    let name_bytes = name.as_bytes();
+    if name_bytes.len() > 100 {
+        let mut long_payload = Vec::with_capacity(name_bytes.len() + 1);
+        long_payload.extend_from_slice(name_bytes);
+        long_payload.push(0);
+        write_tar_header_block(
+            w,
+            b"././@LongLink",
+            b'L',
+            0o644,
+            long_payload.len() as u64,
+            mtime_secs,
+            b"",
+        )?;
+        w.write_all(&long_payload)?;
+        let rem = long_payload.len() % 512;
+        if rem != 0 {
+            w.write_all(&vec![0u8; 512 - rem])?;
+        }
+    }
+    write_tar_header_block(w, name_bytes, typeflag, mode, size, mtime_secs, b"")
+}
+
+/// Compresses one or more files/folders into a collision-safe `.tar.gz` inside `output_dir`.
+pub fn compress_to_tar_gz<F>(
+    sources: &[PathBuf],
+    output_dir: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<PathBuf, ArchiveError>
+where
+    F: FnMut(ArchiveProgress),
+{
+    if sources.is_empty() {
+        return Err(ArchiveError::InvalidFormat("No items selected to compress".into()));
+    }
+    let (items, total_bytes) = collect_zip_sources(sources, cancel)?;
+    fs::create_dir_all(output_dir)?;
+
+    let archive_name = format!("{}.tar.gz", archive_output_stem(sources));
+    let temp_path = output_dir.join(format!("{archive_name}{}.part", temp_tag("tgz")));
+    let mut part_guard = TempGuard::file(temp_path.clone());
+    let out_file = File::create(&temp_path)?;
+    let mut gz = GzEncoder::new(BufWriter::new(out_file), Compression::default());
+
+    let mut processed = 0u64;
+    let mut buf = vec![0u8; CHUNK_SIZE];
+    on_progress(ArchiveProgress {
+        processed_bytes: 0,
+        total_bytes,
+        current_entry: String::new(),
+    });
+
+    for item in items {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(ArchiveError::Canceled);
+        }
+        let mtime = fs::symlink_metadata(&item.fs_path)
+            .ok()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if item.is_dir {
+            write_tar_entry_with_long_name(
+                &mut gz,
+                &item.zip_name,
+                b'5',
+                item.unix_mode,
+                0,
+                mtime,
+            )?;
+            on_progress(ArchiveProgress {
+                processed_bytes: processed,
+                total_bytes,
+                current_entry: item.zip_name,
+            });
+        } else {
+            write_tar_entry_with_long_name(
+                &mut gz,
+                &item.zip_name,
+                b'0',
+                item.unix_mode,
+                item.size,
+                mtime,
+            )?;
+            let mut src = File::open(&item.fs_path)?;
+            let mut written = 0u64;
+            loop {
+                if cancel.load(Ordering::Relaxed) {
+                    return Err(ArchiveError::Canceled);
+                }
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                gz.write_all(&buf[..n])?;
+                written = written.saturating_add(n as u64);
+                processed = processed.saturating_add(n as u64);
+                on_progress(ArchiveProgress {
+                    processed_bytes: processed,
+                    total_bytes,
+                    current_entry: item.zip_name.clone(),
+                });
+            }
+            let pad = (512 - (written % 512)) % 512;
+            if pad > 0 {
+                gz.write_all(&vec![0u8; pad as usize])?;
+            }
+        }
+    }
+
+    gz.write_all(&[0u8; 1024])?;
+    let inner = gz.finish()?;
+    drop(inner);
+
+    let dest_path = unique_non_colliding_path(output_dir, &archive_name, false);
+    fs::rename(&temp_path, &dest_path)?;
+    part_guard.disarm();
+    Ok(dest_path)
+}
+
+/// Compresses one or more files/folders into a collision-safe `.tar.zst` inside `output_dir`.
+pub fn compress_to_tar_zst<F>(
+    sources: &[PathBuf],
+    output_dir: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<PathBuf, ArchiveError>
+where
+    F: FnMut(ArchiveProgress),
+{
+    if sources.is_empty() {
+        return Err(ArchiveError::InvalidFormat("No items selected to compress".into()));
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err(ArchiveError::Canceled);
+    }
+    let parent = sources[0]
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut names = Vec::with_capacity(sources.len());
+    for s in sources {
+        let name = s
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| ArchiveError::InvalidFormat("Invalid source file name".into()))?;
+        names.push(name.to_string());
+    }
+    fs::create_dir_all(output_dir)?;
+    let archive_name = format!("{}.tar.zst", archive_output_stem(sources));
+    let temp_path = output_dir.join(format!("{archive_name}{}.part", temp_tag("tzst")));
+    let mut part_guard = TempGuard::file(temp_path.clone());
+
+    on_progress(ArchiveProgress {
+        processed_bytes: 0,
+        total_bytes: 100,
+        current_entry: archive_name.clone(),
+    });
+
+    let run_tar = |bin: &str| {
+        Command::new(bin)
+            .arg("--zstd")
+            .arg("-cf")
+            .arg(&temp_path)
+            .arg("-C")
+            .arg(parent)
+            .args(&names)
+            .output()
+    };
+    let output = match run_tar("/usr/bin/bsdtar") {
+        Ok(res) if res.status.success() => Ok(res),
+        _ => run_tar("tar"),
+    };
+    match output {
+        Ok(res) if res.status.success() => {
+            if cancel.load(Ordering::Relaxed) {
+                return Err(ArchiveError::Canceled);
+            }
+            on_progress(ArchiveProgress {
+                processed_bytes: 100,
+                total_bytes: 100,
+                current_entry: archive_name.clone(),
+            });
+            let dest_path = unique_non_colliding_path(output_dir, &archive_name, false);
+            fs::rename(&temp_path, &dest_path)?;
+            part_guard.disarm();
+            Ok(dest_path)
+        }
+        Ok(res) => {
+            let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
+            Err(ArchiveError::ToolFailed(if err.is_empty() {
+                format!("Compression failed (status {:?})", res.status.code())
+            } else {
+                err
+            }))
+        }
+        Err(e) => Err(ArchiveError::Io(e)),
+    }
+}
+
 /// Extracts `archive_path` beside itself (smart-unwrapping a single top-level item) and returns the output path.
 pub fn extract_archive<F>(
     archive_path: &Path,
@@ -989,6 +1327,47 @@ where
     }
 
     finalize_extracted_staging(&staging_dir, parent_dir, archive_name, &mut stage_guard)
+}
+
+/// Always extracts `archive_path` into a dedicated subfolder named after the archive.
+pub fn extract_archive_to_subfolder<F>(
+    archive_path: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: F,
+) -> Result<PathBuf, ArchiveError>
+where
+    F: FnMut(ArchiveProgress),
+{
+    if !archive_path.is_file() {
+        return Err(ArchiveError::InvalidFormat(format!(
+            "Archive file not found: {}",
+            archive_path.display()
+        )));
+    }
+    let parent_dir = archive_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let archive_name = archive_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("Archive");
+
+    let staging_dir = parent_dir.join(temp_tag("rage-extract-sub"));
+    fs::create_dir_all(&staging_dir)?;
+    let mut stage_guard = TempGuard::dir(staging_dir.clone());
+
+    if is_zip_file(archive_path) {
+        extract_zip_into(archive_path, &staging_dir, cancel, &mut on_progress)?;
+    } else {
+        extract_with_bsdtar(archive_path, &staging_dir, cancel, &mut on_progress)?;
+    }
+
+    let base = archive_base_name(archive_name);
+    let dest_dir = unique_non_colliding_path(parent_dir, &base, true);
+    fs::rename(&staging_dir, &dest_dir)?;
+    stage_guard.disarm();
+    Ok(dest_dir)
 }
 
 #[cfg(test)]
@@ -1136,6 +1515,30 @@ mod tests {
             .unwrap()
             .filter_map(Result::ok)
             .all(|e| !e.file_name().to_string_lossy().ends_with(".part")));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lists_zip_entries_and_creates_tar_gz_and_subfolder_extract() {
+        let root = test_temp_dir("tgz_list");
+        let proj = root.join("bundle");
+        fs::create_dir_all(&proj).unwrap();
+        fs::write(proj.join("notes.txt"), b"hello tar gz").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let zip_path = compress_to_zip(std::slice::from_ref(&proj), &root, &cancel, |_| {}).unwrap();
+        let listed = list_archive_entries(&zip_path, 50).unwrap();
+        assert!(listed.iter().any(|e| e.name.ends_with("notes.txt") && e.size_bytes == 12));
+
+        let sub_out = extract_archive_to_subfolder(&zip_path, &cancel, |_| {}).unwrap();
+        assert!(sub_out.join("bundle/notes.txt").is_file());
+
+        let tgz = compress_to_tar_gz(std::slice::from_ref(&proj), &root, &cancel, |_| {}).unwrap();
+        assert!(tgz.to_string_lossy().ends_with(".tar.gz"));
+        fs::remove_dir_all(&proj).unwrap();
+        let extracted = extract_archive(&tgz, &cancel, |_| {}).unwrap();
+        assert_eq!(fs::read(extracted.join("notes.txt")).unwrap(), b"hello tar gz");
 
         let _ = fs::remove_dir_all(&root);
     }

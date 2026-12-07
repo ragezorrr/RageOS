@@ -1028,6 +1028,7 @@ use super::workers::parse_nmcli_wifi_list;
             icon: Some("google-chrome".into()),
             startup_wm_class: Some("Google-chrome".into()),
             categories: vec!["Network".into(), "WebBrowser".into()],
+            mime_types: vec![],
             terminal: false,
             desktop_path: PathBuf::from("/usr/share/applications/google-chrome.desktop"),
         };
@@ -1108,6 +1109,7 @@ use super::workers::parse_nmcli_wifi_list;
                 icon: None,
                 startup_wm_class: None,
                 categories: vec![],
+                mime_types: vec![],
                 terminal: false,
                 desktop_path: PathBuf::from("/usr/share/applications/org.rageos.Files.desktop"),
             },
@@ -1119,6 +1121,7 @@ use super::workers::parse_nmcli_wifi_list;
                 icon: None,
                 startup_wm_class: None,
                 categories: vec![],
+                mime_types: vec![],
                 terminal: false,
                 desktop_path: PathBuf::from("/usr/share/applications/org.rageos.Terminal.desktop"),
             },

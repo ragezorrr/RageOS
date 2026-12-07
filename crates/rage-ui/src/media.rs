@@ -627,6 +627,190 @@ pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
     image::image_dimensions(path).ok()
 }
 
+fn png_crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
+}
+
+/// Encodes straight RGBA8888 pixels to a PNG byte stream and inserts PNG `tEXt` metadata chunks.
+pub fn encode_rgba_png_with_text(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    text_chunks: &[(&str, &str)],
+) -> Result<Vec<u8>, String> {
+    let png = encode_rgba_png(width, height, rgba)?;
+    if text_chunks.is_empty() || png.len() < 33 || &png[..8] != b"\x89PNG\r\n\x1a\n" {
+        return Ok(png);
+    }
+    // Insert right after the 25-byte IHDR chunk (8-byte sig + 4 len + 4 type + 13 data + 4 crc = 33).
+    let ihdr_end = 33usize;
+    let mut out = Vec::with_capacity(png.len() + text_chunks.len() * 64);
+    out.extend_from_slice(&png[..ihdr_end]);
+    for (k, v) in text_chunks {
+        let mut payload = Vec::with_capacity(k.len() + 1 + v.len());
+        payload.extend_from_slice(k.as_bytes());
+        payload.push(0);
+        payload.extend_from_slice(v.as_bytes());
+        let len = u32::try_from(payload.len()).map_err(|_| "tEXt chunk too large".to_string())?;
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(b"tEXt");
+        out.extend_from_slice(&payload);
+        let mut crc_buf = Vec::with_capacity(4 + payload.len());
+        crc_buf.extend_from_slice(b"tEXt");
+        crc_buf.extend_from_slice(&payload);
+        out.extend_from_slice(&png_crc32(&crc_buf).to_be_bytes());
+    }
+    out.extend_from_slice(&png[ihdr_end..]);
+    Ok(out)
+}
+
+/// Reads a `tEXt` metadata chunk value for `key` from a PNG file header (stopping before `IDAT`).
+pub fn read_png_text_chunk(path: &Path, key: &str) -> Option<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path).ok()?;
+    let mut buf = vec![0u8; 16 * 1024];
+    let n = f.read(&mut buf).ok()?;
+    let data = &buf[..n];
+    if data.len() < 8 || &data[..8] != b"\x89PNG\r\n\x1a\n" {
+        return None;
+    }
+    let mut pos = 8usize;
+    while pos + 12 <= data.len() {
+        let len = u32::from_be_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]) as usize;
+        let kind = &data[pos + 4..pos + 8];
+        let payload_start = pos + 8;
+        let payload_end = payload_start.checked_add(len)?;
+        if payload_end + 4 > data.len() {
+            break;
+        }
+        if kind == b"IDAT" || kind == b"IEND" {
+            break;
+        }
+        if kind == b"tEXt" {
+            let chunk = &data[payload_start..payload_end];
+            if let Some(nul) = chunk.iter().position(|&b| b == 0) {
+                if &chunk[..nul] == key.as_bytes() {
+                    return String::from_utf8(chunk[nul + 1..].to_vec()).ok();
+                }
+            }
+        }
+        pos = payload_end + 4;
+    }
+    None
+}
+
+fn draw_font_line(
+    font: &fontdue::Font,
+    rgba: &mut [u8],
+    img_w: u32,
+    img_h: u32,
+    text: &str,
+    px_size: f32,
+    start_x: f32,
+    baseline_y: f32,
+    fg: [u8; 3],
+) {
+    let mut pen_x = start_x;
+    for ch in text.chars() {
+        let (metrics, bitmap) = font.rasterize(ch, px_size);
+        let gx0 = (pen_x + metrics.xmin as f32).round() as i32;
+        let gy0 = (baseline_y - metrics.height as f32 - metrics.ymin as f32).round() as i32;
+        for row in 0..metrics.height {
+            let py = gy0 + row as i32;
+            if py < 0 || py >= img_h as i32 {
+                continue;
+            }
+            for col in 0..metrics.width {
+                let px = gx0 + col as i32;
+                if px < 0 || px >= img_w as i32 {
+                    continue;
+                }
+                let cov = bitmap[row * metrics.width + col];
+                if cov == 0 {
+                    continue;
+                }
+                let a = cov as u32;
+                let inv = 255 - a;
+                let idx = ((py as u32 * img_w + px as u32) * 4) as usize;
+                rgba[idx] = ((rgba[idx] as u32 * inv + fg[0] as u32 * a) / 255) as u8;
+                rgba[idx + 1] = ((rgba[idx + 1] as u32 * inv + fg[1] as u32 * a) / 255) as u8;
+                rgba[idx + 2] = ((rgba[idx + 2] as u32 * inv + fg[2] as u32 * a) / 255) as u8;
+                rgba[idx + 3] = 255;
+            }
+        }
+        pen_x += metrics.advance_width;
+    }
+}
+
+/// Renders a `.ttf` / `.otf` font specimen as a premultiplied image for thumbnails or Quick Preview.
+pub fn render_font_specimen(
+    path: &Path,
+    width: u32,
+    height: u32,
+    dark: bool,
+) -> Option<PremulImage> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let font = fontdue::Font::from_bytes(bytes, fontdue::FontSettings::default()).ok()?;
+    let bg: [u8; 4] = if dark {
+        [34, 38, 46, 255]
+    } else {
+        [244, 246, 250, 255]
+    };
+    let fg: [u8; 3] = if dark { [238, 242, 248] } else { [24, 28, 36] };
+    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    for px in rgba.chunks_exact_mut(4) {
+        px.copy_from_slice(&bg);
+    }
+
+    if width <= 160 {
+        let sz = (height as f32 * 0.56).clamp(24.0, 72.0);
+        let sample = "Aa";
+        let total_w: f32 = sample
+            .chars()
+            .map(|c| font.metrics(c, sz).advance_width)
+            .sum();
+        let sx = ((width as f32 - total_w) * 0.5).max(4.0);
+        let by = height as f32 * 0.68;
+        draw_font_line(&font, &mut rgba, width, height, sample, sz, sx, by, fg);
+    } else {
+        let lines = [
+            (38.0, 56.0, "Aa Bb Cc Dd Ee Ff Gg"),
+            (22.0, 102.0, "0123456789  !@#$%&*()"),
+            (20.0, 146.0, "The quick brown fox jumps over the lazy dog"),
+            (16.0, 188.0, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"),
+            (16.0, 222.0, "abcdefghijklmnopqrstuvwxyz"),
+            (16.0, 258.0, "АБВГДЕЁЖЗИЙКЛМНОПРСТУФХЦЧШЩЪЫЬЭЮЯ"),
+        ];
+        for (sz, by, line) in lines {
+            if by < height as f32 - 8.0 {
+                draw_font_line(&font, &mut rgba, width, height, line, sz, 20.0, by, fg);
+            }
+        }
+    }
+
+    // `bg` has alpha 255 everywhere, so straight RGBA == premultiplied RGBA.
+    Some(PremulImage {
+        width: width as i32,
+        height: height as i32,
+        data: rgba,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -676,6 +860,31 @@ mod tests {
         let decoded = image::load_from_memory(&encoded).expect("decode png").to_rgba8();
         assert_eq!(decoded.dimensions(), (2, 2));
         assert_eq!(decoded.get_pixel(0, 0).0, [255, 0, 128, 255]);
+    }
+
+    #[test]
+    fn png_text_chunks_roundtrip() {
+        let rgba = [120u8, 130, 140, 255, 10, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255];
+        let encoded = encode_rgba_png_with_text(
+            2,
+            2,
+            &rgba,
+            &[("Thumb::URI", "file:///tmp/a.png"), ("Thumb::MTime", "1700000000")],
+        )
+        .expect("encode with tEXt");
+        let path = std::env::temp_dir().join(format!("rage_png_text_{}.png", std::process::id()));
+        fs::write(&path, &encoded).unwrap();
+        assert_eq!(
+            read_png_text_chunk(&path, "Thumb::URI").as_deref(),
+            Some("file:///tmp/a.png")
+        );
+        assert_eq!(
+            read_png_text_chunk(&path, "Thumb::MTime").as_deref(),
+            Some("1700000000")
+        );
+        let decoded = image::open(&path).expect("valid png").to_rgba8();
+        assert_eq!(decoded.dimensions(), (2, 2));
+        let _ = fs::remove_file(&path);
     }
 
     #[test]

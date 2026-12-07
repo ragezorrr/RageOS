@@ -762,6 +762,83 @@ pub fn unmount_volume(mount: &Path, device: &str) -> Result<(), String> {
     }
 }
 
+/// Copies modification timestamp from `src_meta` onto `dst` without following symlinks.
+pub fn preserve_mtime(src_meta: &fs::Metadata, dst: &Path) {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(mtime) = src_meta.modified() else {
+        return;
+    };
+    let Ok(dur) = mtime.duration_since(std::time::UNIX_EPOCH) else {
+        return;
+    };
+    let Ok(c_dst) = std::ffi::CString::new(dst.as_os_str().as_bytes()) else {
+        return;
+    };
+    let ts = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: dur.as_secs() as libc::time_t,
+            tv_nsec: dur.subsec_nanos() as libc::c_long,
+        },
+    ];
+    unsafe {
+        libc::utimensat(libc::AT_FDCWD, c_dst.as_ptr(), ts.as_ptr(), libc::AT_SYMLINK_NOFOLLOW);
+    }
+}
+
+/// Safely unmounts and powers off a removable drive when supported.
+pub fn eject_volume(mount: &Path, device: &str) -> Result<(), String> {
+    unmount_volume(mount, device)?;
+    if device.starts_with("/dev/") {
+        let _ = Command::new("udisksctl")
+            .args(["power-off", "-b", device])
+            .output();
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FsSpaceInfo {
+    pub free_bytes: u64,
+    pub available_bytes: u64,
+    pub total_bytes: u64,
+}
+
+impl FsSpaceInfo {
+    /// Returns fraction of filesystem capacity used in `0.0..=1.0`.
+    pub fn used_ratio(&self) -> f32 {
+        if self.total_bytes == 0 {
+            return 0.0;
+        }
+        let used = self.total_bytes.saturating_sub(self.free_bytes);
+        (used as f64 / self.total_bytes as f64).clamp(0.0, 1.0) as f32
+    }
+}
+
+/// Queries total, free, and user-available bytes for the filesystem hosting `path` via `statvfs`.
+pub fn query_fs_space(path: &Path) -> Option<FsSpaceInfo> {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return None;
+    }
+    let frsize = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    Some(FsSpaceInfo {
+        free_bytes: (stat.f_bfree as u64).saturating_mul(frsize),
+        available_bytes: (stat.f_bavail as u64).saturating_mul(frsize),
+        total_bytes: (stat.f_blocks as u64).saturating_mul(frsize),
+    })
+}
+
 fn parse_lsblk_kv_line(line: &str) -> HashMap<&str, String> {
     let mut map = HashMap::new();
     let bytes = line.as_bytes();
@@ -1135,5 +1212,14 @@ tmpfs /tmp tmpfs rw 0 0
             Some(PathBuf::from("/run/media/anc/My USB"))
         );
         assert_eq!(parse_udisksctl_mount_output("Error mounting"), None);
+    }
+
+    #[test]
+    fn queries_root_fs_space_info() {
+        let info = query_fs_space(Path::new("/")).expect("statvfs on / should succeed");
+        assert!(info.total_bytes > 0);
+        assert!(info.available_bytes <= info.total_bytes);
+        let ratio = info.used_ratio();
+        assert!((0.0..=1.0).contains(&ratio));
     }
 }

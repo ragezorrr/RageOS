@@ -15,7 +15,7 @@ use smithay_client_toolkit::{
     data_device_manager::{
         data_device::{DataDevice, DataDeviceData, DataDeviceHandler},
         data_offer::{DataOfferHandler, DragOffer},
-        data_source::{CopyPasteSource, DataSourceHandler},
+        data_source::{CopyPasteSource, DataSourceHandler, DragSource},
         DataDeviceManagerState, WritePipe,
     },
     delegate_compositor, delegate_data_device, delegate_keyboard, delegate_output,
@@ -97,6 +97,13 @@ pub enum KeyInput {
     Char(char),
     Backspace,
     Enter,
+}
+
+/// Outgoing Wayland file drag-and-drop payload requested by a `RageApp`.
+#[derive(Debug, Clone)]
+pub struct OutgoingDnd {
+    pub paths: Vec<std::path::PathBuf>,
+    pub allow_move: bool,
 }
 
 /// Trait implemented by RageOS native Wayland applications.
@@ -217,6 +224,36 @@ pub trait RageApp {
     fn take_focus_request(&mut self) -> Option<String> {
         None
     }
+    /// Returns an outgoing Wayland file drag-and-drop payload to start on the active pointer press.
+    fn take_dnd_start(&mut self) -> Option<OutgoingDnd> {
+        None
+    }
+    /// Called when an external Wayland file drag enters the application surface.
+    fn on_external_dnd_enter(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        false
+    }
+    /// Called when an external Wayland file drag moves over the application surface.
+    fn on_external_dnd_motion(&mut self, _px: f32, _py: f32, _w: f32, _h: f32) -> bool {
+        false
+    }
+    /// Called when an external Wayland file drag leaves the application surface.
+    fn on_external_dnd_leave(&mut self) -> bool {
+        false
+    }
+    /// Called when an external Wayland file drop completes with decoded local paths.
+    fn on_external_dnd_drop(
+        &mut self,
+        _paths: Vec<std::path::PathBuf>,
+        _px: f32,
+        _py: f32,
+        _w: f32,
+        _h: f32,
+        _is_move: bool,
+    ) -> bool {
+        false
+    }
+    /// Called when an outgoing Wayland drag initiated via `take_dnd_start` ends or is canceled.
+    fn on_outgoing_dnd_finished(&mut self, _moved: bool) {}
 }
 
 /// Applies a D-Bus `ThemeSnapshot` onto a `RageTheme`.
@@ -910,6 +947,13 @@ struct AppHost<A: RageApp> {
     data_device_manager: Option<DataDeviceManagerState>,
     data_device: Option<DataDevice>,
     copy_source: Option<CopyPasteSource>,
+    drag_source: Option<DragSource>,
+    drag_payload: Option<Vec<u8>>,
+    drag_action: DndAction,
+    incoming_dnd_pos: Option<(f32, f32)>,
+    incoming_dnd_uris: bool,
+    incoming_dnd_action: DndAction,
+    dnd_drop_rx: Option<mpsc::Receiver<(Vec<std::path::PathBuf>, f32, f32, bool)>>,
     keyboard: Option<wl_keyboard::WlKeyboard>,
     pointer: Option<wl_pointer::WlPointer>,
     last_press_serial: Option<u32>,
@@ -1022,6 +1066,13 @@ pub fn run_app<A: RageApp + 'static>(
         data_device_manager,
         data_device: None,
         copy_source: None,
+        drag_source: None,
+        drag_payload: None,
+        drag_action: DndAction::None,
+        incoming_dnd_pos: None,
+        incoming_dnd_uris: false,
+        incoming_dnd_action: DndAction::Copy,
+        dnd_drop_rx: None,
         keyboard: None,
         pointer: None,
         last_press_serial: None,
@@ -1057,6 +1108,8 @@ pub fn run_app<A: RageApp + 'static>(
         );
         event_loop.dispatch(timeout, &mut host)?;
         host.flush_pending_clipboard(&qh, &conn);
+        host.maybe_start_outgoing_dnd(&conn, &qh);
+        host.poll_incoming_dnd_drops();
         host.sync_text_input_state();
         while let Ok(snap) = host.theme_rx.try_recv() {
             host.synced_theme = Some(snap.clone());
@@ -1138,6 +1191,55 @@ impl<A: RageApp + 'static> AppHost<A> {
         src.set_selection(dev, self.last_input_serial);
         self.copy_source = Some(src);
         let _ = conn.flush();
+    }
+
+    fn maybe_start_outgoing_dnd(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
+        let Some(dnd) = self.app.take_dnd_start() else {
+            return;
+        };
+        if dnd.paths.is_empty() {
+            return;
+        }
+        let (Some(mgr), Some(dev), Some(serial)) = (
+            &self.data_device_manager,
+            &self.data_device,
+            self.last_press_serial,
+        ) else {
+            return;
+        };
+        let payload = encode_file_uri_list(&dnd.paths).into_bytes();
+        let actions = if dnd.allow_move {
+            DndAction::Copy | DndAction::Move
+        } else {
+            DndAction::Copy
+        };
+        let drag_src = mgr.create_drag_and_drop_source(qh, ["text/uri-list"], actions);
+        self.drag_payload = Some(payload);
+        self.drag_action = DndAction::None;
+        drag_src.start_drag(dev, self.window.wl_surface(), None, serial);
+        self.drag_source = Some(drag_src);
+        let _ = conn.flush();
+    }
+
+    fn poll_incoming_dnd_drops(&mut self) {
+        let Some(rx) = &self.dnd_drop_rx else {
+            return;
+        };
+        let mut drops = Vec::new();
+        while let Ok(item) = rx.try_recv() {
+            drops.push(item);
+        }
+        if drops.is_empty() {
+            return;
+        }
+        let w = self.width as f32;
+        let h = self.height as f32;
+        for (paths, px, py, is_move) in drops {
+            if self.app.on_external_dnd_drop(paths, px, py, w, h, is_move) {
+                self.dirty = true;
+                self.widgets_dirty = true;
+            }
+        }
     }
 
     fn effective_theme(&self) -> RageTheme {
@@ -2591,31 +2693,106 @@ impl<A: RageApp + 'static> DataDeviceHandler for AppHost<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_data_device::WlDataDevice,
-        _: f64,
-        _: f64,
+        data_device: &wl_data_device::WlDataDevice,
+        x: f64,
+        y: f64,
         _: &wl_surface::WlSurface,
     ) {
+        self.incoming_dnd_uris = false;
+        self.incoming_dnd_pos = None;
+        self.incoming_dnd_action = DndAction::Copy;
+        let Some(data) = data_device.data::<DataDeviceData>() else {
+            return;
+        };
+        let Some(offer) = data.drag_offer() else {
+            return;
+        };
+        let has_uris = offer.with_mime_types(|mimes| mimes.iter().any(|m| m == "text/uri-list"));
+        if !has_uris {
+            offer.accept_mime_type(offer.serial, None);
+            return;
+        }
+        offer.accept_mime_type(offer.serial, Some("text/uri-list".into()));
+        offer.set_actions(DndAction::Copy | DndAction::Move, DndAction::Copy);
+        let (px, py) = (x as f32, y as f32);
+        self.incoming_dnd_uris = true;
+        self.incoming_dnd_pos = Some((px, py));
+        if self.app.on_external_dnd_enter(px, py, self.width as f32, self.height as f32) {
+            self.dirty = true;
+            self.widgets_dirty = true;
+        }
     }
 
-    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {}
+    fn leave(&mut self, _: &Connection, _: &QueueHandle<Self>, _: &wl_data_device::WlDataDevice) {
+        if self.incoming_dnd_uris {
+            self.incoming_dnd_uris = false;
+            self.incoming_dnd_pos = None;
+            if self.app.on_external_dnd_leave() {
+                self.dirty = true;
+                self.widgets_dirty = true;
+            }
+        }
+    }
 
     fn motion(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &wl_data_device::WlDataDevice,
-        _: f64,
-        _: f64,
+        x: f64,
+        y: f64,
     ) {
+        if !self.incoming_dnd_uris {
+            return;
+        }
+        let (px, py) = (x as f32, y as f32);
+        self.incoming_dnd_pos = Some((px, py));
+        if self.app.on_external_dnd_motion(px, py, self.width as f32, self.height as f32) {
+            self.dirty = true;
+            self.widgets_dirty = true;
+        }
     }
 
     fn drop_performed(
         &mut self,
-        _: &Connection,
+        conn: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_data_device::WlDataDevice,
+        data_device: &wl_data_device::WlDataDevice,
     ) {
+        if !self.incoming_dnd_uris {
+            return;
+        }
+        let (px, py) = self.incoming_dnd_pos.unwrap_or((0.0, 0.0));
+        let is_move = self.incoming_dnd_action == DndAction::Move;
+        self.incoming_dnd_uris = false;
+        self.incoming_dnd_pos = None;
+
+        let Some(data) = data_device.data::<DataDeviceData>() else {
+            return;
+        };
+        let Some(offer) = data.drag_offer() else {
+            return;
+        };
+        let Ok(mut pipe) = offer.receive("text/uri-list".into()) else {
+            offer.finish();
+            return;
+        };
+        let _ = conn.flush();
+        let (tx, rx) = mpsc::channel();
+        self.dnd_drop_rx = Some(rx);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let _ = pipe.by_ref().take(1024 * 1024).read_to_end(&mut buf);
+            let paths = String::from_utf8(buf)
+                .map(|raw| decode_file_uri_list(&raw))
+                .unwrap_or_default();
+            if !paths.is_empty() {
+                let _ = tx.send((paths, px, py, is_move));
+            }
+        });
+        offer.finish();
+        let _ = conn.flush();
     }
 
     fn selection(
@@ -2721,11 +2898,18 @@ impl<A: RageApp + 'static> DataSourceHandler for AppHost<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_data_source::WlDataSource,
+        source: &wl_data_source::WlDataSource,
         mime: String,
         mut fd: WritePipe,
     ) {
-        let bytes = {
+        let bytes = if self
+            .drag_source
+            .as_ref()
+            .is_some_and(|s| s.inner() == source)
+            && mime == "text/uri-list"
+        {
+            self.drag_payload.clone()
+        } else {
             let (lock, _) = native_clipboard();
             lock.lock()
                 .ok()
@@ -2752,6 +2936,13 @@ impl<A: RageApp + 'static> DataSourceHandler for AppHost<A> {
                 guard.owned_active = false;
                 cvar.notify_all();
             }
+        } else if self.drag_source.as_ref().is_some_and(|s| s.inner() == source) {
+            self.drag_source = None;
+            self.drag_payload = None;
+            self.drag_action = DndAction::None;
+            self.app.on_outgoing_dnd_finished(false);
+            self.dirty = true;
+            self.widgets_dirty = true;
         } else {
             source.destroy();
         }
@@ -2763,17 +2954,29 @@ impl<A: RageApp + 'static> DataSourceHandler for AppHost<A> {
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_data_source::WlDataSource,
+        source: &wl_data_source::WlDataSource,
     ) {
+        if self.drag_source.as_ref().is_some_and(|s| s.inner() == source) {
+            let moved = self.drag_action == DndAction::Move;
+            self.drag_source = None;
+            self.drag_payload = None;
+            self.drag_action = DndAction::None;
+            self.app.on_outgoing_dnd_finished(moved);
+            self.dirty = true;
+            self.widgets_dirty = true;
+        }
     }
 
     fn action(
         &mut self,
         _: &Connection,
         _: &QueueHandle<Self>,
-        _: &wl_data_source::WlDataSource,
-        _: DndAction,
+        source: &wl_data_source::WlDataSource,
+        action: DndAction,
     ) {
+        if self.drag_source.as_ref().is_some_and(|s| s.inner() == source) {
+            self.drag_action = action;
+        }
     }
 }
 
@@ -2792,8 +2995,9 @@ impl<A: RageApp + 'static> DataOfferHandler for AppHost<A> {
         _: &Connection,
         _: &QueueHandle<Self>,
         _: &mut DragOffer,
-        _: DndAction,
+        action: DndAction,
     ) {
+        self.incoming_dnd_action = action;
     }
 }
 
