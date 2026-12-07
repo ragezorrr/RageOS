@@ -37,7 +37,6 @@ impl ShellState {
         self.overlay != ActiveOverlay::None
             || self.open_menu.is_some()
             || !self.toasts.is_empty()
-            || self.osd.is_some()
     }
 
     pub(super) fn backdrop_promotion_needed(&self) -> bool {
@@ -227,6 +226,7 @@ impl ShellState {
             );
             self.backdrop_tiers_valid = need_medium_deep;
             self.blur_commit.increment();
+            self.osd_glass_commit.increment();
             self.backdrop_dirty = false;
             self.backdrop_content_dirty = false;
             self.backdrop_stale = false;

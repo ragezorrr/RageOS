@@ -17,9 +17,9 @@ use smithay::{
 };
 
 use crate::shell::{
-    ActiveOverlay, ActiveScreenshotPreview, ControlCenterSubpanel, DockSlot, LauncherGridItem,
-    NotificationHistoryItem, PolkitPromptState, PopupMenu, RegionHandle, ScreenshotSaveTarget,
-    ScreenshotSelectMode, ScreenshotSelectState, ShellLayout, ShellModel,
+    ActiveOsd, ActiveOverlay, ActiveScreenshotPreview, ControlCenterSubpanel, DockSlot,
+    LauncherGridItem, NotificationHistoryItem, OsdKind, PolkitPromptState, PopupMenu, RegionHandle,
+    ScreenshotSaveTarget, ScreenshotSelectMode, ScreenshotSelectState, ShellLayout, ShellModel,
 };
 
 /// Extra space above and around the Dock buffer reserved for magnification overhang, bounce lift, and tooltips.
@@ -4245,43 +4245,253 @@ pub fn render_notification_toast(
     MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)
 }
 
-/// Rasterizes foreground content for a centered floating OSD capsule (`224x54`) over optical glass.
+/// Computes dynamic logical capsule dimensions `(width, height)` for the active OSD pill.
+pub fn osd_capsule_size(osd: &ActiveOsd, fonts: &mut FontCache) -> (i32, i32) {
+    match &osd.kind {
+        OsdKind::Meter { .. } => (236, 46),
+        OsdKind::Layout { .. } => (156, 44),
+        OsdKind::Workspace { total, .. } => {
+            let lbl_w = fonts.measure_width_bold(&osd.label, 12.5);
+            let dots_w = (*total as f32) * 10.0 + 18.0;
+            let w = (lbl_w + 52.0 + dots_w).ceil() as i32;
+            (w.clamp(168, 288), 42)
+        }
+        OsdKind::Status => {
+            let lbl_w = fonts.measure_width_bold(&osd.label, 12.5);
+            let w = (lbl_w + 54.0).ceil() as i32;
+            (w.clamp(136, 296), 42)
+        }
+    }
+}
+
+fn draw_osd_wave_arc(
+    canvas: &mut Canvas<'_>,
+    cx: f32,
+    cy: f32,
+    radius: f32,
+    half_angle: f32,
+    thickness: f32,
+    color: Color,
+) {
+    let steps = 4usize;
+    for i in 0..steps {
+        let a0 = -half_angle + (2.0 * half_angle) * (i as f32 / steps as f32);
+        let a1 = -half_angle + (2.0 * half_angle) * ((i + 1) as f32 / steps as f32);
+        canvas.draw_line(
+            cx + a0.cos() * radius,
+            cy + a0.sin() * radius,
+            cx + a1.cos() * radius,
+            cy + a1.sin() * radius,
+            thickness,
+            color,
+        );
+    }
+}
+
+fn draw_osd_speaker_icon(
+    canvas: &mut Canvas<'_>,
+    cx: f32,
+    cy: f32,
+    level: f32,
+    muted: bool,
+    color: Color,
+) {
+    let stroke = 1.75_f32;
+    // Hollow outlined speaker body + flared cone
+    let x0 = cx - 9.0;
+    let x1 = cx - 5.2;
+    let x2 = cx - 0.8;
+    canvas.draw_line(x0, cy - 3.4, x0, cy + 3.4, stroke, color);
+    canvas.draw_line(x0, cy - 3.4, x1, cy - 3.4, stroke, color);
+    canvas.draw_line(x0, cy + 3.4, x1, cy + 3.4, stroke, color);
+    canvas.draw_line(x1, cy - 3.4, x2, cy - 7.0, stroke, color);
+    canvas.draw_line(x1, cy + 3.4, x2, cy + 7.0, stroke, color);
+    canvas.draw_line(x2, cy - 7.0, x2, cy + 7.0, stroke, color);
+
+    if muted || level <= 0.005 {
+        canvas.draw_line(cx + 2.4, cy - 3.2, cx + 8.6, cy + 3.2, 1.75, color);
+        canvas.draw_line(cx + 8.6, cy - 3.2, cx + 2.4, cy + 3.2, 1.75, color);
+    } else {
+        draw_osd_wave_arc(canvas, cx - 0.6, cy, 4.4, 0.72, 1.65, color);
+        if level > 0.34 {
+            draw_osd_wave_arc(canvas, cx - 0.6, cy, 7.6, 0.78, 1.65, color);
+        }
+        if level > 0.68 {
+            draw_osd_wave_arc(canvas, cx - 0.6, cy, 10.6, 0.80, 1.6, color);
+        }
+    }
+}
+
+fn draw_osd_brightness_icon(canvas: &mut Canvas<'_>, cx: f32, cy: f32, color: Color) {
+    canvas.stroke_circle(cx, cy, 4.5, 1.7, color);
+    for i in 0..8 {
+        let a = i as f32 * std::f32::consts::FRAC_PI_4;
+        canvas.draw_line(
+            cx + a.cos() * 7.0,
+            cy + a.sin() * 7.0,
+            cx + a.cos() * 9.5,
+            cy + a.sin() * 9.5,
+            1.65,
+            color,
+        );
+    }
+}
+
+/// Rasterizes foreground content for a crystal-glass floating OSD capsule pill.
 pub fn render_osd_capsule(
-    icon: IconKind,
-    label: &str,
-    value: Option<f32>,
+    osd: &ActiveOsd,
+    size: (i32, i32),
     theme: &RageTheme,
     fonts: &mut FontCache,
 ) -> MemoryRenderBuffer {
-    let w = 224_i32;
-    let h = 54_i32;
+    let w = size.0.max(120);
+    let h = size.1.max(36);
     let mut pixels = vec![0u8; (w * h * 4) as usize];
     let mut canvas = Canvas::new(w, h, &mut pixels);
-    let palette = theme.palette();
+    let is_dark = matches!(theme.mode, ThemeMode::Dark);
+    let wf = w as f32;
+    let hf = h as f32;
+    let radius = hf * 0.5;
 
-    draw_glyph_icon(&mut canvas, 28.0, 27.0, 18.0, icon, palette.accent);
-
-    if let Some(val) = value {
-        let pct = (val.clamp(0.0, 1.0) * 100.0).round() as u32;
-        let title = format!("{label}  {pct}%");
-        canvas.draw_text_bold(fonts, &title, 48.0, 23.0, 12.5, palette.text_primary);
-
-        let bar_x = 48.0;
-        let bar_y = 33.0;
-        let bar_w = w as f32 - 64.0;
-        let bar_h = 6.0;
-        let track_col = if matches!(theme.mode, ThemeMode::Dark) {
-            Color::from_rgba8(255, 255, 255, 42)
-        } else {
-            Color::from_rgba8(0, 0, 0, 28)
-        };
-        canvas.fill_rounded_rect(bar_x, bar_y, bar_w, bar_h, 3.0, track_col);
-        let fill_w = (bar_w * val.clamp(0.0, 1.0)).max(if val > 0.0 { 6.0 } else { 0.0 });
-        if fill_w > 0.0 {
-            canvas.fill_rounded_rect(bar_x, bar_y, fill_w, bar_h, 3.0, palette.accent);
-        }
+    let fg_primary = if is_dark {
+        Color::from_rgb_hex(0xFFFFFF)
     } else {
-        canvas.draw_text_bold(fonts, label, 50.0, 31.5, 14.0, palette.text_primary);
+        Color::from_rgb_hex(0x111827)
+    };
+    let fg_muted = if is_dark {
+        Color::from_rgba8(255, 255, 255, 132)
+    } else {
+        Color::from_rgba8(17, 24, 39, 124)
+    };
+
+    // Subtle specular hairline contour inside the capsule edge.
+    let rim_col = if is_dark {
+        Color::from_rgba8(255, 255, 255, 48)
+    } else {
+        Color::from_rgba8(255, 255, 255, 140)
+    };
+    canvas.stroke_rounded_rect(0.75, 0.75, wf - 1.5, hf - 1.5, radius - 0.75, 1.0, rim_col);
+
+    match &osd.kind {
+        OsdKind::Meter {
+            display_value,
+            muted,
+            ..
+        } => {
+            if matches!(osd.icon, IconKind::Brightness) {
+                draw_osd_brightness_icon(&mut canvas, 27.0, hf * 0.5, fg_primary);
+            } else {
+                let icon_col = if *muted { fg_muted } else { fg_primary };
+                draw_osd_speaker_icon(&mut canvas, 27.0, hf * 0.5, *display_value, *muted, icon_col);
+            }
+
+            let bar_x = 52.0_f32;
+            let bar_h = 4.6_f32;
+            let bar_y = (hf - bar_h) * 0.5;
+            let bar_w = (wf - bar_x - 18.0).max(60.0);
+            let seg_count = 16_usize;
+            let gap = 2.0_f32;
+            let seg_w = (bar_w - (seg_count - 1) as f32 * gap) / seg_count as f32;
+            let seg_r = bar_h * 0.5;
+            let inactive_col = if is_dark {
+                Color::from_rgba8(255, 255, 255, 68)
+            } else {
+                Color::from_rgba8(17, 24, 39, 44)
+            };
+            let filled = if *muted {
+                0.0
+            } else {
+                display_value.clamp(0.0, 1.0) * seg_count as f32
+            };
+
+            for i in 0..seg_count {
+                let sx = bar_x + i as f32 * (seg_w + gap);
+                canvas.fill_rounded_rect(sx, bar_y, seg_w, bar_h, seg_r, inactive_col);
+                let frac = (filled - i as f32).clamp(0.0, 1.0);
+                if frac >= 0.99 {
+                    canvas.fill_rounded_rect(sx, bar_y, seg_w, bar_h, seg_r, fg_primary);
+                } else if frac > 0.05 {
+                    let fw = (seg_w * frac).max(bar_h * 0.65);
+                    canvas.fill_rounded_rect(sx, bar_y, fw, bar_h, seg_r, fg_primary);
+                }
+            }
+        }
+        OsdKind::Layout { active_idx, .. } => {
+            draw_glyph_icon(&mut canvas, 24.0, hf * 0.5, 17.0, IconKind::Input, fg_primary);
+
+            let seg_w = 92.0_f32;
+            let seg_h = 28.0_f32;
+            let seg_x = wf - seg_w - 10.0;
+            let seg_y = (hf - seg_h) * 0.5;
+            let seg_rail = if is_dark {
+                Color::from_rgba8(255, 255, 255, 26)
+            } else {
+                Color::from_rgba8(17, 24, 39, 18)
+            };
+            canvas.fill_rounded_rect(seg_x, seg_y, seg_w, seg_h, seg_h * 0.5, seg_rail);
+
+            let half_w = seg_w * 0.5;
+            let thumb_w = half_w - 2.0;
+            let thumb_h = seg_h - 4.0;
+            let thumb_x = if *active_idx == 0 {
+                seg_x + 2.0
+            } else {
+                seg_x + half_w
+            };
+            let thumb_y = seg_y + 2.0;
+            let thumb_bg = if is_dark {
+                Color::from_rgba8(255, 255, 255, 62)
+            } else {
+                Color::from_rgba8(255, 255, 255, 235)
+            };
+            let thumb_rim = if is_dark {
+                Color::from_rgba8(255, 255, 255, 95)
+            } else {
+                Color::from_rgba8(0, 0, 0, 22)
+            };
+            canvas.fill_rounded_rect(thumb_x, thumb_y, thumb_w, thumb_h, thumb_h * 0.5, thumb_bg);
+            canvas.stroke_rounded_rect(thumb_x, thumb_y, thumb_w, thumb_h, thumb_h * 0.5, 0.85, thumb_rim);
+
+            for (i, code) in ["US", "RU"].iter().enumerate() {
+                let tw = fonts.measure_width_bold(code, 12.0);
+                let slot_cx = seg_x + if i == 0 { half_w * 0.5 } else { half_w * 1.5 };
+                let col = if i == *active_idx { fg_primary } else { fg_muted };
+                canvas.draw_text_bold(fonts, code, slot_cx - tw * 0.5, seg_y + 18.2, 12.0, col);
+            }
+        }
+        OsdKind::Workspace { active, total } => {
+            draw_glyph_icon(&mut canvas, 22.0, hf * 0.5, 16.0, IconKind::Desktop, fg_primary);
+
+            canvas.draw_text_bold(fonts, &osd.label, 38.0, hf * 0.5 + 4.3, 12.5, fg_primary);
+
+            let count = (*total).max(1);
+            let active_dot_w = 14.0_f32;
+            let idle_dot_w = 4.6_f32;
+            let gap = 5.0_f32;
+            let total_dots_w = active_dot_w
+                + (count.saturating_sub(1) as f32) * idle_dot_w
+                + (count.saturating_sub(1) as f32) * gap;
+            let mut dx = wf - 14.0 - total_dots_w;
+            let dy = (hf - idle_dot_w) * 0.5;
+            let idle_col = if is_dark {
+                Color::from_rgba8(255, 255, 255, 72)
+            } else {
+                Color::from_rgba8(17, 24, 39, 46)
+            };
+            for i in 0..count {
+                if i == *active {
+                    canvas.fill_rounded_rect(dx, dy, active_dot_w, idle_dot_w, idle_dot_w * 0.5, fg_primary);
+                    dx += active_dot_w + gap;
+                } else {
+                    canvas.fill_circle(dx + idle_dot_w * 0.5, hf * 0.5, idle_dot_w * 0.5, idle_col);
+                    dx += idle_dot_w + gap;
+                }
+            }
+        }
+        OsdKind::Status => {
+            draw_glyph_icon(&mut canvas, 22.0, hf * 0.5, 16.0, osd.icon, fg_primary);
+            canvas.draw_text_bold(fonts, &osd.label, 38.0, hf * 0.5 + 4.3, 12.5, fg_primary);
+        }
     }
 
     MemoryRenderBuffer::from_slice(&pixels, Fourcc::Argb8888, (w, h), 1, Transform::Normal, None)

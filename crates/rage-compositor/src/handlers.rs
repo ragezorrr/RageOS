@@ -3103,7 +3103,8 @@ impl RageState {
             kbd.with_xkb_state(self, |mut xkb| {
                 xkb.cycle_next_layout();
                 if let Ok(guard) = xkb.xkb().lock() {
-                    active_idx = (guard.active_layout().0 as usize) % 2;
+                    let count = guard.layouts().count().max(1);
+                    active_idx = (guard.active_layout().0 as usize) % count;
                 }
             });
         }
@@ -3114,10 +3115,22 @@ impl RageState {
 
     /// Switches directly to the requested XKB layout index (`0` = `US`, `1` = `RU`).
     pub fn set_keyboard_layout_index(&mut self, idx: usize) {
-        let target = idx % 2;
+        let mut target = idx % 2;
         if let Some(kbd) = self.seat.get_keyboard() {
             kbd.with_xkb_state(self, |mut xkb| {
-                xkb.set_layout(smithay::input::keyboard::Layout(target as u32));
+                let num = xkb
+                    .xkb()
+                    .lock()
+                    .ok()
+                    .map(|g| g.layouts().count().max(1))
+                    .unwrap_or(2);
+                let clamped = idx % num;
+                xkb.set_layout(smithay::input::keyboard::Layout(clamped as u32));
+                if let Ok(guard) = xkb.xkb().lock() {
+                    target = (guard.active_layout().0 as usize) % num;
+                } else {
+                    target = clamped;
+                }
             });
         }
         self.keyboard_layout_idx = target;
@@ -3231,19 +3244,19 @@ impl RageState {
                 self.cycle_keyboard_layout();
             }
             CompositorShortcut::VolumeUp => {
-                self.shell.adjust_volume(0.05);
+                self.shell.adjust_volume(1.0 / 16.0);
             }
             CompositorShortcut::VolumeDown => {
-                self.shell.adjust_volume(-0.05);
+                self.shell.adjust_volume(-1.0 / 16.0);
             }
             CompositorShortcut::VolumeMute => {
                 self.shell.toggle_volume_mute();
             }
             CompositorShortcut::BrightnessUp => {
-                self.shell.adjust_brightness(0.08);
+                self.shell.adjust_brightness(1.0 / 16.0);
             }
             CompositorShortcut::BrightnessDown => {
-                self.shell.adjust_brightness(-0.08);
+                self.shell.adjust_brightness(-1.0 / 16.0);
             }
             CompositorShortcut::SnapLeft => {
                 self.snap_focused_window(WindowSnap::Left);
@@ -3571,11 +3584,8 @@ impl RageState {
             let cards = self.build_overview_cards();
             self.shell.refresh_overview(target, counts, cards);
         } else {
-            self.shell.show_osd(
-                rage_ui::IconKind::Maximize,
-                format!("Desktop {}", target + 1),
-                None,
-            );
+            self.shell
+                .show_workspace_osd(target, WORKSPACE_COUNT, false);
         }
         self.shell.mark_backdrop_dirty();
     }
@@ -3600,11 +3610,7 @@ impl RageState {
         self.sync_shell_windows();
         let counts = self.workspace_window_counts();
         self.shell.set_active_workspace(self.active_workspace, counts);
-        self.shell.show_osd(
-            rage_ui::IconKind::Maximize,
-            format!("Moved to Desktop {}", target + 1),
-            None,
-        );
+        self.shell.show_workspace_osd(target, WORKSPACE_COUNT, true);
     }
 
     /// Toggles "Show Desktop": hides mapped windows cleanly or restores the saved set.
@@ -4005,6 +4011,96 @@ pub enum CompositorShortcut {
     SwitchVt(i32),
 }
 
+/// Tracks modifier-only `Alt+Shift` chords so layout switching fires cleanly once on release,
+/// ignores auto-repeats, and aborts whenever another key or modifier (`Alt+Shift+Tab`, `Ctrl+Alt+Shift`) is pressed.
+#[derive(Debug, Default, Clone)]
+pub struct LayoutSwitchTracker {
+    alt_shift_armed: bool,
+    alt_shift_tainted: bool,
+    pressed_keys: std::collections::HashSet<u32>,
+}
+
+fn is_alt_key(sym: Keysym, raw_syms: &[Keysym]) -> bool {
+    let matches_alt = |k: u32| -> bool {
+        let ks: Keysym = k.into();
+        sym == ks || raw_syms.contains(&ks)
+    };
+    matches_alt(keysyms::KEY_Alt_L)
+        || matches_alt(keysyms::KEY_Alt_R)
+        || matches_alt(keysyms::KEY_Meta_L)
+        || matches_alt(keysyms::KEY_Meta_R)
+}
+
+fn is_shift_key(sym: Keysym, raw_syms: &[Keysym]) -> bool {
+    let matches_shift = |k: u32| -> bool {
+        let ks: Keysym = k.into();
+        sym == ks || raw_syms.contains(&ks)
+    };
+    matches_shift(keysyms::KEY_Shift_L) || matches_shift(keysyms::KEY_Shift_R)
+}
+
+impl LayoutSwitchTracker {
+    /// Updates chord state for a key event and returns `(is_repeat, trigger_cycle)`.
+    pub fn process_key(
+        &mut self,
+        raw_keycode: u32,
+        pressed: bool,
+        modifiers: &ModifiersState,
+        sym: Keysym,
+        raw_syms: &[Keysym],
+    ) -> (bool, bool) {
+        let is_mod = is_alt_key(sym, raw_syms) || is_shift_key(sym, raw_syms);
+        if pressed {
+            let is_repeat = !self.pressed_keys.insert(raw_keycode);
+            if is_mod {
+                if modifiers.alt
+                    && modifiers.shift
+                    && !modifiers.ctrl
+                    && !modifiers.logo
+                    && !self.alt_shift_tainted
+                {
+                    self.alt_shift_armed = true;
+                } else if modifiers.ctrl || modifiers.logo {
+                    self.alt_shift_armed = false;
+                    self.alt_shift_tainted = true;
+                }
+            } else {
+                self.alt_shift_armed = false;
+                if modifiers.alt || modifiers.shift {
+                    self.alt_shift_tainted = true;
+                }
+            }
+            (is_repeat, false)
+        } else {
+            self.pressed_keys.remove(&raw_keycode);
+            let mut trigger = false;
+            if self.alt_shift_armed && is_mod && !(modifiers.alt && modifiers.shift) {
+                self.alt_shift_armed = false;
+                self.alt_shift_tainted = true;
+                trigger = true;
+            }
+            if !modifiers.alt && !modifiers.shift {
+                self.alt_shift_armed = false;
+                self.alt_shift_tainted = false;
+            }
+            (false, trigger)
+        }
+    }
+}
+
+/// Returns `true` for global compositor shortcuts allowed to fire repeatedly while held.
+pub fn allows_repeat(shortcut: CompositorShortcut) -> bool {
+    matches!(
+        shortcut,
+        CompositorShortcut::VolumeUp
+            | CompositorShortcut::VolumeDown
+            | CompositorShortcut::BrightnessUp
+            | CompositorShortcut::BrightnessDown
+            | CompositorShortcut::CycleWindow
+            | CompositorShortcut::CycleWindowPrev
+    )
+}
+
 /// Classifies global compositor shortcuts uniformly for both winit and DRM backends.
 /// Checks both `sym` and layout-independent `raw_syms` so shortcuts work on non-Latin (e.g. RU) layouts.
 pub fn classify_shortcut(
@@ -4145,12 +4241,7 @@ pub fn classify_shortcut(
     if modifiers.alt && has(keysyms::KEY_Tab) {
         return Some(CompositorShortcut::CycleWindow);
     }
-    if (modifiers.alt
-        && (has(keysyms::KEY_Shift_L)
-            || has(keysyms::KEY_Shift_R)
-            || has(keysyms::KEY_ISO_Next_Group)))
-        || (modifiers.shift && (has(keysyms::KEY_Alt_L) || has(keysyms::KEY_Alt_R)))
-    {
+    if has(keysyms::KEY_ISO_Next_Group) {
         return Some(CompositorShortcut::CycleLayout);
     }
     None
@@ -4318,6 +4409,170 @@ mod tests {
         assert_eq!(
             classify_shortcut(&mods, keysyms::KEY_Right.into(), &[]),
             Some(CompositorShortcut::WorkspaceNext)
+        );
+    }
+
+    #[test]
+    fn alt_shift_chord_switches_once_on_release_in_either_order() {
+        let mut tracker = LayoutSwitchTracker::default();
+        let alt_code = 64u32;
+        let shift_code = 50u32;
+
+        // 1) Alt down -> Shift down -> Shift repeat -> Shift up (trigger!) -> Alt up (no 2nd trigger)
+        let mut mods = ModifiersState {
+            alt: true,
+            ..ModifiersState::default()
+        };
+        assert_eq!(
+            tracker.process_key(alt_code, true, &mods, keysyms::KEY_Alt_L.into(), &[]),
+            (false, false)
+        );
+
+        mods.shift = true;
+        assert_eq!(
+            tracker.process_key(
+                shift_code,
+                true,
+                &mods,
+                keysyms::KEY_Meta_L.into(),
+                &[keysyms::KEY_Shift_L.into()]
+            ),
+            (false, false)
+        );
+        // Key auto-repeat on held Shift must not trigger and returns is_repeat=true.
+        assert_eq!(
+            tracker.process_key(shift_code, true, &mods, keysyms::KEY_Shift_L.into(), &[]),
+            (true, false)
+        );
+
+        mods.shift = false;
+        assert_eq!(
+            tracker.process_key(shift_code, false, &mods, keysyms::KEY_Shift_L.into(), &[]),
+            (false, true)
+        );
+
+        mods.alt = false;
+        assert_eq!(
+            tracker.process_key(alt_code, false, &mods, keysyms::KEY_Alt_L.into(), &[]),
+            (false, false)
+        );
+
+        // 2) Reverse order: Shift down -> Alt down -> Alt up (trigger!) -> Shift up (no 2nd trigger)
+        mods = ModifiersState {
+            shift: true,
+            ..ModifiersState::default()
+        };
+        assert_eq!(
+            tracker.process_key(shift_code, true, &mods, keysyms::KEY_Shift_L.into(), &[]),
+            (false, false)
+        );
+        mods.alt = true;
+        assert_eq!(
+            tracker.process_key(alt_code, true, &mods, keysyms::KEY_Meta_L.into(), &[keysyms::KEY_Alt_L.into()]),
+            (false, false)
+        );
+        mods.alt = false;
+        assert_eq!(
+            tracker.process_key(alt_code, false, &mods, keysyms::KEY_Alt_L.into(), &[]),
+            (false, true)
+        );
+        mods.shift = false;
+        assert_eq!(
+            tracker.process_key(shift_code, false, &mods, keysyms::KEY_Shift_L.into(), &[]),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn alt_shift_chord_aborts_when_other_key_or_modifier_pressed() {
+        let mut tracker = LayoutSwitchTracker::default();
+        let alt_code = 64u32;
+        let shift_code = 50u32;
+        let tab_code = 23u32;
+
+        // Alt+Shift+Tab (reverse window switcher) must never toggle layout on release.
+        let mut mods = ModifiersState {
+            alt: true,
+            ..ModifiersState::default()
+        };
+        tracker.process_key(alt_code, true, &mods, keysyms::KEY_Alt_L.into(), &[]);
+        mods.shift = true;
+        tracker.process_key(shift_code, true, &mods, keysyms::KEY_Shift_L.into(), &[]);
+        assert_eq!(
+            tracker.process_key(tab_code, true, &mods, keysyms::KEY_ISO_Left_Tab.into(), &[]),
+            (false, false)
+        );
+        tracker.process_key(tab_code, false, &mods, keysyms::KEY_ISO_Left_Tab.into(), &[]);
+        mods.shift = false;
+        assert_eq!(
+            tracker.process_key(shift_code, false, &mods, keysyms::KEY_Shift_L.into(), &[]),
+            (false, false)
+        );
+        mods.alt = false;
+        assert_eq!(
+            tracker.process_key(alt_code, false, &mods, keysyms::KEY_Alt_L.into(), &[]),
+            (false, false)
+        );
+
+        // Ctrl+Alt+Shift or Super+Alt+Shift must abort cleanly.
+        mods = ModifiersState {
+            ctrl: true,
+            alt: true,
+            shift: true,
+            ..ModifiersState::default()
+        };
+        tracker.process_key(alt_code, true, &mods, keysyms::KEY_Alt_L.into(), &[]);
+        tracker.process_key(shift_code, true, &mods, keysyms::KEY_Shift_L.into(), &[]);
+        mods.shift = false;
+        assert_eq!(
+            tracker.process_key(shift_code, false, &mods, keysyms::KEY_Shift_L.into(), &[]),
+            (false, false)
+        );
+        mods.alt = false;
+        mods.ctrl = false;
+        assert_eq!(
+            tracker.process_key(alt_code, false, &mods, keysyms::KEY_Alt_L.into(), &[]),
+            (false, false)
+        );
+
+        // Super+Alt+Shift
+        mods = ModifiersState {
+            logo: true,
+            alt: true,
+            ..ModifiersState::default()
+        };
+        tracker.process_key(alt_code, true, &mods, keysyms::KEY_Alt_L.into(), &[]);
+        mods.shift = true;
+        tracker.process_key(shift_code, true, &mods, keysyms::KEY_Shift_L.into(), &[]);
+        mods.shift = false;
+        assert_eq!(
+            tracker.process_key(shift_code, false, &mods, keysyms::KEY_Shift_L.into(), &[]),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn super_shift_space_classifies_layout_and_blocks_repeat() {
+        let mods = ModifiersState {
+            logo: true,
+            shift: true,
+            ..ModifiersState::default()
+        };
+        assert_eq!(
+            classify_shortcut(&mods, keysyms::KEY_space.into(), &[]),
+            Some(CompositorShortcut::CycleLayout)
+        );
+        assert!(!allows_repeat(CompositorShortcut::CycleLayout));
+        assert!(allows_repeat(CompositorShortcut::VolumeUp));
+
+        // Pressing Alt+Shift itself no longer triggers on key press in classify_shortcut.
+        let alt_shift = ModifiersState {
+            alt: true,
+            ..ModifiersState::default()
+        };
+        assert_eq!(
+            classify_shortcut(&alt_shift, keysyms::KEY_Shift_L.into(), &[]),
+            None
         );
     }
 

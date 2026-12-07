@@ -129,6 +129,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
     let xkb_cfg = XkbConfig {
         layout: "us,ru",
+        options: Some(String::new()),
         ..Default::default()
     };
     let keyboard = state
@@ -208,6 +209,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         OverlayHandled,
                         CommitSwitcher,
                     }
+                    let mut chord_cycle_layout = false;
                     let outcome = keyboard.input::<KeyOutcome, _>(
                         &mut state,
                         event.key_code(),
@@ -215,6 +217,16 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         serial,
                         time,
                         |state, modifiers, handle| {
+                            let (is_repeat, trigger_layout) = state.layout_switch.process_key(
+                                event.key_code().raw(),
+                                pressed,
+                                modifiers,
+                                handle.modified_sym(),
+                                &handle.raw_syms(),
+                            );
+                            if trigger_layout {
+                                chord_cycle_layout = true;
+                            }
                             if !pressed
                                 && state.shell.overlay == ActiveOverlay::WindowSwitcher
                                 && !modifiers.alt
@@ -227,6 +239,9 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                                     handle.modified_sym(),
                                     &handle.raw_syms(),
                                 ) {
+                                    if is_repeat && !crate::handlers::allows_repeat(shortcut) {
+                                        return FilterResult::Intercept(KeyOutcome::OverlayHandled);
+                                    }
                                     if matches!(shortcut, CompositorShortcut::CycleLayout)
                                         || !state.session_locked
                                     {
@@ -257,6 +272,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
                         state.flush_polkit_actions(serial);
                         state.flush_shell_dialog_actions(serial);
                         state.flush_screenshot_selection(serial);
+                    } else if chord_cycle_layout {
+                        state.cycle_keyboard_layout();
                     }
                 }
                 InputEvent::PointerMotionAbsolute { event } => {

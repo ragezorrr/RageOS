@@ -52,7 +52,7 @@ use crate::{
     shaders::{BackdropTextures, BlurPipeline, BlurredGlassElement, ShellShaders},
     shell_ui::{
         compute_dock_mag_layout, compute_notification_body_and_height, format_relative_notif_time,
-        hit_test_region_handle, rasterize_dock_icon_rgba, region_capture_pill_rect,
+        hit_test_region_handle, osd_capsule_size, rasterize_dock_icon_rgba, region_capture_pill_rect,
         render_dock_overlay_buffer_into, render_notification_toast, render_osd_capsule,
         render_overlay_buffer, render_popup_menu_buffer, render_screenshot_dnd_ghost,
         render_screenshot_hud_buffer, render_screenshot_options_buffer,
@@ -208,6 +208,7 @@ pub struct ShellState {
     blur_pipeline: BlurPipeline,
     blur_tex: Option<BackdropTextures>,
     blur_commit: CommitCounter,
+    osd_glass_commit: CommitCounter,
     topbar_id: Id,
     dock_id: Id,
     cc_id: Id,
@@ -570,6 +571,7 @@ impl ShellState {
             blur_pipeline: BlurPipeline::default(),
             blur_tex: None,
             blur_commit: CommitCounter::default(),
+            osd_glass_commit: CommitCounter::default(),
             topbar_id: Id::new(),
             dock_id: Id::new(),
             cc_id: Id::new(),
@@ -1860,10 +1862,57 @@ impl ShellState {
             toasts_changed = true;
         }
         let mut osd_changed = false;
-        if let Some(osd) = &self.osd {
+        let mut osd_animating = false;
+        let mut osd_buf_changed = false;
+        if let Some(osd) = &mut self.osd {
             if now >= osd.expires_at {
                 self.osd = None;
+                self.osd_buf = None;
+                self.osd_shadow_elem = None;
+                self.osd_dirty = false;
                 osd_changed = true;
+                self.osd_glass_commit.increment();
+            } else {
+                if osd.anim_in < 0.999 {
+                    let spring = (1.0 - (-dt / 0.045).exp()).clamp(0.08, 1.0);
+                    osd.anim_in += (1.0 - osd.anim_in) * spring;
+                    if osd.anim_in > 0.995 {
+                        osd.anim_in = 1.0;
+                    }
+                    osd_animating = true;
+                }
+                let rem_ms = osd.expires_at.saturating_duration_since(now).as_secs_f32() * 1000.0;
+                let fade_ms = (osd.fade_out_ms.max(1)) as f32;
+                let exit_t = if rem_ms < fade_ms {
+                    osd_animating = true;
+                    (1.0 - (rem_ms / fade_ms)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let new_alpha = (osd.anim_in * 1.15).clamp(0.0, 1.0) * (1.0 - exit_t * exit_t);
+                let new_y_off = -(1.0 - osd.anim_in) * 8.0 - exit_t * exit_t * 5.0;
+                if (new_alpha - osd.alpha).abs() > 0.002 || (new_y_off - osd.y_offset).abs() > 0.05 {
+                    osd.alpha = new_alpha;
+                    osd.y_offset = new_y_off;
+                    self.osd_glass_commit.increment();
+                    osd_animating = true;
+                }
+                if let OsdKind::Meter {
+                    value,
+                    display_value,
+                    ..
+                } = &mut osd.kind
+                {
+                    if (*value - *display_value).abs() > 0.002 {
+                        let fill_alpha = (1.0 - (-dt / 0.045).exp()).clamp(0.12, 1.0);
+                        *display_value += (*value - *display_value) * fill_alpha;
+                        if (*value - *display_value).abs() <= 0.002 {
+                            *display_value = *value;
+                        }
+                        osd_buf_changed = true;
+                        osd_animating = true;
+                    }
+                }
             }
         }
 
@@ -2131,7 +2180,7 @@ impl ShellState {
         if toasts_changed {
             self.toasts_dirty = true;
         }
-        if osd_changed {
+        if osd_changed || osd_buf_changed {
             self.osd_dirty = true;
         }
         dock_changed
@@ -2141,6 +2190,8 @@ impl ShellState {
             || overlay_changed
             || toasts_changed
             || osd_changed
+            || osd_animating
+            || osd_buf_changed
             || preview_changed
             || screenshot_countdown_active
             || apps_changed
@@ -2437,11 +2488,30 @@ impl ShellState {
     }
 
     fn osd_rect(&self) -> Rect {
-        let ow = 224.0;
-        let oh = 54.0;
-        let ox = ((self.output_size.w as f32 - ow) * 0.5).max(12.0);
-        let oy = (self.layout.dock.loc.y as f32 - oh - 46.0)
-            .max(self.layout.topbar.size.h as f32 + 16.0);
+        let (ow, oh) = self
+            .osd
+            .as_ref()
+            .map(|o| (o.size.0 as f32, o.size.1 as f32))
+            .unwrap_or((236.0, 46.0));
+        let oy = self.layout.topbar.size.h as f32 + 10.0;
+        let max_x = (self.output_size.w as f32 - ow - 14.0).max(12.0);
+        let ox = if let Some(osd) = &self.osd {
+            match osd.kind {
+                OsdKind::Layout { .. } => self
+                    .topbar_regions
+                    .as_ref()
+                    .map(|reg| (reg.kbd_btn.x + reg.kbd_btn.w * 0.5 - ow * 0.5).clamp(12.0, max_x))
+                    .unwrap_or(max_x),
+                OsdKind::Meter { .. } => self
+                    .topbar_regions
+                    .as_ref()
+                    .map(|reg| (reg.cc_icon.x + reg.cc_icon.w * 0.5 - ow * 0.5).clamp(12.0, max_x))
+                    .unwrap_or(max_x),
+                OsdKind::Workspace { .. } | OsdKind::Status => max_x,
+            }
+        } else {
+            max_x
+        };
         Rect::new(ox, oy, ow, oh)
     }
 
@@ -2597,7 +2667,9 @@ impl ShellState {
         {
             max_wait = max_wait.min(Duration::from_millis(80));
         }
-        if self.osd.is_some()
+        if self.osd.as_ref().is_some_and(|o| o.is_animating(Instant::now())) {
+            max_wait = max_wait.min(Duration::from_millis(16));
+        } else if self.osd.is_some()
             || self.screenshot_preview.is_some()
             || !self.toasts.is_empty()
             || !self.dock_bounces.is_empty()
@@ -2627,7 +2699,7 @@ impl ShellState {
             }
         }
         if self.overlay != ActiveOverlay::LockScreen {
-            self.show_osd(IconKind::Settings, format!("Layout: {lbl}"), None);
+            self.show_layout_osd(&lbl);
         }
     }
 
@@ -2666,14 +2738,133 @@ impl ShellState {
         self.ui_dirty = true;
     }
 
-    pub fn show_osd(&mut self, icon: IconKind, label: impl Into<String>, value: Option<f32>) {
-        self.osd = Some(ActiveOsd {
+    fn volume_icon(level: f32, muted: bool) -> IconKind {
+        if muted || level <= 0.005 {
+            IconKind::VolumeMuted
+        } else if level <= 0.34 {
+            IconKind::VolumeLow
+        } else if level <= 0.67 {
+            IconKind::VolumeMedium
+        } else {
+            IconKind::Volume
+        }
+    }
+
+    fn push_osd(&mut self, icon: IconKind, label: String, mut kind: OsdKind, duration_ms: u64) {
+        let (anim_in, alpha, y_offset) = if let Some(prev) = &self.osd {
+            if let (
+                OsdKind::Meter {
+                    display_value: prev_disp,
+                    ..
+                },
+                OsdKind::Meter {
+                    display_value: new_disp,
+                    ..
+                },
+            ) = (&prev.kind, &mut kind)
+            {
+                let prev_is_vol = matches!(
+                    prev.icon,
+                    IconKind::Volume | IconKind::VolumeLow | IconKind::VolumeMedium | IconKind::VolumeMuted
+                );
+                let next_is_vol = matches!(
+                    icon,
+                    IconKind::Volume | IconKind::VolumeLow | IconKind::VolumeMedium | IconKind::VolumeMuted
+                );
+                if (prev_is_vol && next_is_vol) || (prev.icon == icon) {
+                    *new_disp = *prev_disp;
+                }
+            }
+            (prev.anim_in, prev.alpha, prev.y_offset)
+        } else {
+            (0.0, 0.0, -8.0)
+        };
+        let mut osd = ActiveOsd {
             icon,
-            label: label.into(),
-            value,
-            expires_at: Instant::now() + Duration::from_millis(1800),
-        });
+            label,
+            kind,
+            size: (224, 50),
+            anim_in,
+            alpha,
+            y_offset,
+            fade_out_ms: 220,
+            expires_at: Instant::now() + Duration::from_millis(duration_ms),
+        };
+        osd.size = osd_capsule_size(&osd, &mut self.fonts);
+        self.osd = Some(osd);
         self.osd_dirty = true;
+        self.osd_glass_commit.increment();
+    }
+
+    pub fn show_osd(&mut self, icon: IconKind, label: impl Into<String>, value: Option<f32>) {
+        let (kind, dur) = match value {
+            Some(v) => {
+                let c = v.clamp(0.0, 1.0);
+                (
+                    OsdKind::Meter {
+                        value: c,
+                        display_value: c,
+                        muted: c <= 0.001,
+                    },
+                    1650,
+                )
+            }
+            None => (OsdKind::Status, 1450),
+        };
+        self.push_osd(icon, label.into(), kind, dur);
+    }
+
+    pub fn show_meter_osd(
+        &mut self,
+        icon: IconKind,
+        label: impl Into<String>,
+        value: f32,
+        muted: bool,
+    ) {
+        let v = value.clamp(0.0, 1.0);
+        self.push_osd(
+            icon,
+            label.into(),
+            OsdKind::Meter {
+                value: v,
+                display_value: v,
+                muted,
+            },
+            1650,
+        );
+    }
+
+    pub fn show_layout_osd(&mut self, code: &str) {
+        let active_idx = if code.eq_ignore_ascii_case("RU") { 1 } else { 0 };
+        let name = if active_idx == 1 { "Russian" } else { "English" };
+        let upper = code.to_uppercase();
+        self.push_osd(
+            IconKind::Input,
+            name.to_string(),
+            OsdKind::Layout {
+                active_idx,
+                code: upper,
+                name: name.to_string(),
+            },
+            1450,
+        );
+    }
+
+    pub fn show_workspace_osd(&mut self, active: usize, total: usize, moved: bool) {
+        let label = if moved {
+            format!("Moved to Desktop {}", active + 1)
+        } else {
+            format!("Desktop {}", active + 1)
+        };
+        self.push_osd(
+            IconKind::Desktop,
+            label,
+            OsdKind::Workspace {
+                active,
+                total: total.max(1),
+            },
+            1350,
+        );
     }
 
     pub fn adjust_volume(&mut self, delta: f32) {
@@ -2684,7 +2875,8 @@ impl ShellState {
         if self.overlay == ActiveOverlay::ControlCenter {
             self.overlay_dirty = true;
         }
-        self.show_osd(IconKind::Volume, "Volume", Some(next));
+        let muted = next <= 0.005;
+        self.show_meter_osd(Self::volume_icon(next, muted), "Volume", next, muted);
     }
 
     pub fn toggle_volume_mute(&mut self) {
@@ -2700,8 +2892,7 @@ impl ShellState {
         if self.overlay == ActiveOverlay::ControlCenter {
             self.overlay_dirty = true;
         }
-        let lbl = if muting { "Muted" } else { "Volume" };
-        self.show_osd(IconKind::Volume, lbl, Some(next));
+        self.show_meter_osd(Self::volume_icon(next, muting), "Volume", next, muting);
     }
 
     pub fn adjust_brightness(&mut self, delta: f32) {
@@ -2713,7 +2904,7 @@ impl ShellState {
         if self.overlay == ActiveOverlay::ControlCenter {
             self.overlay_dirty = true;
         }
-        self.show_osd(IconKind::Brightness, "Brightness", Some(next));
+        self.show_meter_osd(IconKind::Brightness, "Brightness", next, false);
     }
 
     /// Convenience test helper pushing a notification with default hints.
@@ -3770,6 +3961,7 @@ impl ShellState {
         self.osd_dirty = true;
         self.backdrop_dirty = true;
         self.blur_commit.increment();
+        self.osd_glass_commit.increment();
 
         let other_names: Vec<String> = self
             .outputs
@@ -3830,6 +4022,7 @@ impl ShellState {
                         glass_params: [0.0, 0.0, 1.15, 0.0],
                         lens_params: [1.0, 1.0, 1.0, 0.0],
                         pointer_local: [0.0; 4],
+                        alpha: 1.0,
                     }));
                 }
                 return view.lock_elem.clone().map(ShellRenderElement::Glass);
@@ -3850,6 +4043,7 @@ impl ShellState {
                 glass_params: [0.0, 0.0, 1.15, 0.0],
                 lens_params: [1.0, 1.0, 1.0, 0.0],
                 pointer_local: [0.0; 4],
+                alpha: 1.0,
             }));
         }
         self.lock_elem.clone().map(ShellRenderElement::Glass)
@@ -7750,8 +7944,9 @@ impl ShellState {
 
         if self.osd_dirty {
             self.osd_buf = if let Some(osd) = &self.osd {
+                let sz = osd.size;
                 let r = self.osd_rect();
-                let buf = render_osd_capsule(osd.icon, &osd.label, osd.value, theme, &mut self.fonts);
+                let buf = render_osd_capsule(osd, sz, theme, &mut self.fonts);
                 Some((r, buf))
             } else {
                 None
@@ -7811,6 +8006,38 @@ impl ShellState {
         tier: BackdropTier,
         fallback: Option<&PixelShaderElement>,
     ) -> Option<ShellRenderElement> {
+        self.make_frosted_panel_ext(
+            id,
+            area,
+            bg_color,
+            border_color,
+            radius,
+            border_width,
+            glass_params,
+            lens_params,
+            tier,
+            fallback,
+            1.0,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_frosted_panel_ext(
+        &self,
+        id: Id,
+        area: Rectangle<i32, Logical>,
+        bg_color: [f32; 4],
+        border_color: [f32; 4],
+        radius: f32,
+        border_width: f32,
+        glass_params: [f32; 4],
+        lens_params: [f32; 4],
+        tier: BackdropTier,
+        fallback: Option<&PixelShaderElement>,
+        alpha: f32,
+        custom_commit: Option<CommitCounter>,
+    ) -> Option<ShellRenderElement> {
         let (eff_bg, eff_glass, eff_lens) = if self.model.reduce_transparency {
             (
                 [bg_color[0], bg_color[1], bg_color[2], bg_color[3].max(0.86)],
@@ -7851,7 +8078,7 @@ impl ShellState {
             };
             return Some(ShellRenderElement::Frosted(BlurredGlassElement {
                 id,
-                commit: self.blur_commit,
+                commit: custom_commit.unwrap_or(self.blur_commit),
                 area,
                 output_size: self.output_size,
                 tex: tex.clone(),
@@ -7863,6 +8090,7 @@ impl ShellState {
                 glass_params: eff_glass,
                 lens_params: eff_lens,
                 pointer_local,
+                alpha: alpha.clamp(0.0, 1.0),
             }));
         }
         fallback.cloned().map(ShellRenderElement::Glass)
@@ -7905,7 +8133,9 @@ impl ShellState {
         let cc_optics = [16.0_f32, 24.0, 1.58, 1.12];
         let popup_tint = if is_dark { [0.11, 0.12, 0.15, 0.44] } else { [1.0, 1.0, 1.0, 0.72] };
         let popup_optics = [14.0_f32, 20.0, 1.52, 1.08];
-        let osd_tint = if is_dark { [0.11, 0.12, 0.15, 0.42] } else { [0.96, 0.97, 0.99, 0.36] };
+        let osd_tint = if is_dark { [0.12, 0.13, 0.16, 0.24] } else { [0.98, 0.99, 1.0, 0.22] };
+        let osd_optics = [16.0_f32, 26.0, 1.78, 1.32];
+        let osd_lens = [1.06_f32, 1.24, 1.42, 0.45];
         let toast_tint = if is_dark { [0.13, 0.14, 0.17, 0.42] } else { [0.98, 0.99, 1.0, 0.38] };
         let panel_optics = [16.0_f32, 22.0, 1.55, 1.10];
         let panel_lens = [1.04_f32, 1.10, 1.24, 0.30];
@@ -8182,48 +8412,55 @@ impl ShellState {
             }
         }
 
-        // Floating OSD Capsule (foreground over translucent glass + drop shadow)
-        if let Some((rect, buf)) = &self.osd_buf {
-            let osd_rect_i = Rectangle::new(
-                (rect.x.round() as i32, rect.y.round() as i32).into(),
-                (rect.w.round() as i32, rect.h.round() as i32).into(),
-            );
-            if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
-                renderer,
-                phys_pt(rect.x as f64, rect.y as f64),
-                buf,
-                None,
-                None,
-                None,
-                Kind::Unspecified,
-            ) {
-                out.push(ShellRenderElement::Ui(elem));
-            }
-            if let Some(el) = self.make_frosted_panel(
-                self.osd_id.clone(),
-                osd_rect_i,
-                osd_tint,
-                no_border,
-                16.0,
-                0.0,
-                panel_optics,
-                panel_lens,
-                BackdropTier::Medium,
-                None,
-            ) {
-                out.push(el);
-            }
-            if let Some(sh_prog) = self.shaders.as_ref().map(|s| s.drop_shadow.clone()) {
-                let sh = sync_cached_shadow(
-                    &mut self.osd_shadow_elem,
-                    &sh_prog,
-                    expand_rect(osd_rect_i, 14, 4),
-                    16.0,
-                    14.0,
-                    if is_dark { 0.36_f32 } else { 0.24_f32 },
-                    0.65_f32,
+        // Floating OSD Capsule (foreground over translucent crystal glass + drop shadow)
+        if let (Some(osd), Some((rect, buf))) = (&self.osd, &self.osd_buf) {
+            let alpha = osd.alpha.clamp(0.0, 1.0);
+            if alpha > 0.005 {
+                let ry = rect.y + osd.y_offset;
+                let radius = rect.h * 0.5;
+                let osd_rect_i = Rectangle::new(
+                    (rect.x.round() as i32, ry.round() as i32).into(),
+                    (rect.w.round() as i32, rect.h.round() as i32).into(),
                 );
-                out.push(ShellRenderElement::Glass(sh));
+                if let Ok(elem) = MemoryRenderBufferRenderElement::from_buffer(
+                    renderer,
+                    phys_pt(rect.x as f64, ry as f64),
+                    buf,
+                    Some(alpha),
+                    None,
+                    None,
+                    Kind::Unspecified,
+                ) {
+                    out.push(ShellRenderElement::Ui(elem));
+                }
+                if let Some(el) = self.make_frosted_panel_ext(
+                    self.osd_id.clone(),
+                    osd_rect_i,
+                    osd_tint,
+                    no_border,
+                    radius,
+                    0.0,
+                    osd_optics,
+                    osd_lens,
+                    BackdropTier::Clear,
+                    None,
+                    alpha,
+                    Some(self.osd_glass_commit),
+                ) {
+                    out.push(el);
+                }
+                if let Some(sh_prog) = self.shaders.as_ref().map(|s| s.drop_shadow.clone()) {
+                    let sh = sync_cached_shadow(
+                        &mut self.osd_shadow_elem,
+                        &sh_prog,
+                        expand_rect(osd_rect_i, 16, 5),
+                        radius,
+                        16.0,
+                        (if is_dark { 0.44_f32 } else { 0.22_f32 }) * alpha,
+                        0.62_f32,
+                    );
+                    out.push(ShellRenderElement::Glass(sh));
+                }
             }
         }
 

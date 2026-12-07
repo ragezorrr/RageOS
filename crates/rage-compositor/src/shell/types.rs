@@ -963,12 +963,57 @@ pub(super) fn rects_overlap(a: Rectangle<i32, Logical>, b: Rectangle<i32, Logica
 }
 
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum OsdKind {
+    Meter {
+        value: f32,
+        display_value: f32,
+        muted: bool,
+    },
+    Layout {
+        active_idx: usize,
+        code: String,
+        name: String,
+    },
+    Workspace {
+        active: usize,
+        total: usize,
+    },
+    Status,
+}
+
 #[derive(Debug, Clone)]
 pub struct ActiveOsd {
     pub icon: IconKind,
     pub label: String,
-    pub value: Option<f32>,
+    pub kind: OsdKind,
+    pub size: (i32, i32),
+    pub anim_in: f32,
+    pub alpha: f32,
+    pub y_offset: f32,
+    pub fade_out_ms: u64,
     pub expires_at: Instant,
+}
+
+impl ActiveOsd {
+    pub fn is_animating(&self, now: Instant) -> bool {
+        if self.anim_in < 0.995 {
+            return true;
+        }
+        let rem_ms = self.expires_at.saturating_duration_since(now).as_secs_f32() * 1000.0;
+        if rem_ms <= self.fade_out_ms as f32 + 16.0 {
+            return true;
+        }
+        if let OsdKind::Meter {
+            value,
+            display_value,
+            ..
+        } = self.kind
+        {
+            return (value - display_value).abs() > 0.002;
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

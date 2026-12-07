@@ -651,8 +651,52 @@ pub fn draw_glyph_icon(
                 (cx + r * 0.15, cy + r * 0.65),
                 color,
             );
-            canvas.draw_line(cx + r * 0.48, cy - r * 0.38, cx + r * 0.65, cy, 1.5, color);
-            canvas.draw_line(cx + r * 0.65, cy, cx + r * 0.48, cy + r * 0.38, 1.5, color);
+            canvas.draw_line(cx + r * 0.42, cy - r * 0.32, cx + r * 0.56, cy, 1.45, color);
+            canvas.draw_line(cx + r * 0.56, cy, cx + r * 0.42, cy + r * 0.32, 1.45, color);
+            canvas.draw_line(cx + r * 0.68, cy - r * 0.56, cx + r * 0.88, cy, 1.45, color);
+            canvas.draw_line(cx + r * 0.88, cy, cx + r * 0.68, cy + r * 0.56, 1.45, color);
+        }
+        IconKind::VolumeLow | IconKind::VolumeMedium => {
+            canvas.fill_rounded_rect(cx - r * 0.75, cy - r * 0.28, r * 0.42, r * 0.56, 1.2, color);
+            canvas.fill_triangle(
+                (cx - r * 0.45, cy),
+                (cx + r * 0.15, cy - r * 0.65),
+                (cx + r * 0.15, cy + r * 0.65),
+                color,
+            );
+            canvas.draw_line(cx + r * 0.42, cy - r * 0.30, cx + r * 0.56, cy, 1.45, color);
+            canvas.draw_line(cx + r * 0.56, cy, cx + r * 0.42, cy + r * 0.30, 1.45, color);
+            if matches!(kind, IconKind::VolumeMedium) {
+                canvas.draw_line(cx + r * 0.64, cy - r * 0.44, cx + r * 0.80, cy, 1.4, color);
+                canvas.draw_line(cx + r * 0.80, cy, cx + r * 0.64, cy + r * 0.44, 1.4, color);
+            }
+        }
+        IconKind::VolumeMuted => {
+            canvas.fill_rounded_rect(cx - r * 0.78, cy - r * 0.28, r * 0.40, r * 0.56, 1.2, color);
+            canvas.fill_triangle(
+                (cx - r * 0.48, cy),
+                (cx + r * 0.10, cy - r * 0.62),
+                (cx + r * 0.10, cy + r * 0.62),
+                color,
+            );
+            canvas.draw_line(cx + r * 0.36, cy - r * 0.30, cx + r * 0.84, cy + r * 0.30, 1.5, color);
+            canvas.draw_line(cx + r * 0.84, cy - r * 0.30, cx + r * 0.36, cy + r * 0.30, 1.5, color);
+        }
+        IconKind::Input => {
+            canvas.stroke_rounded_rect(cx - r * 0.86, cy - r * 0.54, r * 1.72, r * 1.08, 2.2, 1.35, color);
+            let dot_r = (r * 0.085).clamp(0.75, 1.2);
+            for gx in [-0.52_f32, -0.17, 0.17, 0.52] {
+                canvas.fill_circle(cx + gx * r, cy - r * 0.20, dot_r, color);
+            }
+            for gx in [-0.42_f32, 0.0, 0.42] {
+                canvas.fill_circle(cx + gx * r, cy + r * 0.04, dot_r, color);
+            }
+            canvas.draw_line(cx - r * 0.44, cy + r * 0.30, cx + r * 0.44, cy + r * 0.30, 1.35, color);
+        }
+        IconKind::Info => {
+            canvas.stroke_circle(cx, cy, r * 0.76, 1.4, color);
+            canvas.fill_circle(cx, cy - r * 0.34, (r * 0.10).clamp(0.9, 1.4), color);
+            canvas.draw_line(cx, cy - r * 0.06, cx, cy + r * 0.40, 1.5, color);
         }
         IconKind::Brightness => {
             canvas.fill_circle(cx, cy, r * 0.42, color);

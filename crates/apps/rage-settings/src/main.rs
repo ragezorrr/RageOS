@@ -2232,6 +2232,10 @@ impl RageApp for SettingsApp {
         self.bg_pending > 0 || self.wp_picker_rx.is_some()
     }
 
+    fn on_keyboard_layout(&mut self, layout_idx: u32) {
+        self.kbd_layout_idx = (layout_idx as usize) % 2;
+    }
+
     fn poll_background(&mut self) -> bool {
         let mut changed = self.drain_bg_updates();
         if let Some(rx) = self.wp_picker_rx.take() {

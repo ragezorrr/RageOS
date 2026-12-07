@@ -556,6 +556,7 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut state = RageState::new(dh.clone(), &seat_name);
     let xkb_cfg = smithay::input::keyboard::XkbConfig {
         layout: "us,ru",
+        options: Some(String::new()),
         ..Default::default()
     };
     let keyboard = state
@@ -1495,6 +1496,7 @@ fn handle_input(
                 OverlayHandled,
                 CommitSwitcher,
             }
+            let mut chord_cycle_layout = false;
             let act = keyboard.input::<DrmKeyOutcome, _>(
                 state,
                 event.key_code(),
@@ -1502,6 +1504,16 @@ fn handle_input(
                 serial,
                 event.time_msec(),
                 |state, mods, handle| {
+                    let (is_repeat, trigger_layout) = state.layout_switch.process_key(
+                        event.key_code().raw(),
+                        pressed,
+                        mods,
+                        handle.modified_sym(),
+                        &handle.raw_syms(),
+                    );
+                    if trigger_layout {
+                        chord_cycle_layout = true;
+                    }
                     if !pressed
                         && state.shell.overlay == ActiveOverlay::WindowSwitcher
                         && !mods.alt
@@ -1514,6 +1526,9 @@ fn handle_input(
                             handle.modified_sym(),
                             &handle.raw_syms(),
                         ) {
+                            if is_repeat && !crate::handlers::allows_repeat(shortcut) {
+                                return FilterResult::Intercept(DrmKeyOutcome::OverlayHandled);
+                            }
                             if matches!(
                                 shortcut,
                                 crate::handlers::CompositorShortcut::SwitchVt(_)
@@ -1551,6 +1566,7 @@ fn handle_input(
                 Some(DrmKeyOutcome::CommitSwitcher) => {
                     state.commit_window_switcher(serial);
                 }
+                None if chord_cycle_layout => state.cycle_keyboard_layout(),
                 None => {}
             }
         }

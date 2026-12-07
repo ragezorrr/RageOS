@@ -1958,3 +1958,70 @@ use super::workers::parse_nmcli_wifi_list;
         assert!(shell.handle_pointer_release(&mut theme).is_none());
         assert!(!shell.is_app_pinned("rage-store"));
     }
+
+    #[test]
+    fn osd_layout_workspace_and_meter_sizes_and_animations() {
+        let theme = RageTheme::default();
+        let mut shell = ShellState::new(&theme);
+        shell.refresh_ui_buffers(&theme);
+
+        // Layout OSD anchored beneath TopBar layout pill
+        shell.set_keyboard_layout("RU");
+        let osd_layout = shell.osd.clone().expect("layout OSD active");
+        assert_eq!(osd_layout.size, (156, 44));
+        assert!(matches!(
+            osd_layout.kind,
+            OsdKind::Layout {
+                active_idx: 1,
+                ..
+            }
+        ));
+        let layout_rect = shell.osd_rect();
+        assert_eq!(layout_rect.y, shell.layout.topbar.size.h as f32 + 10.0);
+        shell.refresh_ui_buffers(&theme);
+        assert!(shell.osd_buf.is_some());
+
+        // Workspace OSD
+        shell.show_workspace_osd(2, 4, false);
+        let osd_ws = shell.osd.clone().expect("workspace OSD active");
+        assert_eq!(osd_ws.size.1, 42);
+        assert!(matches!(
+            osd_ws.kind,
+            OsdKind::Workspace {
+                active: 2,
+                total: 4
+            }
+        ));
+        shell.refresh_ui_buffers(&theme);
+        assert!(shell.osd_buf.is_some());
+
+        // Meter OSD (volume step + mute + smooth animation)
+        shell.adjust_volume(1.0 / 16.0);
+        let osd_vol = shell.osd.clone().expect("volume OSD active");
+        assert_eq!(osd_vol.size, (236, 46));
+        assert!(matches!(osd_vol.kind, OsdKind::Meter { muted: false, .. }));
+        assert_eq!(shell.osd_rect().y, shell.layout.topbar.size.h as f32 + 10.0);
+        shell.refresh_ui_buffers(&theme);
+        assert!(shell.osd_buf.is_some());
+
+        // Tick animations drives spring-in alpha and downward y_offset toward 0.0
+        std::thread::sleep(Duration::from_millis(12));
+        assert!(shell.tick_animations());
+        let after_tick = shell.osd.as_ref().expect("still visible");
+        assert!(after_tick.alpha > 0.0);
+        assert!(after_tick.y_offset > -8.0);
+
+        // Mute switches icon to VolumeMuted and muted=true
+        shell.toggle_volume_mute();
+        let osd_mute = shell.osd.as_ref().expect("mute OSD active");
+        assert_eq!(osd_mute.icon, IconKind::VolumeMuted);
+        assert!(matches!(osd_mute.kind, OsdKind::Meter { muted: true, .. }));
+
+        // Expiring cleans up OSD and cached buffer cleanly
+        if let Some(o) = &mut shell.osd {
+            o.expires_at = Instant::now() - Duration::from_millis(10);
+        }
+        assert!(shell.tick_animations());
+        assert!(shell.osd.is_none());
+        assert!(shell.osd_buf.is_none());
+    }

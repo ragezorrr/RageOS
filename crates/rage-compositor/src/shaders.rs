@@ -935,6 +935,7 @@ pub struct BlurredGlassElement {
     pub glass_params: [f32; 4],
     pub lens_params: [f32; 4],
     pub pointer_local: [f32; 4],
+    pub alpha: f32,
 }
 
 impl Element for BlurredGlassElement {
@@ -1006,7 +1007,7 @@ impl RenderElement<GlesRenderer> for BlurredGlassElement {
             damage,
             opaque_regions,
             Transform::Normal,
-            1.0,
+            self.alpha.clamp(0.0, 1.0),
             Some(&self.program),
             &[
                 Uniform::new("u_uv_rect", uv_rect),
