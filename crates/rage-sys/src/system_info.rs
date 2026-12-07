@@ -591,6 +591,15 @@ pub struct MountedVolume {
     pub removable: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnmountedVolume {
+    pub label: String,
+    pub device: String,
+    pub fs_type: String,
+    pub size_bytes: u64,
+    pub removable: bool,
+}
+
 /// Decodes octal escape sequences produced in `/proc/mounts` (e.g. `\040` -> `' '`).
 pub fn unescape_proc_mount_path(raw: &str) -> String {
     let bytes = raw.as_bytes();
@@ -749,6 +758,170 @@ pub fn unmount_volume(mount: &Path, device: &str) -> Result<(), String> {
             format!("Cannot unmount {}", mount.display())
         } else {
             msg
+        })
+    }
+}
+
+fn parse_lsblk_kv_line(line: &str) -> HashMap<&str, String> {
+    let mut map = HashMap::new();
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let k_start = i;
+        while i < bytes.len() && bytes[i] != b'=' {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let key = &line[k_start..i];
+        i += 1; // skip '='
+        if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut val = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let next = bytes[i + 1];
+                    if next == b'"' || next == b'\\' {
+                        val.push(next as char);
+                        i += 2;
+                        continue;
+                    }
+                }
+                if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                }
+                val.push(bytes[i] as char);
+                i += 1;
+            }
+            map.insert(key, val);
+        } else {
+            let v_start = i;
+            while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            map.insert(key, line[v_start..i].to_string());
+        }
+    }
+    map
+}
+
+/// Parses `lsblk -P -b -o NAME,PATH,LABEL,FSTYPE,MOUNTPOINT,RM,SIZE,TYPE` output into unmounted user volumes.
+pub fn parse_lsblk_unmounted(raw: &str) -> Vec<UnmountedVolume> {
+    let mut out = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let kv = parse_lsblk_kv_line(trimmed);
+        let dev_type = kv.get("TYPE").map(|s| s.as_str()).unwrap_or("");
+        let removable = kv.get("RM").is_some_and(|s| s == "1");
+        if dev_type != "part" && !(removable && dev_type == "disk") {
+            continue;
+        }
+        let mountpoint = kv.get("MOUNTPOINT").map(|s| s.trim()).unwrap_or("");
+        if !mountpoint.is_empty() {
+            continue;
+        }
+        let fs_type = kv.get("FSTYPE").map(|s| s.trim()).unwrap_or("");
+        if !is_user_volume_fs(fs_type) {
+            continue;
+        }
+        let device = kv
+            .get("PATH")
+            .filter(|s| !s.is_empty())
+            .cloned()
+            .or_else(|| kv.get("NAME").map(|n| format!("/dev/{n}")))
+            .unwrap_or_default();
+        if device.is_empty() {
+            continue;
+        }
+        let label = kv
+            .get("LABEL")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| {
+                Path::new(&device)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or(&device)
+                    .to_string()
+            });
+        let size_bytes = kv
+            .get("SIZE")
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        out.push(UnmountedVolume {
+            label,
+            device,
+            fs_type: fs_type.to_string(),
+            size_bytes,
+            removable,
+        });
+    }
+    out.sort_by(|a, b| {
+        b.removable
+            .cmp(&a.removable)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+    });
+    out
+}
+
+/// Scans unmounted filesystems (external drives, internal partitions) via `lsblk`.
+pub fn scan_unmounted_volumes() -> Vec<UnmountedVolume> {
+    let Ok(out) = Command::new("lsblk")
+        .args([
+            "-P",
+            "-b",
+            "-o",
+            "NAME,PATH,LABEL,FSTYPE,MOUNTPOINT,RM,SIZE,TYPE",
+        ])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_lsblk_unmounted(&String::from_utf8_lossy(&out.stdout))
+}
+
+/// Extracts the mounted directory path from `udisksctl mount -b ...` stdout (`Mounted /dev/... at /run/media/...`).
+pub fn parse_udisksctl_mount_output(stdout: &str) -> Option<PathBuf> {
+    let (_, after) = stdout.split_once(" at ")?;
+    let trimmed = after.trim().trim_end_matches('.');
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(trimmed))
+    }
+}
+
+/// Mounts an unmounted block device via `udisksctl mount -b` and returns its mountpoint.
+pub fn mount_volume(device: &str) -> Result<PathBuf, String> {
+    if !device.starts_with("/dev/") {
+        return Err(format!("Invalid block device path: {device}"));
+    }
+    let out = Command::new("udisksctl")
+        .args(["mount", "-b", device])
+        .output()
+        .map_err(|e| format!("udisksctl failed: {e}"))?;
+    if out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        parse_udisksctl_mount_output(&stdout).ok_or_else(|| {
+            format!("Mounted {device}, but could not parse mountpoint from output")
+        })
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        Err(if err.is_empty() {
+            format!("Cannot mount {device}")
+        } else {
+            err
         })
     }
 }
@@ -933,5 +1106,34 @@ tmpfs /tmp tmpfs rw 0 0
         }
         let ifaces = scan_net_interfaces_native();
         assert!(ifaces.iter().all(|i| i.name != "lo"));
+    }
+
+    #[test]
+    fn parses_lsblk_unmounted_volumes_and_skips_mounted_or_swap() {
+        let sample = concat!(
+            "NAME=\"nvme0n1p1\" PATH=\"/dev/nvme0n1p1\" LABEL=\"EFI\" FSTYPE=\"vfat\" MOUNTPOINT=\"/boot/efi\" RM=\"0\" SIZE=\"536870912\" TYPE=\"part\"\n",
+            "NAME=\"nvme0n1p2\" PATH=\"/dev/nvme0n1p2\" LABEL=\"\" FSTYPE=\"swap\" MOUNTPOINT=\"\" RM=\"0\" SIZE=\"8589934592\" TYPE=\"part\"\n",
+            "NAME=\"sda1\" PATH=\"/dev/sda1\" LABEL=\"Games SSD\" FSTYPE=\"ext4\" MOUNTPOINT=\"\" RM=\"0\" SIZE=\"1000204886016\" TYPE=\"part\"\n",
+            "NAME=\"sdb1\" PATH=\"/dev/sdb1\" LABEL=\"Flash Drive\" FSTYPE=\"exfat\" MOUNTPOINT=\"\" RM=\"1\" SIZE=\"64000000000\" TYPE=\"part\"\n",
+            "NAME=\"sdc\" PATH=\"/dev/sdc\" LABEL=\"Ventoy\" FSTYPE=\"vfat\" MOUNTPOINT=\"\" RM=\"1\" SIZE=\"32000000000\" TYPE=\"disk\"\n"
+        );
+        let vols = parse_lsblk_unmounted(sample);
+        assert_eq!(vols.len(), 3);
+        assert_eq!(vols[0].label, "Flash Drive");
+        assert!(vols[0].removable);
+        assert_eq!(vols[1].label, "Ventoy");
+        assert!(vols[1].removable);
+        assert_eq!(vols[2].label, "Games SSD");
+        assert!(!vols[2].removable);
+        assert_eq!(vols[2].fs_type, "ext4");
+    }
+
+    #[test]
+    fn parses_udisksctl_mount_output() {
+        assert_eq!(
+            parse_udisksctl_mount_output("Mounted /dev/sdb1 at /run/media/anc/My USB.\n"),
+            Some(PathBuf::from("/run/media/anc/My USB"))
+        );
+        assert_eq!(parse_udisksctl_mount_output("Error mounting"), None);
     }
 }

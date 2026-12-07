@@ -183,22 +183,56 @@ impl XwmHandler for RageState {
         } else {
             0
         };
+        let avail_h = (work.size.h - tb_h).max(160);
+        let min_sz = window.min_size().unwrap_or_default();
+        let max_sz = window.max_size().unwrap_or_default();
+        let fixed = min_sz.w > 0 && min_sz.h > 0 && min_sz == max_sz;
         if rect.size.w <= 0 || rect.size.h <= 0 {
             rect.size = (
                 (work.size.w * 2 / 3).clamp(480, 960),
-                ((work.size.h - tb_h) * 4 / 5).clamp(360, 720),
+                (avail_h * 4 / 5).clamp(360, 720),
             )
                 .into();
+        } else if !fixed {
+            let min_w = if min_sz.w > 0 { min_sz.w.min(work.size.w) } else { 240 };
+            let min_h = if min_sz.h > 0 { min_sz.h.min(avail_h) } else { 180 };
+            rect.size.w = rect.size.w.min(work.size.w).max(min_w);
+            rect.size.h = rect.size.h.min(avail_h).max(min_h);
         }
-        if rect.loc.x == 0 && rect.loc.y == 0 {
-            let idx = self.space.elements().count() as i32;
+        let parent_geo = window.is_transient_for().and_then(|parent_id| {
+            self.space
+                .elements()
+                .find(|w| w.x11_surface().is_some_and(|s| s.window_id() == parent_id))
+                .and_then(|w| self.space.element_geometry(w))
+        });
+        if parent_geo.is_some() || (rect.loc.x == 0 && rect.loc.y == 0) {
+            let existing_locs: Vec<Point<i32, Logical>> = self
+                .space
+                .elements()
+                .filter(|w| {
+                    target_out.as_ref().is_none_or(|to| {
+                        self.output_for_window(w)
+                            .is_none_or(|wo| wo.name() == to.name())
+                    })
+                })
+                .filter_map(|w| self.space.element_location(w))
+                .collect();
+            rect.loc = crate::handlers::compute_smart_window_placement(
+                work,
+                tb_h,
+                rect.size,
+                parent_geo,
+                &existing_locs,
+            );
+        } else {
+            let max_x = (work.loc.x + work.size.w - rect.size.w).max(work.loc.x);
+            let min_y = work.loc.y + tb_h;
+            let max_y = (work.loc.y + work.size.h - rect.size.h).max(min_y);
             rect.loc = (
-                work.loc.x + 48 + (idx % 6) * 28,
-                work.loc.y + tb_h + 24 + (idx % 6) * 26,
+                rect.loc.x.clamp(work.loc.x, max_x),
+                rect.loc.y.clamp(min_y, max_y),
             )
                 .into();
-        } else {
-            rect.loc.y = rect.loc.y.max(work.loc.y + tb_h);
         }
         let _ = window.configure(Some(rect));
         let _ = window.set_mapped(true);
@@ -244,7 +278,14 @@ impl XwmHandler for RageState {
             geo.loc.y = if window.is_override_redirect() {
                 ny
             } else {
-                ny.max(self.theme.shell.topbar_height + tb_h)
+                let work = self
+                    .find_x11_window(&window)
+                    .and_then(|w| self.output_for_window(&w))
+                    .or_else(|| self.output_at_point((geo.loc.x as f64, ny as f64).into()))
+                    .or_else(|| self.primary_output())
+                    .map(|o| self.work_area_for_output(&o))
+                    .unwrap_or_else(|| self.work_area());
+                ny.max(work.loc.y + tb_h)
             };
         }
         if let Some(nw) = w {
@@ -549,7 +590,7 @@ impl RageState {
         let out_h = self.shell.output_size.h.max(480);
         let top = self.theme.shell.topbar_height;
         let bottom_reserve = if self.shell.dock_auto_hide {
-            8
+            0
         } else {
             self.theme.shell.dock_height + self.theme.shell.dock_bottom_margin + 8
         };
@@ -580,7 +621,17 @@ impl RageState {
             return;
         }
         let window = Window::new_x11_window(x11.clone());
-        let map_loc: Point<i32, Logical> = (loc.x, loc.y.max(self.theme.shell.topbar_height)).into();
+        let work = self
+            .output_at_point((loc.x as f64, loc.y as f64).into())
+            .or_else(|| self.primary_output())
+            .map(|o| self.work_area_for_output(&o))
+            .unwrap_or_else(|| self.work_area());
+        let tb_h = if x11.is_decorated() && !x11.is_fullscreen() {
+            crate::ssd::SSD_TITLEBAR_H
+        } else {
+            0
+        };
+        let map_loc: Point<i32, Logical> = (loc.x, loc.y.max(work.loc.y + tb_h)).into();
         self.space.map_element(window.clone(), map_loc, false);
         self.window_workspaces
             .insert(crate::state::x11_window_id(x11), self.active_workspace);

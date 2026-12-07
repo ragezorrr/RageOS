@@ -15,7 +15,7 @@ use std::{
 
 use rage_sys::{
     archive::{is_archive_path, ArchiveError, ArchiveProgress},
-    system_info::MountedVolume,
+    system_info::{MountedVolume, UnmountedVolume},
 };
 use rage_ui::{clipboard_set_file_uris, IconKind};
 
@@ -181,6 +181,165 @@ pub fn read_directory_sorted_opts(dir: &Path, filter: &str, show_hidden: bool) -
 
     sort_file_items(&mut items, SortField::Name, true);
     items
+}
+
+/// Recursively searches inside `root` without following directory symlinks, returning
+/// matching files/folders with relative names (e.g. `sub/notes.txt`).
+pub fn search_directory_recursive(
+    root: &Path,
+    filter: &str,
+    show_hidden: bool,
+    max_depth: usize,
+    max_results: usize,
+    cancel: &AtomicBool,
+) -> Vec<FileItem> {
+    let q = filter.trim().to_lowercase();
+    if q.is_empty() {
+        return read_directory_sorted_opts(root, filter, show_hidden);
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) || out.len() >= max_results {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) || out.len() >= max_results {
+                break;
+            }
+            let file_name = e.file_name().to_string_lossy().to_string();
+            if !show_hidden && file_name.starts_with('.') {
+                continue;
+            }
+            let path = e.path();
+            let meta = fs::symlink_metadata(&path).ok();
+            let is_symlink = meta.as_ref().is_some_and(|m| m.file_type().is_symlink());
+            let is_dir = meta.as_ref().is_some_and(|m| m.is_dir());
+            if file_name.to_lowercase().contains(&q) {
+                let rel_name = path
+                    .strip_prefix(root)
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| file_name.clone());
+                let modified_secs = metadata_modified_secs(meta.as_ref());
+                let size_bytes = if is_dir {
+                    0
+                } else {
+                    meta.as_ref().map(|m| m.len()).unwrap_or(0)
+                };
+                out.push(FileItem {
+                    name: rel_name,
+                    path: path.clone(),
+                    is_dir,
+                    size_bytes,
+                    modified_secs,
+                });
+            }
+            if is_dir && !is_symlink && depth < max_depth {
+                stack.push((path, depth + 1));
+            }
+        }
+    }
+    sort_file_items(&mut out, SortField::Name, true);
+    out
+}
+
+/// Plans batch renames supporting `{name}`, `{ext}`, `{n}`, `{nn}` templates or `find->replace`.
+pub fn plan_batch_rename(paths: &[PathBuf], pattern: &str) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let raw = pattern.trim();
+    if raw.is_empty() {
+        return Err("Enter a pattern (e.g. photo_{nn}{ext} or old->new)".into());
+    }
+    let find_replace = raw.split_once("->");
+    let has_ext_token = raw.contains("{ext}");
+    let has_dot = raw.contains('.');
+
+    let mut pairs = Vec::with_capacity(paths.len());
+    let mut dst_set = std::collections::HashSet::with_capacity(paths.len());
+    let src_set: std::collections::HashSet<&Path> = paths.iter().map(|p| p.as_path()).collect();
+
+    for (idx, src) in paths.iter().enumerate() {
+        let Some(parent) = src.parent() else {
+            return Err("Invalid source path".into());
+        };
+        let fname = src
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| "Invalid UTF-8 filename".to_string())?;
+        let (stem, ext_with_dot) = match fname.rfind('.') {
+            Some(dot) if dot > 0 => (&fname[..dot], &fname[dot..]),
+            _ => (fname, ""),
+        };
+
+        let next_name = if let Some((find, replace)) = find_replace {
+            let find = find.trim();
+            if find.is_empty() {
+                return Err("Search text before '->' cannot be empty".into());
+            }
+            fname.replace(find, replace)
+        } else {
+            let mut rendered = raw
+                .replace("{name}", stem)
+                .replace("{ext}", ext_with_dot)
+                .replace("{nn}", &format!("{:02}", idx + 1))
+                .replace("{n}", &(idx + 1).to_string());
+            if !has_ext_token && !has_dot && !ext_with_dot.is_empty() {
+                rendered.push_str(ext_with_dot);
+            }
+            rendered
+        };
+
+        let next_trimmed = next_name.trim();
+        if next_trimmed.is_empty()
+            || next_trimmed == "."
+            || next_trimmed == ".."
+            || next_trimmed.contains('/')
+        {
+            return Err(format!("Invalid resulting name: {next_trimmed}"));
+        }
+        let dst = parent.join(next_trimmed);
+        if !dst_set.insert(dst.clone()) {
+            return Err(format!("Duplicate target name: {next_trimmed}"));
+        }
+        if dst != *src && !src_set.contains(dst.as_path()) && (dst.exists() || fs::symlink_metadata(&dst).is_ok()) {
+            return Err(format!("Already exists: {next_trimmed}"));
+        }
+        pairs.push((src.clone(), dst));
+    }
+    Ok(pairs)
+}
+
+/// Counts total entries and bytes under `dir` recursively without following directory symlinks.
+pub fn measure_dir_stats(dir: &Path, cancel: &AtomicBool) -> (usize, u64) {
+    let mut count = 0usize;
+    let mut bytes = 0u64;
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(cur) = stack.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&cur) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            count += 1;
+            let path = entry.path();
+            let Ok(meta) = fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if meta.is_dir() && !meta.file_type().is_symlink() {
+                stack.push(path);
+            } else {
+                bytes = bytes.saturating_add(meta.len());
+            }
+        }
+    }
+    (count, bytes)
 }
 
 pub(crate) fn item_kind_label(item: &FileItem) -> &'static str {
@@ -633,6 +792,7 @@ pub(crate) enum SidebarEntry {
     Bookmark(PathBuf),
     Root,
     Volume(MountedVolume),
+    UnmountedVolume(UnmountedVolume),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -678,6 +838,7 @@ pub(crate) struct FileOpJob {
 #[derive(Debug, Clone)]
 pub(crate) enum UndoAction {
     Rename { old_path: PathBuf, new_path: PathBuf },
+    BatchRename { pairs: Vec<(PathBuf, PathBuf)> },
     Move { pairs: Vec<(PathBuf, PathBuf)> },
     Trash { trash_paths: Vec<PathBuf> },
     Created { paths: Vec<PathBuf> },
@@ -687,6 +848,7 @@ impl UndoAction {
     pub(crate) fn label(&self) -> &'static str {
         match self {
             Self::Rename { .. } => "Rename",
+            Self::BatchRename { .. } => "Batch Rename",
             Self::Move { .. } => "Move",
             Self::Trash { .. } => "Move to Trash",
             Self::Created { .. } => "Create",

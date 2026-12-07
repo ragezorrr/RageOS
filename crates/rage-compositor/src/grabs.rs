@@ -12,7 +12,7 @@ use smithay::{
         MotionEvent, PointerGrab, PointerInnerHandle, RelativeMotionEvent,
     },
     utils::{Logical, Point, Size},
-    wayland::{compositor::with_states, seat::WaylandFocus, shell::xdg::SurfaceCachedState},
+    wayland::seat::WaylandFocus,
 };
 use wayland_protocols::xdg::shell::server::xdg_toplevel;
 
@@ -74,6 +74,7 @@ impl PointerGrab<RageState> for MoveSurfaceGrab {
         }
         if !self.unmax_checked && dist >= self.drag_threshold.max(6.0) {
             self.unmax_checked = true;
+            let wkey = crate::handlers::window_key(&self.window);
             let is_wl_max = self
                 .window
                 .toplevel()
@@ -82,12 +83,13 @@ impl PointerGrab<RageState> for MoveSurfaceGrab {
                 .window
                 .x11_surface()
                 .is_some_and(|x11| x11.is_maximized());
-            if is_wl_max || is_x11_max {
+            let has_pre_snap = wkey.is_some_and(|k| data.pre_maximize_geom.contains_key(&k));
+            if is_wl_max || is_x11_max || has_pre_snap {
                 let start_work = data
                     .output_at_point(self.start_data.location)
                     .map(|o| data.work_area_for_output(&o))
                     .unwrap_or_else(|| data.work_area());
-                let restored_sz = crate::handlers::window_key(&self.window)
+                let restored_sz = wkey
                     .and_then(|k| data.pre_maximize_geom.remove(&k))
                     .map(|(_, s)| s)
                     .unwrap_or_else(|| {
@@ -182,7 +184,7 @@ impl PointerGrab<RageState> for MoveSurfaceGrab {
                     work_h - margin * 2.0,
                 ),
             ))
-        } else if py <= work.loc.y as f32 + 8.0 {
+        } else if py <= work.loc.y as f32 + 2.0 {
             Some((
                 crate::handlers::WindowSnap::Maximize,
                 rage_ui::Rect::new(lx + margin, ly + margin, work.size.w as f32 - margin * 2.0, work_h - margin * 2.0),
@@ -307,6 +309,7 @@ impl ResizeSurfaceGrab {
         }
         if let Some(tl) = self.window.toplevel() {
             tl.with_pending_state(|state| {
+                state.states.unset(xdg_toplevel::State::Maximized);
                 if resizing {
                     state.states.set(xdg_toplevel::State::Resizing);
                 } else {
@@ -316,6 +319,7 @@ impl ResizeSurfaceGrab {
             });
             tl.send_configure();
         } else if let Some(x11) = self.window.x11_surface() {
+            let _ = x11.set_maximized(false);
             let cur_loc = data
                 .space
                 .element_location(&self.window)
@@ -369,24 +373,24 @@ impl PointerGrab<RageState> for ResizeSurfaceGrab {
             _ => {}
         }
 
-        let (client_min_w, client_min_h) = if let Some(tl) = self.window.toplevel() {
-            with_states(tl.wl_surface(), |states| {
-                let mut cached = states.cached_state.get::<SurfaceCachedState>();
-                let cur = cached.current();
-                (cur.min_size.w, cur.min_size.h)
-            })
-        } else if let Some(x11) = self.window.x11_surface() {
-            x11.min_size().map(|s| (s.w, s.h)).unwrap_or((0, 0))
-        } else {
-            (0, 0)
-        };
-        let min_w = client_min_w.max(360);
-        let min_h = client_min_h.max(260);
-        let top_min = data.theme.shell.topbar_height + data.ssd_top_inset(&self.window);
+        let (client_min, client_max) = data.window_size_limits(&self.window);
+        let min_w = if client_min.w > 0 { client_min.w } else { 240 };
+        let min_h = if client_min.h > 0 { client_min.h } else { 180 };
+        let work = data
+            .output_for_window(&self.window)
+            .map(|o| data.work_area_for_output(&o))
+            .unwrap_or_else(|| data.work_area());
+        let top_min = work.loc.y + data.ssd_top_inset(&self.window);
         let initial_bottom = self.initial_window_loc.y + self.initial_window_size.h;
 
-        let new_w = new_w.max(min_w);
+        let mut new_w = new_w.max(min_w);
+        if client_max.w > 0 {
+            new_w = new_w.min(client_max.w.max(min_w));
+        }
         let mut new_h = new_h.max(min_h);
+        if client_max.h > 0 {
+            new_h = new_h.min(client_max.h.max(min_h));
+        }
         if anchor_top {
             let max_h = (initial_bottom - top_min).max(min_h);
             new_h = new_h.min(max_h);

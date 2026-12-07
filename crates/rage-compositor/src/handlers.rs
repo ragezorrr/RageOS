@@ -195,6 +195,86 @@ impl CompositorHandler for RageState {
                 .unwrap_or(false)
                     || window.geometry().size.w > 0;
                 if has_buffer {
+                    if let Some(key) = window_key(&window) {
+                        if self.pending_initial_placement.remove(&key) {
+                            let is_fs = self
+                                .fullscreen_windows
+                                .values()
+                                .any(|(w, _, _)| w == &window);
+                            if self.window_is_maximized(&window) {
+                                self.fit_maximized_window(&window);
+                            } else if !is_fs {
+                                let target_out = self
+                                    .output_for_window(&window)
+                                    .or_else(|| self.output_at_point(self.pointer_location))
+                                    .or_else(|| self.primary_output());
+                                let work = target_out
+                                    .as_ref()
+                                    .map(|o| self.work_area_for_output(o))
+                                    .unwrap_or_else(|| self.work_area());
+                                let tb_h = self.ssd_top_inset(&window);
+                                let avail: Size<i32, Logical> =
+                                    (work.size.w, (work.size.h - tb_h).max(160)).into();
+                                let cur_sz = window.geometry().size;
+                                let mut eff_sz = cur_sz;
+                                let (min_sz, _) = self.window_size_limits(&window);
+                                if !self.window_is_fixed_size(&window)
+                                    && (cur_sz.w > avail.w || cur_sz.h > avail.h)
+                                {
+                                    let min_w = if min_sz.w > 0 { min_sz.w.min(avail.w) } else { 240 };
+                                    let min_h = if min_sz.h > 0 { min_sz.h.min(avail.h) } else { 180 };
+                                    let clamped = Size::from((
+                                        cur_sz.w.min(avail.w).max(min_w),
+                                        cur_sz.h.min(avail.h).max(min_h),
+                                    ));
+                                    if let Some(tl) = window.toplevel() {
+                                        tl.with_pending_state(|s| {
+                                            s.bounds = Some(avail);
+                                            s.size = Some(clamped);
+                                        });
+                                        tl.send_configure();
+                                    }
+                                    eff_sz = clamped;
+                                }
+                                let parent_geo = window
+                                    .toplevel()
+                                    .and_then(|tl| tl.parent())
+                                    .and_then(|p_surf| {
+                                        self.space
+                                            .elements()
+                                            .find(|w| {
+                                                w.wl_surface().is_some_and(|s| s.as_ref() == &p_surf)
+                                            })
+                                            .and_then(|w| self.space.element_geometry(w))
+                                    });
+                                let existing_locs: Vec<Point<i32, Logical>> = self
+                                    .space
+                                    .elements()
+                                    .filter(|w| *w != &window)
+                                    .filter(|w| {
+                                        target_out.as_ref().is_none_or(|to| {
+                                            self.output_for_window(w)
+                                                .is_none_or(|wo| wo.name() == to.name())
+                                        })
+                                    })
+                                    .filter_map(|w| self.space.element_location(w))
+                                    .collect();
+                                let placed = compute_smart_window_placement(
+                                    work,
+                                    tb_h,
+                                    eff_sz,
+                                    parent_geo,
+                                    &existing_locs,
+                                );
+                                self.space.map_element(window.clone(), placed, false);
+                                for anim in &mut self.window_open_anims {
+                                    if anim.window == window {
+                                        anim.target = placed;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let now = Instant::now();
                     for anim in &mut self.window_open_anims {
                         if anim.window == window && anim.started.is_none() {
@@ -362,13 +442,23 @@ impl XdgShellHandler for RageState {
             .as_ref()
             .map(|o| self.work_area_for_output(o))
             .unwrap_or_else(|| self.work_area());
+        let avail_bounds = Size::from((
+            work.size.w,
+            (work.size.h - crate::ssd::SSD_TITLEBAR_H).max(200),
+        ));
+        surface.with_pending_state(|state| {
+            if state.bounds.is_none() {
+                state.bounds = Some(avail_bounds);
+            }
+        });
         let idx = self.space.elements().count() as i32;
-        let top_offset = work.loc.y + 24 + (idx % 6) * 26;
+        let top_offset = work.loc.y + crate::ssd::SSD_TITLEBAR_H + 24 + (idx % 6) * 26;
         let left_offset = work.loc.x + 48 + (idx % 6) * 28;
         let target: Point<i32, Logical> = (left_offset, top_offset).into();
         self.space.map_element(window.clone(), target, false);
         if let Some(key) = window_key(&window) {
             self.window_workspaces.insert(key, self.active_workspace);
+            self.pending_initial_placement.insert(key);
         }
         self.show_desktop_saved.clear();
         self.queue_window_open_anim(&window, target);
@@ -395,6 +485,7 @@ impl XdgShellHandler for RageState {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         let sid = crate::state::surface_window_id(surface.wl_surface());
         self.ssd_wayland_windows.remove(&sid);
+        self.pending_initial_placement.remove(&sid);
         self.pre_maximize_geom.remove(&sid);
         self.pre_minimize_loc.remove(&sid);
         self.window_workspaces.remove(&sid);
@@ -547,6 +638,9 @@ impl XdgShellHandler for RageState {
         else {
             return;
         };
+        if let Some(key) = window_key(&window) {
+            self.pending_initial_placement.remove(&key);
+        }
         let initial_window_loc = self.space.element_location(&window).unwrap_or_default();
         let start_data = pointer.grab_start_data().unwrap_or(GrabStartData {
             focus: None,
@@ -599,14 +693,22 @@ impl XdgShellHandler for RageState {
     }
 
     fn maximize_request(&mut self, surface: ToplevelSurface) {
+        let sid = crate::state::surface_window_id(surface.wl_surface());
+        self.pending_initial_placement.remove(&sid);
         let found = self
             .space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t == &surface))
             .cloned();
+        if found.as_ref().is_some_and(|w| self.window_is_fixed_size(w)) {
+            surface.send_configure();
+            return;
+        }
         let work = found
             .as_ref()
             .and_then(|w| self.output_for_window(w))
+            .or_else(|| self.output_at_point(self.pointer_location))
+            .or_else(|| self.primary_output())
             .map(|o| self.work_area_for_output(&o))
             .unwrap_or_else(|| self.work_area());
         let tb_h = found.as_ref().map_or(0, |w| self.ssd_titlebar_height(w));
@@ -614,7 +716,6 @@ impl XdgShellHandler for RageState {
         let max_size: Size<i32, Logical> = (work.size.w, (work.size.h - tb_h).max(160)).into();
         if let Some(window) = found {
             self.window_open_anims.retain(|a| a.window != window);
-            let sid = crate::state::surface_window_id(surface.wl_surface());
             let cur_loc = self
                 .space
                 .element_location(&window)
@@ -628,38 +729,62 @@ impl XdgShellHandler for RageState {
                 let to_geo = Rectangle::new(max_loc, max_size);
                 self.queue_window_geom_anim(&window, from_geo, to_geo);
             }
-            self.space.map_element(window, max_loc, false);
+            self.fit_maximized_window(&window);
+        } else {
+            surface.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Maximized);
+                state.bounds = Some(max_size);
+                state.size = Some(max_size);
+            });
+            surface.send_configure();
         }
-        surface.with_pending_state(|state| {
-            state.states.set(xdg_toplevel::State::Maximized);
-            state.size = Some(max_size);
-        });
-        surface.send_configure();
     }
 
     fn unmaximize_request(&mut self, surface: ToplevelSurface) {
         let sid = crate::state::surface_window_id(surface.wl_surface());
+        self.pending_initial_placement.remove(&sid);
         let restored = self.pre_maximize_geom.remove(&sid);
         let found = self
             .space
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t == &surface))
             .cloned();
-        let target_size = restored.map(|(_, s)| s).unwrap_or((760, 500).into());
-        if let Some((loc, _)) = restored {
-            if let Some(window) = found {
-                if let Some(from_geo) = self.window_client_visual_geometry(&window) {
-                    self.queue_window_geom_anim(
-                        &window,
-                        from_geo,
-                        Rectangle::new(loc, target_size),
-                    );
-                }
-                self.space.map_element(window, loc, false);
+        let target_out = found
+            .as_ref()
+            .and_then(|w| self.output_for_window(w))
+            .or_else(|| self.primary_output());
+        let work = target_out
+            .as_ref()
+            .map(|o| self.work_area_for_output(o))
+            .unwrap_or_else(|| self.work_area());
+        let tb_h = found.as_ref().map_or(0, |w| self.ssd_titlebar_height(w));
+        let avail_h = (work.size.h - tb_h).max(160);
+        let (target_loc, target_size) = if let Some((loc, sz)) = restored {
+            let rw = sz.w.clamp(320, work.size.w);
+            let rh = sz.h.clamp(240, avail_h);
+            let max_rx = (work.loc.x + work.size.w - rw).max(work.loc.x);
+            let min_ry = work.loc.y + tb_h;
+            let max_ry = (work.loc.y + tb_h + avail_h - rh).max(min_ry);
+            (
+                Point::from((loc.x.clamp(work.loc.x, max_rx), loc.y.clamp(min_ry, max_ry))),
+                Size::from((rw, rh)),
+            )
+        } else {
+            let rw = (work.size.w * 2 / 3).clamp(520, (work.size.w - 64).max(520));
+            let rh = (avail_h * 4 / 5).clamp(360, (avail_h - 32).max(360));
+            let sz = Size::from((rw, rh));
+            let loc = compute_smart_window_placement(work, tb_h, sz, None, &[]);
+            (loc, sz)
+        };
+        if let Some(window) = found {
+            if let Some(from_geo) = self.window_client_visual_geometry(&window) {
+                self.queue_window_geom_anim(&window, from_geo, Rectangle::new(target_loc, target_size));
             }
+            self.space.map_element(window, target_loc, false);
         }
         surface.with_pending_state(|state| {
             state.states.unset(xdg_toplevel::State::Maximized);
+            state.bounds = Some((work.size.w, avail_h).into());
             state.size = Some(target_size);
         });
         surface.send_configure();
@@ -670,6 +795,8 @@ impl XdgShellHandler for RageState {
         surface: ToplevelSurface,
         output: Option<WlOutput>,
     ) {
+        self.pending_initial_placement
+            .remove(&crate::state::surface_window_id(surface.wl_surface()));
         let found = self
             .space
             .elements()
@@ -716,18 +843,46 @@ impl XdgShellHandler for RageState {
             .find(|(_, (w, _, _))| w.toplevel().is_some_and(|t| t == &surface))
             .map(|(k, _)| k.clone());
         let prev = matched_key.and_then(|k| self.fullscreen_windows.remove(&k));
-        let restore_size = if let Some((window, loc, sz)) = prev {
-            self.space.map_element(window, loc, false);
+        let found = self
+            .space
+            .elements()
+            .find(|w| w.toplevel().is_some_and(|t| t == &surface))
+            .cloned();
+        let work = found
+            .as_ref()
+            .and_then(|w| self.output_for_window(w))
+            .or_else(|| self.primary_output())
+            .map(|o| self.work_area_for_output(&o))
+            .unwrap_or_else(|| self.work_area());
+        let tb_h = found.as_ref().map_or(0, |w| self.ssd_titlebar_height(w));
+        let avail_h = (work.size.h - tb_h).max(160);
+        let (restore_loc, restore_size) = if let Some((_, loc, sz)) = prev {
             if sz.w > 100 && sz.h > 100 {
-                sz
+                let rw = sz.w.min(work.size.w);
+                let rh = sz.h.min(avail_h);
+                let max_x = (work.loc.x + work.size.w - rw).max(work.loc.x);
+                let min_y = work.loc.y + tb_h;
+                let max_y = (work.loc.y + tb_h + avail_h - rh).max(min_y);
+                (
+                    Point::from((loc.x.clamp(work.loc.x, max_x), loc.y.clamp(min_y, max_y))),
+                    Size::from((rw, rh)),
+                )
             } else {
-                (820, 560).into()
+                let sz = Size::from((820.min(work.size.w), 560.min(avail_h)));
+                let centered = compute_smart_window_placement(work, tb_h, sz, None, &[]);
+                (centered, sz)
             }
         } else {
-            (820, 560).into()
+            let sz = Size::from((820.min(work.size.w), 560.min(avail_h)));
+            let centered = compute_smart_window_placement(work, tb_h, sz, None, &[]);
+            (centered, sz)
         };
+        if let Some(window) = found {
+            self.space.map_element(window, restore_loc, false);
+        }
         surface.with_pending_state(|state| {
             state.states.unset(xdg_toplevel::State::Fullscreen);
+            state.bounds = Some((work.size.w, avail_h).into());
             state.size = Some(restore_size);
         });
         surface.send_configure();
@@ -779,7 +934,74 @@ pub fn resolve_xdg_decoration_mode(
     }
 }
 
+/// Computes smart initial placement inside `work` (centering windows/dialogs and cascading overlaps).
+pub(crate) fn compute_smart_window_placement(
+    work: Rectangle<i32, Logical>,
+    tb_h: i32,
+    win_size: Size<i32, Logical>,
+    parent_geo: Option<Rectangle<i32, Logical>>,
+    existing_locs: &[Point<i32, Logical>],
+) -> Point<i32, Logical> {
+    let ux = work.loc.x;
+    let uy = work.loc.y + tb_h;
+    let uw = work.size.w.max(1);
+    let uh = (work.size.h - tb_h).max(160);
+    let w = win_size.w.min(uw).max(1);
+    let h = win_size.h.min(uh).max(1);
+    let max_x = (ux + uw - w).max(ux);
+    let max_y = (uy + uh - h).max(uy);
+
+    if let Some(p) = parent_geo {
+        let cx = p.loc.x + (p.size.w - w) / 2;
+        let cy = p.loc.y + (p.size.h - h) / 2;
+        return Point::from((cx.clamp(ux, max_x), cy.clamp(uy, max_y)));
+    }
+
+    let base_x = ux + (uw - w) / 2;
+    let base_y = uy + (uh - h) / 2;
+    let mut candidate = Point::from((base_x.clamp(ux, max_x), base_y.clamp(uy, max_y)));
+    for _step in 0..8 {
+        let collides = existing_locs
+            .iter()
+            .any(|p| (p.x - candidate.x).abs() < 18 && (p.y - candidate.y).abs() < 18);
+        if !collides {
+            break;
+        }
+        let next_x = candidate.x + 28;
+        let next_y = candidate.y + 26;
+        candidate.x = if next_x > max_x { ux } else { next_x };
+        candidate.y = if next_y > max_y { uy } else { next_y };
+    }
+    candidate
+}
+
 impl RageState {
+    /// Fits a maximized window cleanly inside its output work area, subtracting SSD titlebar if active.
+    pub(crate) fn fit_maximized_window(&mut self, window: &Window) {
+        let work = self
+            .output_for_window(window)
+            .or_else(|| self.output_at_point(self.pointer_location))
+            .or_else(|| self.primary_output())
+            .map(|o| self.work_area_for_output(&o))
+            .unwrap_or_else(|| self.work_area());
+        let tb_h = self.ssd_titlebar_height(window);
+        let max_loc: Point<i32, Logical> = (work.loc.x, work.loc.y + tb_h).into();
+        let max_size: Size<i32, Logical> = (work.size.w, (work.size.h - tb_h).max(160)).into();
+        self.window_open_anims.retain(|a| a.window != *window);
+        self.space.map_element(window.clone(), max_loc, false);
+        if let Some(tl) = window.toplevel() {
+            tl.with_pending_state(|state| {
+                state.states.set(xdg_toplevel::State::Maximized);
+                state.bounds = Some(max_size);
+                state.size = Some(max_size);
+            });
+            tl.send_configure();
+        } else if let Some(x11) = window.x11_surface() {
+            let _ = x11.set_maximized(true);
+            let _ = x11.configure(Some(Rectangle::new(max_loc, max_size)));
+        }
+    }
+
     fn apply_xdg_decoration_mode(
         &mut self,
         toplevel: &ToplevelSurface,
@@ -797,12 +1019,37 @@ impl RageState {
             .elements()
             .find(|w| w.toplevel().is_some_and(|t| t == toplevel))
             .cloned();
+        if let Some(win) = &found_win {
+            if self.window_is_maximized(win) {
+                toplevel.with_pending_state(|state| {
+                    state.decoration_mode = Some(mode);
+                });
+                self.fit_maximized_window(win);
+                return;
+            }
+        }
+        let work = found_win
+            .as_ref()
+            .and_then(|w| self.output_for_window(w))
+            .or_else(|| self.primary_output())
+            .map(|o| self.work_area_for_output(&o))
+            .unwrap_or_else(|| self.work_area());
+        let tb_h = found_win.as_ref().map_or(
+            if mode == zxdg_toplevel_decoration_v1::Mode::ServerSide && !self.greeter_mode {
+                crate::ssd::SSD_TITLEBAR_H
+            } else {
+                0
+            },
+            |w| self.ssd_titlebar_height(w),
+        );
+        let avail_bounds = Size::from((work.size.w, (work.size.h - tb_h).max(160)));
         let existing_sz = (mode == zxdg_toplevel_decoration_v1::Mode::ServerSide)
             .then(|| found_win.as_ref().map(|w| w.geometry().size))
             .flatten()
             .filter(|s| s.w > 0 && s.h > 0);
         toplevel.with_pending_state(|state| {
             state.decoration_mode = Some(mode);
+            state.bounds = Some(avail_bounds);
             if let Some(sz) = existing_sz {
                 state.size = Some(sz);
             }
@@ -2754,6 +3001,15 @@ impl RageState {
     /// Snaps `window` to left half, right half, full work area, or centered restore on its output.
     pub fn snap_window(&mut self, window: &Window, snap: WindowSnap) {
         self.window_open_anims.retain(|a| &a.window != window);
+        let wkey = window_key(window);
+        if let Some(k) = wkey {
+            self.pending_initial_placement.remove(&k);
+        }
+        if matches!(snap, WindowSnap::Left | WindowSnap::Right | WindowSnap::Maximize)
+            && self.window_is_fixed_size(window)
+        {
+            return;
+        }
         let from_geo = self.window_client_visual_geometry(window);
         let work = self
             .output_for_window(window)
@@ -2766,9 +3022,8 @@ impl RageState {
         let half_w = (out_w / 2).max(320);
         let tb_h = self.ssd_titlebar_height(window);
         let snap_h = (work_h - tb_h).max(160);
-        let wkey = window_key(window);
 
-        if snap == WindowSnap::Maximize {
+        if matches!(snap, WindowSnap::Left | WindowSnap::Right | WindowSnap::Maximize) {
             if let Some(key) = wkey {
                 let cur_loc = self
                     .space
@@ -4632,5 +4887,163 @@ mod tests {
             clamp_point_to_constraint_region(Point::from((10.0, 20.0)), origin, fallback_size, None),
             Point::from((200.0, 100.0))
         );
+    }
+
+    #[test]
+    fn smart_window_placement_centers_cascades_and_centers_dialogs() {
+        let work = Rectangle::new((0, 32).into(), (1920, 960).into());
+        let sz = Size::from((800, 520));
+        // Centered cleanly when no existing window overlaps.
+        let p0 = compute_smart_window_placement(work, 36, sz, None, &[]);
+        assert_eq!(p0, Point::from((560, 270)));
+
+        // Cascades when an existing window already occupies that origin.
+        let p1 = compute_smart_window_placement(work, 36, sz, None, &[p0]);
+        assert_eq!(p1, Point::from((588, 296)));
+
+        // Dialog with parent window centers over the parent and stays within work area.
+        let parent = Rectangle::new((100, 100).into(), (1000, 600).into());
+        let dlg = compute_smart_window_placement(work, 36, (400, 240).into(), Some(parent), &[p0]);
+        assert_eq!(dlg, Point::from((400, 280)));
+    }
+
+    #[test]
+    fn work_area_zero_bottom_reserve_when_dock_hidden() {
+        use smithay::{
+            output::{Mode, Output, PhysicalProperties, Scale, Subpixel},
+            reexports::wayland_server::Display,
+        };
+        let display: Display<RageState> = Display::new().unwrap();
+        let mut state = RageState::new(display.handle(), "rage-test-workarea");
+        let out = Output::new(
+            "DP-1".into(),
+            PhysicalProperties {
+                size: (600, 340).into(),
+                subpixel: Subpixel::Unknown,
+                make: "RageOS".into(),
+                model: "Test".into(),
+            },
+        );
+        out.change_current_state(
+            Some(Mode { size: (1920, 1080).into(), refresh: 60_000 }),
+            None,
+            Some(Scale::Fractional(1.0)),
+            Some((0, 0).into()),
+        );
+        state.space.map_output(&out, (0, 0));
+
+        state.shell.dock_auto_hide = true;
+        let work = state.work_area_for_output(&out);
+        assert_eq!(work.loc.y, state.theme.shell.topbar_height);
+        assert_eq!(work.size.h, 1080 - state.theme.shell.topbar_height);
+    }
+
+    #[test]
+    fn decoration_mode_switch_refits_maximized_window_bounds() {
+        use std::io::Write;
+        use std::os::unix::net::UnixStream;
+        use smithay::reexports::wayland_server::Display;
+
+        fn push_msg(buf: &mut Vec<u8>, obj: u32, opcode: u16, words: &[u32]) {
+            let size = ((2 + words.len()) * 4) as u32;
+            buf.extend_from_slice(&obj.to_ne_bytes());
+            buf.extend_from_slice(&((size << 16) | opcode as u32).to_ne_bytes());
+            for w in words {
+                buf.extend_from_slice(&w.to_ne_bytes());
+            }
+        }
+        fn push_bind(buf: &mut Vec<u8>, registry: u32, name: u32, iface: &str, ver: u32, new_id: u32) {
+            let bytes = iface.as_bytes();
+            let str_len = (bytes.len() + 1) as u32;
+            let pad_words = (str_len as usize).div_ceil(4);
+            let size = ((2 + 4 + pad_words) * 4) as u32;
+            buf.extend_from_slice(&registry.to_ne_bytes());
+            buf.extend_from_slice(&(size << 16).to_ne_bytes());
+            buf.extend_from_slice(&name.to_ne_bytes());
+            buf.extend_from_slice(&str_len.to_ne_bytes());
+            let mut sbuf = vec![0u8; pad_words * 4];
+            sbuf[..bytes.len()].copy_from_slice(bytes);
+            buf.extend_from_slice(&sbuf);
+            buf.extend_from_slice(&ver.to_ne_bytes());
+            buf.extend_from_slice(&new_id.to_ne_bytes());
+        }
+
+        let mut display: Display<RageState> = Display::new().unwrap();
+        let mut state = RageState::new(display.handle(), "test-deco-fit");
+        let _kbd = state.seat.add_keyboard(Default::default(), 200, 25).unwrap();
+        let (server_sock, mut client_sock) = UnixStream::pair().unwrap();
+        display
+            .handle()
+            .insert_client(server_sock, RageState::client_state_default())
+            .unwrap();
+
+        let mut req = Vec::new();
+        push_msg(&mut req, 1, 1, &[2]);
+        push_msg(&mut req, 1, 0, &[3]);
+        client_sock.write_all(&req).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        display.flush_clients().unwrap();
+
+        let mut buf = vec![0u8; 8192];
+        client_sock.set_nonblocking(true).unwrap();
+        let n = std::io::Read::read(&mut client_sock, &mut buf).unwrap();
+        let mut off = 0;
+        let mut comp = None;
+        let mut xdg = None;
+        let mut deco = None;
+        while off + 8 <= n {
+            let obj = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+            let meta = u32::from_ne_bytes(buf[off + 4..off + 8].try_into().unwrap());
+            let sz = (meta >> 16) as usize;
+            let op = (meta & 0xFFFF) as u16;
+            if obj == 2 && op == 0 && sz >= 20 {
+                let p = &buf[off + 8..off + sz];
+                let name = u32::from_ne_bytes(p[0..4].try_into().unwrap());
+                let slen = u32::from_ne_bytes(p[4..8].try_into().unwrap()) as usize;
+                let iface = std::str::from_utf8(&p[8..8 + slen - 1]).unwrap();
+                let ver_off = 8 + ((slen + 3) & !3);
+                let ver = u32::from_ne_bytes(p[ver_off..ver_off + 4].try_into().unwrap());
+                match iface {
+                    "wl_compositor" => comp = Some((name, ver.min(5))),
+                    "xdg_wm_base" => xdg = Some((name, ver.min(6))),
+                    "zxdg_decoration_manager_v1" => deco = Some((name, ver.min(1))),
+                    _ => {}
+                }
+            }
+            off += sz;
+        }
+        let (cn, cv) = comp.unwrap();
+        let (xn, xv) = xdg.unwrap();
+        let (dn, dv) = deco.unwrap();
+
+        req.clear();
+        push_bind(&mut req, 2, cn, "wl_compositor", cv, 4);
+        push_bind(&mut req, 2, xn, "xdg_wm_base", xv, 5);
+        push_bind(&mut req, 2, dn, "zxdg_decoration_manager_v1", dv, 6);
+        push_msg(&mut req, 4, 0, &[7]); // surface(7)
+        push_msg(&mut req, 5, 2, &[8, 7]); // get_xdg_surface(8, 7)
+        push_msg(&mut req, 8, 1, &[9]); // get_toplevel(9)
+        push_msg(&mut req, 9, 9, &[]); // xdg_toplevel.set_maximized()
+        push_msg(&mut req, 6, 1, &[10, 9]); // get_toplevel_decoration(10, 9) -> ServerSide
+        push_msg(&mut req, 7, 6, &[]); // commit
+        client_sock.write_all(&req).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+
+        let win = state.space.elements().next().unwrap().clone();
+        let work = state.work_area();
+        let ssd_loc = state.space.element_location(&win).unwrap();
+        assert_eq!(ssd_loc.y, work.loc.y + crate::ssd::SSD_TITLEBAR_H);
+        let ssd_sz = win.toplevel().unwrap().with_pending_state(|s| s.size).unwrap();
+        assert_eq!(ssd_sz.h, work.size.h - crate::ssd::SSD_TITLEBAR_H);
+
+        // Switching to ClientSide re-fits maximized height/location immediately without 36px gap.
+        req.clear();
+        push_msg(&mut req, 10, 1, &[1]); // zxdg_toplevel_decoration_v1.set_mode(ClientSide=1)
+        client_sock.write_all(&req).unwrap();
+        display.dispatch_clients(&mut state).unwrap();
+        let csd_loc = state.space.element_location(&win).unwrap();
+        assert_eq!(csd_loc.y, work.loc.y);
+        let csd_sz = win.toplevel().unwrap().with_pending_state(|s| s.size).unwrap();
+        assert_eq!(csd_sz.h, work.size.h);
     }
 }

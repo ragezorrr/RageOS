@@ -1229,15 +1229,22 @@ impl<A: RageApp + 'static> AppHost<A> {
         }
         let free_slot = if p.buffers[0]
             .as_ref()
-            .is_some_and(|b| self.popup_pool.canvas(b).is_some())
-        {
+            .is_some_and(|b| {
+                b.stride() == stride
+                    && b.height() == phys_h
+                    && self.popup_pool.canvas(b).is_some()
+            }) {
             Some(0)
         } else if p.buffers[1]
             .as_ref()
-            .is_some_and(|b| self.popup_pool.canvas(b).is_some())
-        {
+            .is_some_and(|b| {
+                b.stride() == stride
+                    && b.height() == phys_h
+                    && self.popup_pool.canvas(b).is_some()
+            }) {
             Some(1)
         } else {
+            p.buffers = [None, None];
             None
         };
         let slot = match free_slot {
@@ -1487,6 +1494,18 @@ impl<A: RageApp + 'static> AppHost<A> {
             let _ = self.pool.resize(needed * 2);
         }
 
+        if self.buffers[0]
+            .as_ref()
+            .is_some_and(|b| b.stride() != stride || b.height() != phys_h)
+        {
+            self.buffers[0] = None;
+        }
+        if self.buffers[1]
+            .as_ref()
+            .is_some_and(|b| b.stride() != stride || b.height() != phys_h)
+        {
+            self.buffers[1] = None;
+        }
         let free_slot = if self.buffers[0]
             .as_ref()
             .is_some_and(|b| self.pool.canvas(b).is_some())
@@ -1870,21 +1889,30 @@ impl<A: RageApp + 'static> WindowHandler for AppHost<A> {
         _: u32,
     ) {
         let mut size_changed = false;
-        if let (Some(w), Some(h)) = configure.new_size {
-            let nw = w.get();
-            let nh = h.get();
-            if nw != self.width || nh != self.height {
-                self.width = nw;
-                self.height = nh;
+        if let Some((fw, fh)) = self.app.fixed_size() {
+            if self.width != fw || self.height != fh {
+                self.width = fw;
+                self.height = fh;
                 size_changed = true;
             }
+            self.maximized = false;
+        } else {
+            if let (Some(w), Some(h)) = configure.new_size {
+                let nw = w.get();
+                let nh = h.get();
+                if nw != self.width || nh != self.height {
+                    self.width = nw;
+                    self.height = nh;
+                    size_changed = true;
+                }
+            }
+            self.maximized = configure.is_maximized();
         }
         if size_changed || self.first_configure {
             self.buffers = [None, None];
             self.prev_frame_pixels.clear();
             self.frame_callback_pending = false;
         }
-        self.maximized = configure.is_maximized();
         let was_active = self.ui.active_window;
         self.ui.active_window = configure.is_activated();
         if !was_active
@@ -2425,12 +2453,13 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                                     .is_some_and(|t| now.duration_since(t) <= Duration::from_millis(400));
                                 if is_double {
                                     self.last_titlebar_click = None;
-                                    if self.maximized {
-                                        self.window.unset_maximized();
-                                    } else {
-                                        self.window.set_maximized();
+                                    if self.app.fixed_size().is_none() {
+                                        if self.maximized {
+                                            self.window.unset_maximized();
+                                        } else {
+                                            self.window.set_maximized();
+                                        }
                                     }
-                                    self.maximized = !self.maximized;
                                 } else {
                                     self.last_titlebar_click = Some(now);
                                     if let Some(seat) = &self.seat {
@@ -2440,12 +2469,13 @@ impl<A: RageApp + 'static> PointerHandler for AppHost<A> {
                             }
                             WindowOp::Minimize => self.window.set_minimized(),
                             WindowOp::ToggleMaximize => {
-                                if self.maximized {
-                                    self.window.unset_maximized();
-                                } else {
-                                    self.window.set_maximized();
+                                if self.app.fixed_size().is_none() {
+                                    if self.maximized {
+                                        self.window.unset_maximized();
+                                    } else {
+                                        self.window.set_maximized();
+                                    }
                                 }
-                                self.maximized = !self.maximized;
                             }
                             WindowOp::Close => {
                                 if self.app.allow_close() {

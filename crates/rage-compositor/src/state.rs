@@ -293,6 +293,7 @@ pub struct RageState {
     pub greeter_child: Option<std::process::Child>,
     pub fullscreen_windows: std::collections::HashMap<String, FullscreenWindowState>,
     pub ssd_wayland_windows: std::collections::HashSet<u64>,
+    pub pending_initial_placement: std::collections::HashSet<u64>,
     pub ssd_cache: crate::ssd::SsdTitlebarCache,
     pub ssd_fonts: rage_ui::FontCache,
     pub ssd_hovered: Option<crate::ssd::SsdHoverState>,
@@ -556,6 +557,7 @@ impl RageState {
             greeter_child: None,
             fullscreen_windows: std::collections::HashMap::new(),
             ssd_wayland_windows: std::collections::HashSet::new(),
+            pending_initial_placement: std::collections::HashSet::new(),
             ssd_cache: crate::ssd::SsdTitlebarCache::default(),
             ssd_fonts: rage_ui::FontCache::new(),
             ssd_hovered: None,
@@ -1152,7 +1154,7 @@ impl RageState {
         let bottom_reserve = if has_dock {
             self.theme.shell.dock_height + self.theme.shell.dock_bottom_margin + 8
         } else {
-            8
+            0
         };
         let work_h = (out_h - top - bottom_reserve).max(240);
         let mut work = Rectangle::new((geo.loc.x, geo.loc.y + top).into(), (out_w, work_h).into());
@@ -1374,12 +1376,47 @@ impl RageState {
             .map(|geo| crate::ssd::ssd_frame_rect(geo, self.window_has_ssd(window)))
     }
 
+    /// Returns `(min_size, max_size)` limits declared by a Wayland or XWayland window (`0` = unbounded).
+    pub fn window_size_limits(
+        &self,
+        window: &Window,
+    ) -> (
+        smithay::utils::Size<i32, Logical>,
+        smithay::utils::Size<i32, Logical>,
+    ) {
+        if let Some(tl) = window.toplevel() {
+            return smithay::wayland::compositor::with_states(tl.wl_surface(), |states| {
+                let mut cached =
+                    states.cached_state.get::<smithay::wayland::shell::xdg::SurfaceCachedState>();
+                let cur = cached.current();
+                (cur.min_size, cur.max_size)
+            });
+        }
+        if let Some(x11) = window.x11_surface() {
+            return (
+                x11.min_size().unwrap_or_default(),
+                x11.max_size().unwrap_or_default(),
+            );
+        }
+        ((0, 0).into(), (0, 0).into())
+    }
+
+    /// Returns true if the window locks its minimum and maximum size to identical non-zero bounds.
+    pub fn window_is_fixed_size(&self, window: &Window) -> bool {
+        let (min_sz, max_sz) = self.window_size_limits(window);
+        min_sz.w > 0 && min_sz.h > 0 && max_sz == min_sz
+    }
+
     /// Pushes an SSD window down below the top bar if its titlebar would otherwise overlap it.
     pub fn ensure_ssd_below_topbar(&mut self, window: &Window) {
         if !self.window_has_ssd(window) {
             return;
         }
-        let min_y = self.theme.shell.topbar_height + self.ssd_top_inset(window);
+        let work = self
+            .output_for_window(window)
+            .map(|o| self.work_area_for_output(&o))
+            .unwrap_or_else(|| self.work_area());
+        let min_y = work.loc.y + self.ssd_top_inset(window);
         if let Some(loc) = self.space.element_location(window) {
             if loc.y < min_y {
                 self.space.map_element(window.clone(), (loc.x, min_y), false);

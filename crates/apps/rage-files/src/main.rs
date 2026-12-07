@@ -19,7 +19,10 @@ use std::{
 
 use rage_sys::{
     archive::{compress_to_zip, extract_archive, is_archive_path, ArchiveError},
-    system_info::{scan_mounted_volumes, unmount_volume, MountedVolume},
+    system_info::{
+        mount_volume, scan_mounted_volumes, scan_unmounted_volumes, unmount_volume, MountedVolume,
+        UnmountedVolume,
+    },
     trash::{empty_trash, list_trash, move_to_trash, restore_from_trash, TrashEntry},
 };
 use rage_theme::{Color, RageTheme, ThemeMode};
@@ -110,12 +113,98 @@ struct ItemDrag {
 type ContextMenuItems = Vec<(String, bool)>;
 type FinishedFileOp = (FileOpKind, PathBuf, Vec<(PathBuf, PathBuf)>, Option<String>, bool);
 
+#[derive(Debug, Clone)]
+struct BatchRenameState {
+    targets: Vec<PathBuf>,
+    pattern: String,
+}
+
+struct DirLoadJob {
+    gen: u64,
+    cancel: Arc<AtomicBool>,
+    rx: mpsc::Receiver<Vec<FileItem>>,
+    root: PathBuf,
+    query: String,
+}
+
+struct MountJob {
+    label: String,
+    rx: mpsc::Receiver<Result<PathBuf, String>>,
+}
+
+enum BgPollResult {
+    Volumes(Vec<MountedVolume>, Vec<UnmountedVolume>),
+    DirChanged(PathBuf, Option<(i64, usize)>),
+}
+
+fn execute_rename_pairs(pairs: &[(PathBuf, PathBuf)]) -> Result<Vec<(PathBuf, PathBuf)>, String> {
+    let active: Vec<(PathBuf, PathBuf)> = pairs
+        .iter()
+        .filter(|(s, d)| s != d)
+        .cloned()
+        .collect();
+    if active.is_empty() {
+        return Ok(Vec::new());
+    }
+    let src_set: std::collections::HashSet<&Path> =
+        active.iter().map(|(s, _)| s.as_path()).collect();
+    for (_, dst) in &active {
+        if !src_set.contains(dst.as_path())
+            && (dst.exists() || fs::symlink_metadata(dst).is_ok())
+        {
+            return Err(format!("Target already exists: {}", dst.display()));
+        }
+    }
+    let pid = std::process::id();
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(active.len());
+    for (idx, (src, dst)) in active.iter().enumerate() {
+        let Some(parent) = src.parent() else {
+            for (orig, tmp, _) in staged.into_iter().rev() {
+                let _ = fs::rename(&tmp, &orig);
+            }
+            return Err("Invalid source path".into());
+        };
+        let mut seq = 0usize;
+        let tmp = loop {
+            let candidate = parent.join(format!(".rage_rename_tmp_{pid}_{idx}_{seq}"));
+            if !candidate.exists() && fs::symlink_metadata(&candidate).is_err() {
+                break candidate;
+            }
+            seq += 1;
+        };
+        if let Err(e) = fs::rename(src, &tmp) {
+            for (orig, prev_tmp, _) in staged.into_iter().rev() {
+                let _ = fs::rename(&prev_tmp, &orig);
+            }
+            return Err(format!("Rename failed for {}: {e}", src.display()));
+        }
+        staged.push((src.clone(), tmp, dst.clone()));
+    }
+    let mut moved: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(staged.len());
+    for i in 0..staged.len() {
+        let (ref src, ref tmp, ref dst) = staged[i];
+        if let Err(e) = fs::rename(tmp, dst) {
+            for (orig, prev_tmp, prev_dst) in moved.into_iter().rev() {
+                let _ = fs::rename(&prev_dst, &prev_tmp);
+                let _ = fs::rename(&prev_tmp, &orig);
+            }
+            for (orig, rem_tmp, _) in staged[i..].iter().rev() {
+                let _ = fs::rename(rem_tmp, orig);
+            }
+            return Err(format!("Rename failed for {}: {e}", dst.display()));
+        }
+        moved.push((src.clone(), tmp.clone(), dst.clone()));
+    }
+    Ok(active)
+}
+
 struct FilesApp {
     theme: RageTheme,
     measure_fonts: FontCache,
     sidebar_idx: usize,
     bookmarks: Vec<PathBuf>,
     volumes: Vec<MountedVolume>,
+    unmounted_volumes: Vec<UnmountedVolume>,
     last_volume_poll: Instant,
     sidebar_context_menu: Option<(f32, f32, SidebarEntry)>,
     tabs: Vec<TabState>,
@@ -129,6 +218,7 @@ struct FilesApp {
     sort_field: SortField,
     sort_asc: bool,
     search: String,
+    search_recursive: bool,
     entries: Vec<FileItem>,
     trash_entries: Vec<TrashEntry>,
     selected_idx: Option<usize>,
@@ -143,15 +233,22 @@ struct FilesApp {
     clipboard: Option<ClipboardOp>,
     undo_stack: Vec<UndoAction>,
     renaming: Option<(PathBuf, String)>,
+    batch_rename: Option<BatchRenameState>,
     path_bar: Option<String>,
     pending_focus_input: Option<String>,
     context_menu: Option<(f32, f32, ContextMenuItems)>,
     last_hover_list_row: Option<usize>,
     scroll_row: usize,
     scroll_accum: f32,
+    scrollbar_drag: bool,
     last_view_size: (f32, f32),
     archive_job: Option<ArchiveJob>,
     file_op_job: Option<FileOpJob>,
+    dir_load_job: Option<DirLoadJob>,
+    dir_load_gen: u64,
+    mount_job: Option<MountJob>,
+    bg_poll_in_flight: bool,
+    bg_poll_rx: Option<mpsc::Receiver<BgPollResult>>,
     thumbs: ThumbnailCache,
     quick_preview: Option<QuickPreviewState>,
     confirm_empty_trash: bool,
@@ -221,7 +318,8 @@ impl FilesApp {
             sidebar_idx: 0,
             bookmarks,
             volumes,
-            last_volume_poll: Instant::now(),
+            unmounted_volumes: Vec::new(),
+            last_volume_poll: Instant::now() - Duration::from_millis(2850),
             sidebar_context_menu: None,
             tabs: vec![init_tab],
             active_tab: 0,
@@ -234,6 +332,7 @@ impl FilesApp {
             sort_field: SortField::Name,
             sort_asc: true,
             search: String::new(),
+            search_recursive: false,
             entries: Vec::new(),
             trash_entries: Vec::new(),
             selected_idx: None,
@@ -248,15 +347,22 @@ impl FilesApp {
             clipboard: None,
             undo_stack: Vec::new(),
             renaming: None,
+            batch_rename: None,
             path_bar: None,
             pending_focus_input: None,
             context_menu: None,
             last_hover_list_row: None,
             scroll_row: 0,
             scroll_accum: 0.0,
+            scrollbar_drag: false,
             last_view_size: (828.0, 520.0),
             archive_job: None,
             file_op_job: None,
+            dir_load_job: None,
+            dir_load_gen: 0,
+            mount_job: None,
+            bg_poll_in_flight: false,
+            bg_poll_rx: None,
             thumbs: ThumbnailCache::new(),
             quick_preview: None,
             confirm_empty_trash: false,
@@ -292,6 +398,9 @@ impl FilesApp {
         for vol in &self.volumes {
             out.push(SidebarEntry::Volume(vol.clone()));
         }
+        for vol in &self.unmounted_volumes {
+            out.push(SidebarEntry::UnmountedVolume(vol.clone()));
+        }
         out
     }
 
@@ -318,6 +427,14 @@ impl FilesApp {
                         IconKind::Disks
                     },
                 ),
+                SidebarEntry::UnmountedVolume(u) => (
+                    format!("{} (Mount)", u.label),
+                    if u.removable {
+                        IconKind::DriveRemovable
+                    } else {
+                        IconKind::Disks
+                    },
+                ),
             })
             .collect()
     }
@@ -337,7 +454,7 @@ impl FilesApp {
                     SidebarEntry::Bookmark(p) => *p == self.current_dir,
                     SidebarEntry::Root => self.current_dir == Path::new("/"),
                     SidebarEntry::Volume(v) => v.mount == self.current_dir,
-                    SidebarEntry::Header(_) => false,
+                    SidebarEntry::UnmountedVolume(_) | SidebarEntry::Header(_) => false,
                 })
                 .unwrap_or(usize::MAX)
         };
@@ -600,6 +717,17 @@ impl FilesApp {
                     Err(e) => self.status = format!("Undo rename failed: {e}"),
                 }
             }
+            UndoAction::BatchRename { pairs } => {
+                let rev_pairs: Vec<(PathBuf, PathBuf)> =
+                    pairs.into_iter().rev().map(|(old_p, new_p)| (new_p, old_p)).collect();
+                match execute_rename_pairs(&rev_pairs) {
+                    Ok(undone) => {
+                        self.reload_preserving_selection();
+                        self.status = format!("Undid batch rename ({} item(s))", undone.len());
+                    }
+                    Err(e) => self.status = format!("Undo batch rename failed: {e}"),
+                }
+            }
             UndoAction::Move { pairs } => {
                 let mut undone = 0usize;
                 for (orig, dst) in pairs.into_iter().rev() {
@@ -725,7 +853,9 @@ impl FilesApp {
     }
 
     fn has_paste_clipboard(&self) -> bool {
-        self.clipboard.is_some() || read_shared_file_clipboard().is_some()
+        self.clipboard.is_some()
+            || read_shared_file_clipboard().is_some()
+            || clipboard_get_file_uris().is_some_and(|v| !v.is_empty())
     }
 
     fn resolve_clipboard_for_paste(&self) -> Option<ClipboardOp> {
@@ -1469,8 +1599,15 @@ impl FilesApp {
         self.reload();
     }
 
+    fn cancel_dir_load_job(&mut self) {
+        if let Some(job) = self.dir_load_job.take() {
+            job.cancel.store(true, Ordering::Relaxed);
+        }
+    }
+
     fn reload_entries(&mut self) {
         self.last_dir_poll = Instant::now();
+        self.cancel_dir_load_job();
         if self.in_trash {
             let trash = list_trash().unwrap_or_default();
             self.entries = trash
@@ -1497,6 +1634,32 @@ impl FilesApp {
             sort_file_items(&mut self.entries, self.sort_field, self.sort_asc);
             self.dir_fingerprint = None;
             self.status = format!("Trash — {} items", self.entries.len());
+        } else if self.search_recursive && !self.search.trim().is_empty() {
+            self.trash_entries.clear();
+            self.entries.clear();
+            self.dir_fingerprint = dir_fingerprint(&self.current_dir);
+            self.dir_load_gen = self.dir_load_gen.wrapping_add(1);
+            let gen = self.dir_load_gen;
+            let cancel = Arc::new(AtomicBool::new(false));
+            let cancel_bg = cancel.clone();
+            let (tx, rx) = mpsc::channel();
+            let root = self.current_dir.clone();
+            let query = self.search.trim().to_string();
+            let show_hidden = self.show_hidden;
+            self.status = format!("Searching \"{query}\" recursively...");
+            self.dir_load_job = Some(DirLoadJob {
+                gen,
+                cancel,
+                rx,
+                root: root.clone(),
+                query: query.clone(),
+            });
+            std::thread::spawn(move || {
+                let items = search_directory_recursive(&root, &query, show_hidden, 6, 400, &cancel_bg);
+                if !cancel_bg.load(Ordering::Relaxed) {
+                    let _ = tx.send(items);
+                }
+            });
         } else {
             self.trash_entries.clear();
             self.entries =
@@ -1509,6 +1672,70 @@ impl FilesApp {
                 self.entries.len()
             );
         }
+    }
+
+    fn open_batch_rename(&mut self) {
+        if self.in_trash {
+            return;
+        }
+        let targets: Vec<PathBuf> = self.selected_items().into_iter().map(|i| i.path).collect();
+        if targets.len() < 2 {
+            return;
+        }
+        self.renaming = None;
+        self.path_bar = None;
+        self.context_menu = None;
+        self.batch_rename = Some(BatchRenameState {
+            targets,
+            pattern: "{name}_{nn}{ext}".into(),
+        });
+        self.pending_focus_input = Some("batch_rename_input".into());
+        self.status = "Edit batch rename pattern and press Enter".into();
+    }
+
+    fn commit_batch_rename(&mut self) {
+        let Some(batch) = self.batch_rename.clone() else {
+            return;
+        };
+        let pairs = match plan_batch_rename(&batch.targets, &batch.pattern) {
+            Ok(p) => p,
+            Err(err) => {
+                self.status = err;
+                return;
+            }
+        };
+        match execute_rename_pairs(&pairs) {
+            Ok(renamed) if renamed.is_empty() => {
+                self.batch_rename = None;
+                self.status = "No filenames changed".into();
+            }
+            Ok(renamed) => {
+                let count = renamed.len();
+                self.batch_rename = None;
+                self.push_undo(UndoAction::BatchRename { pairs: renamed });
+                self.reload();
+                self.status = format!("Batch renamed {count} item(s)");
+            }
+            Err(err) => {
+                self.status = err;
+            }
+        }
+    }
+
+    fn start_mount_volume(&mut self, vol: UnmountedVolume) {
+        if self.mount_job.is_some() {
+            self.status = "A volume mount is already in progress...".into();
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let dev = vol.device.clone();
+        let label = vol.label.clone();
+        self.status = format!("Mounting {label}...");
+        self.mount_job = Some(MountJob { label, rx });
+        std::thread::spawn(move || {
+            let res = mount_volume(&dev);
+            let _ = tx.send(res);
+        });
     }
 
     fn reload(&mut self) {
@@ -1769,7 +1996,7 @@ impl FilesApp {
                                 label: v.label.clone(),
                             }
                         }),
-                        SidebarEntry::Header(_) => None,
+                        SidebarEntry::UnmountedVolume(_) | SidebarEntry::Header(_) => None,
                     };
                 }
             }
@@ -1985,6 +2212,10 @@ impl FilesApp {
                     true,
                 ),
             ],
+            SidebarEntry::UnmountedVolume(_) => vec![
+                ("Mount".into(), false),
+                ("Copy Device Path".into(), false),
+            ],
             _ => Vec::new(),
         }
     }
@@ -2057,6 +2288,9 @@ impl FilesApp {
             } else {
                 ctx_menu_disabled("Rename")
             });
+            if count > 1 {
+                items.push((format!("Batch Rename ({count})..."), false));
+            }
             items.push(("Copy Path".into(), false));
             items.push(("Compress to ZIP".into(), false));
             items.push(("Properties".into(), false));
@@ -2093,6 +2327,137 @@ impl FilesApp {
                 ("Properties".into(), false),
             ]
         }
+    }
+
+    fn poll_dir_load_job(&mut self) -> bool {
+        let Some(ref job) = self.dir_load_job else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(mut items) => {
+                let job = self.dir_load_job.take().unwrap();
+                if job.gen == self.dir_load_gen
+                    && job.root == self.current_dir
+                    && !self.in_trash
+                {
+                    sort_file_items(&mut items, self.sort_field, self.sort_asc);
+                    self.entries = items;
+                    self.status = format!(
+                        "Found {} match(es) for \"{}\"",
+                        self.entries.len(),
+                        job.query
+                    );
+                    true
+                } else {
+                    false
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.dir_load_job = None;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn poll_mount_job(&mut self) -> bool {
+        let Some(ref job) = self.mount_job else {
+            return false;
+        };
+        match job.rx.try_recv() {
+            Ok(res) => {
+                let job = self.mount_job.take().unwrap();
+                match res {
+                    Ok(mount_path) => {
+                        self.volumes = scan_mounted_volumes();
+                        self.unmounted_volumes = scan_unmounted_volumes();
+                        self.last_volume_poll = Instant::now();
+                        self.navigate_dir(mount_path);
+                        self.status = format!("Mounted {}", job.label);
+                    }
+                    Err(e) => {
+                        self.status = format!("Mount failed: {e}");
+                    }
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.mount_job = None;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn poll_bg_worker(&mut self) -> bool {
+        let Some(rx) = self.bg_poll_rx.take() else {
+            return false;
+        };
+        let mut msgs = Vec::new();
+        let mut disconnected = false;
+        loop {
+            match rx.try_recv() {
+                Ok(msg) => msgs.push(msg),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if disconnected {
+            self.bg_poll_in_flight = false;
+        } else {
+            self.bg_poll_rx = Some(rx);
+        }
+        let mut dirty = false;
+        for msg in msgs {
+            match msg {
+                BgPollResult::Volumes(vols, unmounted) => {
+                    if vols != self.volumes || unmounted != self.unmounted_volumes {
+                        self.volumes = vols;
+                        self.unmounted_volumes = unmounted;
+                        self.sync_sidebar_idx();
+                        dirty = true;
+                    }
+                }
+                BgPollResult::DirChanged(dir, fp) => {
+                    if !self.in_trash
+                        && !self.search_recursive
+                        && dir == self.current_dir
+                        && fp != self.dir_fingerprint
+                        && self.renaming.is_none()
+                        && self.batch_rename.is_none()
+                        && self.path_bar.is_none()
+                        && self.drag_select.is_none()
+                    {
+                        self.reload_preserving_selection();
+                        dirty = true;
+                    }
+                }
+            }
+        }
+        dirty
+    }
+
+    fn update_scroll_from_pointer(&mut self, py: f32, width: f32, height: f32) -> bool {
+        let (_, _, _, grid_y, grid_h) = self.content_layout(width, height);
+        let max_scroll = self.current_max_scroll(width, height);
+        if max_scroll == 0 {
+            return false;
+        }
+        let (track_y, track_h) = if self.list_mode {
+            (grid_y + 28.0, (grid_h - 32.0).max(20.0))
+        } else {
+            (grid_y, grid_h.max(20.0))
+        };
+        let frac = ((py - track_y) / track_h).clamp(0.0, 1.0);
+        let new_row = ((frac * max_scroll as f32).round() as usize).min(max_scroll);
+        if self.scroll_row != new_row {
+            self.scroll_row = new_row;
+        }
+        self.scroll_accum = 0.0;
+        true
     }
 }
 
@@ -2149,39 +2514,61 @@ impl RageApp for FilesApp {
     }
 
     fn custom_animating(&self) -> bool {
-        self.archive_job.is_some() || self.file_op_job.is_some()
+        self.archive_job.is_some()
+            || self.file_op_job.is_some()
+            || self.dir_load_job.is_some()
+            || self.mount_job.is_some()
     }
 
     fn has_pending_background(&self) -> bool {
         self.archive_job.is_some()
             || self.file_op_job.is_some()
+            || self.dir_load_job.is_some()
+            || self.mount_job.is_some()
+            || self.bg_poll_rx.is_some()
             || self.thumbs.has_pending()
             || !self.in_trash
     }
 
     fn poll_background(&mut self) -> bool {
-        let mut dirty = self.poll_archive_job() | self.poll_file_op_job() | self.thumbs.poll();
-        if self.last_volume_poll.elapsed() >= Duration::from_millis(3000) {
-            self.last_volume_poll = Instant::now();
-            let vols = scan_mounted_volumes();
-            if vols != self.volumes {
-                self.volumes = vols;
-                self.sync_sidebar_idx();
-                dirty = true;
-            }
-        }
-        if !self.in_trash
+        let dirty = self.poll_archive_job()
+            | self.poll_file_op_job()
+            | self.poll_dir_load_job()
+            | self.poll_mount_job()
+            | self.poll_bg_worker()
+            | self.thumbs.poll();
+
+        let need_vols = self.last_volume_poll.elapsed() >= Duration::from_millis(3000);
+        let need_dir = !self.in_trash
+            && !self.search_recursive
             && self.renaming.is_none()
+            && self.batch_rename.is_none()
             && self.path_bar.is_none()
             && self.drag_select.is_none()
-            && self.last_dir_poll.elapsed() >= Duration::from_millis(1000)
-        {
-            self.last_dir_poll = Instant::now();
-            let fp = dir_fingerprint(&self.current_dir);
-            if fp != self.dir_fingerprint {
-                self.reload_preserving_selection();
-                dirty = true;
+            && self.last_dir_poll.elapsed() >= Duration::from_millis(1000);
+
+        if (need_vols || need_dir) && !self.bg_poll_in_flight {
+            if need_vols {
+                self.last_volume_poll = Instant::now();
             }
+            if need_dir {
+                self.last_dir_poll = Instant::now();
+            }
+            self.bg_poll_in_flight = true;
+            let (tx, rx) = mpsc::channel();
+            self.bg_poll_rx = Some(rx);
+            let check_dir = need_dir.then(|| self.current_dir.clone());
+            std::thread::spawn(move || {
+                if need_vols {
+                    let vols = scan_mounted_volumes();
+                    let unmounted = scan_unmounted_volumes();
+                    let _ = tx.send(BgPollResult::Volumes(vols, unmounted));
+                }
+                if let Some(dir) = check_dir {
+                    let fp = dir_fingerprint(&dir);
+                    let _ = tx.send(BgPollResult::DirChanged(dir, fp));
+                }
+            });
         }
         dirty
     }
@@ -2265,6 +2652,12 @@ impl RageApp for FilesApp {
                     }
                 }
             }
+            toolbar_specs.push((
+                "search_deep".into(),
+                if wide { "Deep" } else { "Rec" }.into(),
+                if wide { 48.0 } else { 36.0 },
+                self.search_recursive,
+            ));
             toolbar_specs.push(("sort_cycle".into(), sort_lbl, if wide { 76.0 } else { 58.0 }, false));
             if sel_count > 0 {
                 toolbar_specs.push((
@@ -2302,24 +2695,20 @@ impl RageApp for FilesApp {
             },
             Widget::TextInput {
                 rect: Rect::new(content_x, top, search_w, 30.0),
-                id: if self.renaming.is_some() {
-                    "rename_input"
-                } else if self.path_bar.is_some() {
+                id: if self.path_bar.is_some() {
                     "path_input"
                 } else {
                     "search"
                 }
                 .into(),
                 text: self
-                    .renaming
-                    .as_ref()
-                    .map(|(_, s)| s.clone())
-                    .or_else(|| self.path_bar.clone())
+                    .path_bar
+                    .clone()
                     .unwrap_or_else(|| self.search.clone()),
-                placeholder: if self.renaming.is_some() {
-                    "New name (Enter to apply)..."
-                } else if self.path_bar.is_some() {
+                placeholder: if self.path_bar.is_some() {
                     "Enter path (Enter to open, Esc to cancel)..."
+                } else if self.search_recursive {
+                    "Recursive search... (Ctrl+L for path)"
                 } else {
                     "Search files... (Ctrl+L for path)"
                 }
@@ -2443,12 +2832,22 @@ impl RageApp for FilesApp {
                 .enumerate()
                 .skip(start_idx)
                 .take(visible_count)
-                .map(|(i, item)| Widget::IconTile {
-                    rect: Rect::new(0.0, 0.0, 0.0, 0.0),
-                    id: format!("item_{i}"),
-                    label: item.name.clone(),
-                    icon: icon_for_file(item),
-                    selected: self.is_selected(i),
+                .map(|(i, item)| {
+                    let is_renaming = self
+                        .renaming
+                        .as_ref()
+                        .is_some_and(|(rp, _)| rp == &item.path);
+                    Widget::IconTile {
+                        rect: Rect::new(0.0, 0.0, 0.0, 0.0),
+                        id: format!("item_{i}"),
+                        label: if is_renaming {
+                            String::new()
+                        } else {
+                            item.name.clone()
+                        },
+                        icon: icon_for_file(item),
+                        selected: self.is_selected(i),
+                    }
                 })
                 .collect();
 
@@ -2500,6 +2899,33 @@ impl RageApp for FilesApp {
                 rect: Rect::new(ctx.width - 10.0, grid_y + 28.0, 4.0, (grid_h - 32.0).max(20.0)),
                 ratio: scroll_ratio,
                 visible_fraction: visible_frac,
+            });
+        }
+
+        if let Some((ref target_path, ref new_name)) = self.renaming {
+            let rename_rect = self
+                .entries
+                .iter()
+                .position(|e| &e.path == target_path)
+                .and_then(|idx| self.item_rect_at(idx, ctx.width, ctx.height))
+                .map(|r| {
+                    if self.list_mode {
+                        Rect::new(
+                            r.x + 28.0,
+                            r.y + 1.0,
+                            (r.w - 34.0).clamp(140.0, 320.0),
+                            (r.h - 2.0).max(22.0),
+                        )
+                    } else {
+                        Rect::new(r.x + 2.0, r.y + r.h - 28.0, (r.w - 4.0).max(96.0), 26.0)
+                    }
+                })
+                .unwrap_or_else(|| Rect::new(content_x, grid_y, 260.0, 28.0));
+            widgets.push(Widget::TextInput {
+                rect: rename_rect,
+                id: "rename_input".into(),
+                text: new_name.clone(),
+                placeholder: "New name...".into(),
             });
         }
 
@@ -2587,6 +3013,80 @@ impl RageApp for FilesApp {
                 confirm_label: "Allow & Run".into(),
                 cancel_label: "Cancel".into(),
                 destructive: false,
+            });
+        }
+        if let Some(ref batch) = self.batch_rename {
+            let mw = 420.0_f32.min((ctx.width - 32.0).max(280.0));
+            let mh = 266.0;
+            let mx = (ctx.width - mw) * 0.5;
+            let my = (ctx.height - mh) * 0.5;
+            let mut children = vec![
+                Widget::Label {
+                    rect: Rect::new(mx + 20.0, my + 48.0, mw - 40.0, 18.0),
+                    text: "Pattern: {name}, {ext}, {n}, {nn} or old->new".into(),
+                    size: 11.5,
+                    secondary: true,
+                },
+                Widget::TextInput {
+                    rect: Rect::new(mx + 20.0, my + 70.0, mw - 40.0, 30.0),
+                    id: "batch_rename_input".into(),
+                    text: batch.pattern.clone(),
+                    placeholder: "{name}_{nn}{ext} or old->new".into(),
+                },
+            ];
+            match plan_batch_rename(&batch.targets, &batch.pattern) {
+                Ok(pairs) => {
+                    for (i, (src, dst)) in pairs.iter().take(4).enumerate() {
+                        let sname = src.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        let dname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("");
+                        children.push(Widget::Label {
+                            rect: Rect::new(mx + 20.0, my + 110.0 + i as f32 * 22.0, mw - 40.0, 18.0),
+                            text: format!("{sname}  ->  {dname}"),
+                            size: 11.5,
+                            secondary: i > 0,
+                        });
+                    }
+                    if pairs.len() > 4 {
+                        children.push(Widget::Label {
+                            rect: Rect::new(mx + 20.0, my + 198.0, mw - 40.0, 16.0),
+                            text: format!("... and {} more item(s)", pairs.len() - 4),
+                            size: 11.0,
+                            secondary: true,
+                        });
+                    }
+                }
+                Err(err) => {
+                    children.push(Widget::Label {
+                        rect: Rect::new(mx + 20.0, my + 114.0, mw - 40.0, 20.0),
+                        text: err,
+                        size: 12.0,
+                        secondary: false,
+                    });
+                }
+            }
+            children.push(Widget::GlassButton {
+                rect: Rect::new(mx + mw - 196.0, my + mh - 44.0, 84.0, 30.0),
+                id: "batch_rename_cancel".into(),
+                label: "Cancel".into(),
+                tint: None,
+                icon: None,
+                destructive: false,
+                loading: false,
+            });
+            children.push(Widget::GlassButton {
+                rect: Rect::new(mx + mw - 104.0, my + mh - 44.0, 84.0, 30.0),
+                id: "batch_rename_apply".into(),
+                label: "Rename".into(),
+                tint: Some(accent),
+                icon: None,
+                destructive: false,
+                loading: false,
+            });
+            widgets.push(Widget::Modal {
+                rect: Rect::new(mx, my, mw, mh),
+                id: "batch_rename_modal".into(),
+                title: format!("Batch Rename ({} items)", batch.targets.len()),
+                children,
             });
         }
         widgets
@@ -2747,8 +3247,14 @@ impl RageApp for FilesApp {
                 }
                 let fg = if sel { white } else { palette.text_primary };
                 let sec_fg = if sel { white.with_alpha(0.85) } else { palette.text_secondary };
-                let name = fonts.elide_text(&item.name, name_max_w, 12.5, false);
-                canvas.draw_text(fonts, &name, row_r.x + 30.0, row_r.y + 18.0, 12.5, fg);
+                let is_renaming = self
+                    .renaming
+                    .as_ref()
+                    .is_some_and(|(rp, _)| rp == &item.path);
+                if !is_renaming {
+                    let name = fonts.elide_text(&item.name, name_max_w, 12.5, false);
+                    canvas.draw_text(fonts, &name, row_r.x + 30.0, row_r.y + 18.0, 12.5, fg);
+                }
                 if show_mod {
                     let mod_str = format_modified(item.modified_secs);
                     canvas.draw_text_tabular(fonts, &mod_str, mod_x, row_r.y + 18.0, 11.5, sec_fg, false);
@@ -2834,12 +3340,25 @@ impl RageApp for FilesApp {
 
     fn on_viewport_press(&mut self, px: f32, py: f32, button: u32, width: f32, height: f32) -> bool {
         self.last_pointer = (px, py);
+        if self.batch_rename.is_some() {
+            return false;
+        }
         if self.quick_preview.is_some() {
             self.quick_preview = None;
             return true;
         }
         let (sidebar_w, content_x, content_w, grid_y, grid_h) = self.content_layout(width, height);
         let top = self.theme.geometry.titlebar_height + 6.0;
+
+        if button == 0x110
+            && px >= width - 16.0
+            && py >= grid_y
+            && py <= grid_y + grid_h
+            && self.current_max_scroll(width, height) > 0
+        {
+            self.scrollbar_drag = true;
+            return self.update_scroll_from_pointer(py, width, height);
+        }
 
         if button == 0x112 {
             // Middle-click opens folder or sidebar bookmark in a new tab
@@ -3006,6 +3525,9 @@ impl RageApp for FilesApp {
 
     fn on_viewport_motion(&mut self, px: f32, py: f32, width: f32, height: f32) -> bool {
         self.last_pointer = (px, py);
+        if self.scrollbar_drag {
+            return self.update_scroll_from_pointer(py, width, height);
+        }
         if let Some(mut item_drag) = self.item_drag.take() {
             item_drag.cur_x = px;
             item_drag.cur_y = py;
@@ -3039,6 +3561,10 @@ impl RageApp for FilesApp {
     }
 
     fn on_viewport_release(&mut self, px: f32, py: f32, button: u32, width: f32, height: f32) -> bool {
+        if button == 0x110 && self.scrollbar_drag {
+            self.scrollbar_drag = false;
+            return true;
+        }
         if button == 0x110 {
             if let Some(drag) = self.item_drag.take() {
                 if drag.active {
@@ -3121,6 +3647,10 @@ impl RageApp for FilesApp {
             if self.confirm_run_executable.take().is_some() {
                 return true;
             }
+            if self.batch_rename.take().is_some() {
+                self.status = "Batch rename canceled".into();
+                return true;
+            }
             if self.path_bar.take().is_some() {
                 self.status = "Path edit canceled".into();
                 return true;
@@ -3145,6 +3675,22 @@ impl RageApp for FilesApp {
             }
         }
         if ctrl {
+            if sym == Keysym::f || sym == Keysym::F {
+                if shift {
+                    self.search_recursive = !self.search_recursive;
+                    if !self.search.trim().is_empty() {
+                        self.reload();
+                    } else {
+                        self.status = if self.search_recursive {
+                            "Recursive search enabled (Ctrl+Shift+F)".into()
+                        } else {
+                            "Folder-only search enabled (Ctrl+Shift+F)".into()
+                        };
+                    }
+                }
+                self.pending_focus_input = Some("search".into());
+                return true;
+            }
             if (sym == Keysym::z || sym == Keysym::Z) && focused_input.is_none() {
                 self.undo_last();
                 return true;
@@ -3234,6 +3780,7 @@ impl RageApp for FilesApp {
             return true;
         }
         if focused_input.is_some()
+            || self.batch_rename.is_some()
             || self.confirm_delete_permanent
             || self.confirm_empty_trash
             || self.confirm_run_executable.is_some()
@@ -3258,7 +3805,10 @@ impl RageApp for FilesApp {
             }
         }
         if sym == Keysym::F2 && !self.in_trash {
-            if let Some(item) = self.selected_item().cloned() {
+            if self.selected_count() > 1 {
+                self.open_batch_rename();
+                return true;
+            } else if let Some(item) = self.selected_item().cloned() {
                 self.path_bar = None;
                 self.renaming = Some((item.path, item.name));
                 self.pending_focus_input = Some("rename_input".into());
@@ -3393,6 +3943,9 @@ impl RageApp for FilesApp {
                         SidebarEntry::Volume(vol) => {
                             self.navigate_dir(vol.mount);
                         }
+                        SidebarEntry::UnmountedVolume(vol) => {
+                            self.start_mount_volume(vol);
+                        }
                         SidebarEntry::Header(_) => {}
                     }
                 }
@@ -3424,6 +3977,7 @@ impl RageApp for FilesApp {
                             match unmount_volume(&vol.mount, &vol.device) {
                                 Ok(()) => {
                                     self.volumes = scan_mounted_volumes();
+                                    self.unmounted_volumes = scan_unmounted_volumes();
                                     if self.current_dir.starts_with(&vol.mount) {
                                         self.navigate_dir(ViewPlace::Home.resolve_path());
                                     } else {
@@ -3433,6 +3987,13 @@ impl RageApp for FilesApp {
                                 }
                                 Err(e) => self.status = format!("Unmount failed: {e}"),
                             }
+                        }
+                        (SidebarEntry::UnmountedVolume(vol), "Mount") => {
+                            self.start_mount_volume(vol);
+                        }
+                        (SidebarEntry::UnmountedVolume(vol), "Copy Device Path") => {
+                            clipboard_set(&vol.device);
+                            self.status = format!("Copied device: {}", vol.device);
                         }
                         _ => {}
                     }
@@ -3539,6 +4100,9 @@ impl RageApp for FilesApp {
                             self.status = "Type new name and press Enter".into();
                         }
                     }
+                    s if !self.in_trash && s.starts_with("Batch Rename (") => {
+                        self.open_batch_rename();
+                    }
                     "Copy Path" => self.copy_selected_paths(),
                     "Compress to ZIP" => self.start_compress_selected(),
                     "Properties" => self.open_properties(),
@@ -3568,6 +4132,25 @@ impl RageApp for FilesApp {
             }
             ("sort_cycle", ActionValue::Trigger) => {
                 self.cycle_sort();
+            }
+            ("search_deep", ActionValue::Trigger) => {
+                self.search_recursive = !self.search_recursive;
+                if !self.search.trim().is_empty() {
+                    self.reload();
+                } else {
+                    self.status = if self.search_recursive {
+                        "Recursive search enabled".into()
+                    } else {
+                        "Folder-only search enabled".into()
+                    };
+                }
+            }
+            ("batch_rename_modal" | "batch_rename_cancel", ActionValue::Trigger) => {
+                self.batch_rename = None;
+                self.status = "Batch rename canceled".into();
+            }
+            ("batch_rename_apply", ActionValue::Trigger) => {
+                self.commit_batch_rename();
             }
             ("copy", ActionValue::Trigger) => {
                 self.copy_selected_to_clipboard(false);
@@ -3676,6 +4259,18 @@ impl RageApp for FilesApp {
     }
 
     fn on_text_input(&mut self, input_id: &str, key: KeyInput) {
+        if input_id == "batch_rename_input" {
+            if let Some(ref mut batch) = self.batch_rename {
+                match key {
+                    KeyInput::Char(c) => batch.pattern.push(c),
+                    KeyInput::Backspace => {
+                        batch.pattern.pop();
+                    }
+                    KeyInput::Enter => self.commit_batch_rename(),
+                }
+            }
+            return;
+        }
         if input_id == "rename_input" {
             if let Some((_, ref mut name)) = self.renaming {
                 match key {
@@ -3726,6 +4321,8 @@ struct PropertiesApp {
     is_dir: bool,
     is_exec: bool,
     icon: IconKind,
+    stats_cancel: Arc<AtomicBool>,
+    stats_rx: Option<mpsc::Receiver<(usize, u64)>>,
     status: String,
 }
 
@@ -3743,6 +4340,8 @@ impl PropertiesApp {
             is_dir: false,
             is_exec: false,
             icon: IconKind::FileDoc,
+            stats_cancel: Arc::new(AtomicBool::new(false)),
+            stats_rx: None,
             status: String::new(),
         };
         app.refresh();
@@ -3750,6 +4349,10 @@ impl PropertiesApp {
     }
 
     fn refresh(&mut self) {
+        self.stats_cancel.store(true, Ordering::Relaxed);
+        self.stats_cancel = Arc::new(AtomicBool::new(false));
+        self.stats_rx = None;
+
         let meta = fs::symlink_metadata(&self.target).ok();
         let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
         let name = self
@@ -3776,7 +4379,17 @@ impl PropertiesApp {
         self.kind = item_kind_label(&item).to_string();
         self.size_lbl = if is_dir {
             let cnt = fs::read_dir(&self.target).map(|rd| rd.count()).unwrap_or(0);
-            format!("{cnt} items")
+            let cancel = self.stats_cancel.clone();
+            let dir = self.target.clone();
+            let (tx, rx) = mpsc::channel();
+            self.stats_rx = Some(rx);
+            std::thread::spawn(move || {
+                let stats = measure_dir_stats(&dir, &cancel);
+                if !cancel.load(Ordering::Relaxed) {
+                    let _ = tx.send(stats);
+                }
+            });
+            format!("{cnt} items (calculating size...)")
         } else {
             format_size(item.size_bytes)
         };
@@ -3801,6 +4414,33 @@ impl RageApp for PropertiesApp {
 
     fn on_theme_sync(&mut self, snap: ThemeSnapshot) {
         apply_theme_snapshot(&mut self.theme, &snap);
+    }
+
+    fn has_pending_background(&self) -> bool {
+        self.stats_rx.is_some()
+    }
+
+    fn poll_background(&mut self) -> bool {
+        let Some(ref rx) = self.stats_rx else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok((items, bytes)) => {
+                self.stats_rx = None;
+                self.size_lbl = format!("{items} items, {}", format_size(bytes));
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.stats_rx = None;
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn allow_close(&self) -> bool {
+        self.stats_cancel.store(true, Ordering::Relaxed);
+        true
     }
 
     fn view(&mut self, ctx: &UiContext) -> Vec<Widget> {
@@ -4709,6 +5349,78 @@ mod tests {
         assert!(app.hover_motion_needs_redraw(content_x + 40.0, row1_y, 828.0, 520.0));
         assert!(app.hover_motion_needs_redraw(10.0, 10.0, 828.0, 520.0));
         assert!(!app.hover_motion_needs_redraw(12.0, 12.0, 828.0, 520.0));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn batch_rename_supports_patterns_find_replace_and_rejects_collisions() {
+        let base = std::env::temp_dir().join("rage_files_batch_rename_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+        let a = base.join("draft_one.txt");
+        let b = base.join("draft_two.txt");
+        fs::write(&a, "1").unwrap();
+        fs::write(&b, "2").unwrap();
+
+        let paths = vec![a.clone(), b.clone()];
+        let templated = plan_batch_rename(&paths, "shot_{nn}{ext}").unwrap();
+        assert_eq!(templated[0].1.file_name().unwrap(), "shot_01.txt");
+        assert_eq!(templated[1].1.file_name().unwrap(), "shot_02.txt");
+
+        let replaced = plan_batch_rename(&paths, "draft_->final_").unwrap();
+        assert_eq!(replaced[0].1.file_name().unwrap(), "final_one.txt");
+        assert_eq!(replaced[1].1.file_name().unwrap(), "final_two.txt");
+
+        let renamed = execute_rename_pairs(&replaced).unwrap();
+        assert_eq!(renamed.len(), 2);
+        assert!(base.join("final_one.txt").is_file());
+        assert!(base.join("final_two.txt").is_file());
+
+        // Swapping filenames via temp staging must succeed without clobbering
+        let swap = vec![
+            (base.join("final_one.txt"), base.join("final_two.txt")),
+            (base.join("final_two.txt"), base.join("final_one.txt")),
+        ];
+        execute_rename_pairs(&swap).unwrap();
+
+        assert!(plan_batch_rename(&[base.join("final_one.txt"), base.join("final_two.txt")], "same.txt").is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recursive_search_finds_nested_files_and_respects_hidden() {
+        let base = std::env::temp_dir().join("rage_files_recursive_search_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("sub/deep")).unwrap();
+        fs::create_dir_all(base.join(".secret")).unwrap();
+        fs::write(base.join("sub/deep/report_alpha.md"), "ok").unwrap();
+        fs::write(base.join(".secret/report_hidden.md"), "no").unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let visible = search_directory_recursive(&base, "report", false, 6, 50, &cancel);
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].name, "sub/deep/report_alpha.md");
+
+        let with_hidden = search_directory_recursive(&base, "report", true, 6, 50, &cancel);
+        assert_eq!(with_hidden.len(), 2);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn measure_dir_stats_counts_nested_files_and_bytes() {
+        let base = std::env::temp_dir().join("rage_files_dir_stats_test");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("a/b")).unwrap();
+        fs::write(base.join("root.bin"), [1u8; 10]).unwrap();
+        fs::write(base.join("a/mid.bin"), [2u8; 25]).unwrap();
+        fs::write(base.join("a/b/leaf.bin"), [3u8; 7]).unwrap();
+
+        let cancel = AtomicBool::new(false);
+        let (items, bytes) = measure_dir_stats(&base, &cancel);
+        assert_eq!(items, 5); // folders `a` and `b` + 3 files
+        assert_eq!(bytes, 42);
 
         let _ = fs::remove_dir_all(&base);
     }
